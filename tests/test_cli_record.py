@@ -144,8 +144,9 @@ CSS_ONLY_FACTS: tuple[dict[str, object], ...] = (
 class FakeRecordSession:
     """Подмена браузерной грани команды record; очереди фактов сливаются FIFO."""
 
-    def __init__(self, portal_url: str) -> None:
+    def __init__(self, portal_url: str, *, ignore_https_errors: bool = False) -> None:
         self.portal_url = portal_url
+        self.ignore_https_errors = ignore_https_errors
         self.opened_with: dict[str, object] | None = None
         self.facts_queue: list[tuple[dict[str, object], ...]] = []
         self.current_path_value = "/index.html"
@@ -189,14 +190,19 @@ def _install_fakes(
 ) -> dict[str, Any]:
     captured: dict[str, Any] = {"sessions": []}
 
-    def fake_session(portal_url: str) -> FakeRecordSession:
-        session = FakeRecordSession(portal_url)
+    def fake_session(
+        portal_url: str, *, ignore_https_errors: bool = False
+    ) -> FakeRecordSession:
+        session = FakeRecordSession(portal_url, ignore_https_errors=ignore_https_errors)
         session.facts_queue = facts_queue
         captured["sessions"].append(session)
         captured["session"] = session
         return session
 
-    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url: None)
+    def fake_probe(_portal_url: str, *, ignore_https_errors: bool = False) -> None:
+        captured["probe_ignore_https_errors"] = ignore_https_errors
+
+    monkeypatch.setattr(cli_main, "_probe_portal", fake_probe)
     monkeypatch.setattr(cli_main, "BrowserSession", fake_session)
     return captured
 
@@ -441,6 +447,22 @@ def test_save_while_recording_waits_for_stop(
     assert captured["session"].consumed_calls == 2  # очистка start и слив stop; save не сливает
 
 
+def test_ignore_https_errors_flows_to_record_probe_and_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _install_fakes(monkeypatch, [])
+    _feed_stdin(monkeypatch, ["", "quit"])
+    (tmp_path / "fbg.toml").write_text(
+        MINIMAL + "ignore_https_errors = true\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert cli_main.main(["record", "recorded.json"]) == 0
+    assert captured["probe_ignore_https_errors"] is True
+    session: FakeRecordSession = captured["session"]
+    assert session.ignore_https_errors is True
+
+
 def test_unreachable_portal_fails_with_code_2_before_window(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -448,7 +470,7 @@ def test_unreachable_portal_fails_with_code_2_before_window(
 
     captured = _install_fakes(monkeypatch, [])
 
-    def refusing(_portal_url: str) -> None:
+    def refusing(_portal_url: str, *, ignore_https_errors: bool = False) -> None:
         raise ConfigError("портал недоступен: https://portal.example: отказ соединения")
 
     monkeypatch.setattr(cli_main, "_probe_portal", refusing)

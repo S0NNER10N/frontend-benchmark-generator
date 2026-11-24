@@ -45,6 +45,13 @@ from fbg.platform.injection import (
     InjectionMode,
 )
 
+#: Единый дефолт HTTPS-политики для конфигурации, пробы и браузерной сессии.
+DEFAULT_IGNORE_HTTPS_ERRORS: Final[bool] = False
+
+_RECORD_BARRIER_MAX_ATTEMPTS: Final[int] = 5
+_RECORD_BARRIER_RETRY_DELAY_S: Final[float] = 0.05
+_NAVIGATION_CONTEXT_DESTROYED: Final[str] = "execution context was destroyed"
+
 
 def _resolve_debug_log(message: str) -> None:
     """Диагножурнал разрешения целей (HITL №19→20; закреплён follow-up V-4):
@@ -409,8 +416,10 @@ class BrowserSession:
         page: PortalPage | None = None,
         *,
         headless: bool = False,
+        ignore_https_errors: bool = DEFAULT_IGNORE_HTTPS_ERRORS,
     ) -> None:
         self._portal_url = portal_url.rstrip("/")
+        self._ignore_https_errors = ignore_https_errors
         self._state = SessionState.NEW
         self._page: PortalPage | None = page
         self._injection: ActionInjection | None = None
@@ -766,22 +775,29 @@ class BrowserSession:
         evaluate — барьер доставки: конвейер CDP доносит уже испущенные
         биндинг-вызовы до Python, иначе слитый набор может не содержать действия,
         совершённого непосредственно перед командой (проверено на живом Chrome:
-        без барьера доставка стоит до ближайшего обращения к странице). Контекст
-        мог смениться навигацией прямо перед барьером — он повторяется один раз
-        на новом документе; повторный отказ — реальная поломка доставки.
+        без барьера доставка стоит до ближайшего обращения к странице). Навигация
+        может уничтожить контекст несколько раз подряд при цепочке переходов —
+        этот временный отказ повторяется с короткой паузой ограниченное число раз.
+        Прочие отказы не повторяются; исчерпание попыток остаётся SessionError.
         """
 
         page = self._require_run_state()  # гейт: операции записи — после входа (AD-3)
         if self._injection_mode is InjectionMode.RECORD:
-            try:
-                page.evaluate("() => 0")
-            except Exception:
+            for attempt in range(_RECORD_BARRIER_MAX_ATTEMPTS):
                 try:
                     page.evaluate("() => 0")
                 except Exception as exc:
-                    raise SessionError(
-                        f"синхронизация доставки биндинга не удалась: {exc}"
-                    ) from exc
+                    context_destroyed = _NAVIGATION_CONTEXT_DESTROYED in str(exc).lower()
+                    if (
+                        not context_destroyed
+                        or attempt == _RECORD_BARRIER_MAX_ATTEMPTS - 1
+                    ):
+                        raise SessionError(
+                            f"синхронизация доставки биндинга не удалась: {exc}"
+                        ) from exc
+                    time.sleep(_RECORD_BARRIER_RETRY_DELAY_S)
+                else:
+                    break
         facts = tuple(self._record_facts)
         self._record_facts.clear()
         return facts
@@ -930,7 +946,11 @@ class BrowserSession:
             self._browser = self._playwright.chromium.launch(
                 channel="chrome", headless=self._headless
             )
-            self._context = _new_context(self._browser, viewport)
+            self._context = _new_context(
+                self._browser,
+                viewport,
+                ignore_https_errors=self._ignore_https_errors,
+            )
             # Единственная точка адаптации playwright-страницы к узкой грани PortalPage:
             # mypy не выводит структурную совместимость (Literal-тип wait_until, kwargs-
             # сигнатуры локаторов, тип возврата add_init_script, а также сигнатуры
@@ -1376,7 +1396,15 @@ def _target_diagnosis(page: PortalPage, target: Target) -> str:
         return "неизвестно"
 
 
-def _new_context(browser: Browser, viewport: Viewport | None) -> BrowserContext:
+def _new_context(
+    browser: Browser,
+    viewport: Viewport | None,
+    *,
+    ignore_https_errors: bool = DEFAULT_IGNORE_HTTPS_ERRORS,
+) -> BrowserContext:
     if viewport is None:
-        return browser.new_context()
-    return browser.new_context(viewport={"width": viewport.width, "height": viewport.height})
+        return browser.new_context(ignore_https_errors=ignore_https_errors)
+    return browser.new_context(
+        viewport={"width": viewport.width, "height": viewport.height},
+        ignore_https_errors=ignore_https_errors,
+    )
