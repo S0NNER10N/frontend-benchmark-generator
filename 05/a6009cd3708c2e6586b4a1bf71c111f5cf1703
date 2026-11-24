@@ -1,0 +1,103 @@
+_bmad-output/initiative-frontend-benchmark-generator/.memlog.md
+  s_3bc05051da8f21::t_765b8a08c20bc3 1-34
+_bmad-output/initiative-frontend-benchmark-generator/architecture-frontend-benchmark-generator/.memlog.md
+  s_3bc05051da8f21::t_82b474c19746b1 1-29
+_bmad-output/initiative-frontend-benchmark-generator/prd-frontend-benchmark-generator/.memlog.md
+  s_3bc05051da8f21::t_9b546793b77863 1-17
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/.memlog.md
+  s_3bc05051da8f21::t_50e197e4f58082 1-23
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-fail-fast-plan.md
+  s_3bc05051da8f21::t_4fb4f1e0fe7720 1-105
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-json-stdout-plan.md
+  s_3bc05051da8f21::t_a9c0c5f5d7c778 1-108
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-readme-xvfb-plan.md
+  s_3bc05051da8f21::t_0e6a4166eb6a95 1-78
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-refactor-sweep-plan.md
+  s_3bc05051da8f21::t_b13edbb1a0c11d 1-88
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-toml-plan.md
+  s_3bc05051da8f21::t_41e752c37c401d 1-138
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-untitled-5-plan.md
+  s_3bc05051da8f21::t_128c6fc2265d17 1-119
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-untitled-plan.md
+  s_3bc05051da8f21::t_ee082757887ca1 1-118
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-v1-navigate-plan.md
+  s_3bc05051da8f21::t_3bd5808ae77402 1-107
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-v1-navigate.md
+  s_3bc05051da8f21::t_0f1ad1afdae361 1-24
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-verbose-plan.md
+  s_3bc05051da8f21::t_4eb3ea7ba3baab 1-133
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-wait-spa-plan.md
+  s_3bc05051da8f21::t_7f504f60e83ee9 1-225
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-1-4-text-switcher-plan.md
+  s_3bc05051da8f21::t_b45dacd4755316 1-113
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-2-v-css-plan.md
+  s_3bc05051da8f21::t_ea8150cd02c850 1-105
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-2-vi-text-plan.md
+  s_3bc05051da8f21::t_68741aad8ac6ba 1-99
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-q-1-quiescence-plan.md
+  s_3bc05051da8f21::t_fef0d506e192a4 1-106
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-v-1-nav-17-no16-plan.md
+  s_3bc05051da8f21::t_e5e5e39d289c9c 1-129
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-v-2-dom-nav-17-no16-plan.md
+  s_3bc05051da8f21::t_ba2ff483bf01e7 1-121
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-v-3-2-nav-17-no16-plan.md
+  s_3bc05051da8f21::t_03ca3adc24b436 1-106
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-v-4-css-nth0-strict-no16-plan.md
+  s_3bc05051da8f21::t_4eebda68db181f 1-107
+_bmad/config.toml
+  s_3bc05051da8f21::t_c679a39fddee17 1-18
+_bmad/core-tools/scripts/pick_methods.py
+  s_3bc05051da8f21::t_d7a1a39772138d 1-374
+_bmad/custom/.gitignore
+  s_3bc05051da8f21::t_f436d32d091682 1
+_bmad/method/scripts/tickets.py
+  s_3bc05051da8f21::t_d77b0c981c1fb1 1-1891
+_bmad/render/.gitignore
+  s_3bc05051da8f21::t_76f8ee7682d4d6 1-2
+_bmad/scripts/config_utils.py
+  s_3bc05051da8f21::t_5b5ef5ae5d3176 1-116
+_bmad/scripts/knowledge.py
+  s_3bc05051da8f21::t_2cfc1d042be609 1-527
+_bmad/scripts/list_templates.py
+  s_3bc05051da8f21::t_74e643fa3d2920 1-493
+_bmad/scripts/memlog.py
+  s_3bc05051da8f21::t_d79917efa182a5 1-293
+_bmad/scripts/migrate_v6.py
+  s_3bc05051da8f21::t_d06ebd5d16ed6c 1-1052
+_bmad/scripts/render_skill.py
+  s_3bc05051da8f21::t_bb95e75104057c 1-757
+_bmad/scripts/resolve_config.py
+  s_3bc05051da8f21::t_04116bdfbb9ef4 1-84
+_bmad/scripts/resolve_customization.py
+  s_3bc05051da8f21::t_c76558eb20d971 1-180
+_bmad/scripts/roster.py
+  s_3bc05051da8f21::t_bcff1f7444f071 1-225
+_bmad/scripts/setup.py
+  s_3bc05051da8f21::t_4dcf71bf14856c 1-2587
+_bmad/scripts/setup_check.py
+  s_3bc05051da8f21::t_cf9ad952fa03ea 1-174
+_bmad/scripts/stamp_release.py
+  s_3bc05051da8f21::t_59c7a964a81cc7 1-143
+_bmad/scripts/validate_manifests.py
+  s_3bc05051da8f21::t_a4aa7ee9b05057 1-519
+examples/demo-steps.json
+  s_3bc05051da8f21::t_0863cd95035efc 1-89
+examples/spa-demo.json
+  s_3bc05051da8f21::t_3bb756a29838d1 1-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "05a6009cd3708c2e6586b4a1bf71c111f5cf1703",
+  "prompts": {},
+  "sessions": {
+    "s_3bc05051da8f21": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "a318c681-c6ed-4644-ab50-13c142b2cf0a",
+        "model": "GLM-5.3-Flash"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
