@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "start_path": "/demo-steps.html",
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "steps": [
+    {
+      "id": "f883d0a3-eb0c-4e40-b9ea-5e3ba109c128",
+      "type": "navigate",
+      "value": "/demo-steps.html",
+      "targets": [],
+      "transition": "full"
+    },
+    {
+      "id": "4fdb2735-1abc-4048-9cd7-875c3c57b186",
+      "type": "click",
+      "targets": [
+        {
+          "kind": "css",
+          "value": "#btn"
+        }
+      ],
+      "transition": "none"
+    },
+    {
+      "id": "043951b4-3156-4a4a-9fab-927254e8ebd7",
+      "type": "type",
+      "value": "__FBG_MASKED__",
+      "targets": [
+        {
+          "kind": "placeholder",
+          "value": "поле ввода"
+        }
+      ],
+      "transition": "none"
+    },
+    {
+      "id": "8896bc70-42f6-4269-aaa2-61fbcd9b4d47",
+      "type": "keypress",
+      "key": "Enter",
+      "transition": "none"
+    },
+    {
+      "id": "aa337ef2-d387-422a-820a-403002bfdebd",
+      "type": "select_option",
+      "value": "opt2",
+      "targets": [
+        {
+          "kind": "test-id",
+          "value": "sel"
+        }
+      ],
+      "transition": "none"
+    },
+    {
+      "id": "44240585-1056-46d5-a1ea-a54d4b3ed457",
+      "type": "hover",
+      "targets": [
+        {
+          "kind": "text",
+          "value": "зона"
+        }
+      ],
+      "transition": "none"
+    },
+    {
+      "id": "d8f76308-269b-43ff-9c44-51faed0415a7",
+      "type": "drag_and_drop",
+      "coords": {
+        "from_x": 60,
+        "from_y": 200,
+        "to_x": 320,
+        "to_y": 500
+      },
+      "transition": "none"
+    },
+    {
+      "id": "83642e82-eda4-4b5d-9c97-9a5069ebb30a",
+      "type": "scroll",
+      "coords": {
+        "x": 0,
+        "y": 600
+      },
+      "transition": "none"
+    }
+  ]
+}

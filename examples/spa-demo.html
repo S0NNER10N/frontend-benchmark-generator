@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Демонстрация наблюдаемого SPA-перехода для ручного прогона examples/spa-demo.json
+     (история «Wait-стратегии и SPA-наблюдение реплея», AD-5).
+     Запуск: в каталоге examples поднять локальный HTTP-сервер
+     (`python3 -m http.server 8000`), в fbg.toml указать portal_url = "http://localhost:8000",
+     затем `fbg run examples/spa-demo.json`.
+     Кнопка «Открыть раздел» выполняет history.pushState и показывает раздел (кнопка
+     «Закрыть раздел» появляется только в разделе); реплей после каждого клика ждёт
+     установки wait-стратегии по наблюдаемому переходу. «Закрыть раздел» делает
+     history.back() — переход доставляется слушателем popstate. Журнал маршрута
+     справа сверху: pushState:route=section → popstate:route=main. -->
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <button id="open" data-testid="open">Открыть раздел</button>
+  <span id="close-slot"></span>
+  <div id="view" style="margin-top:12px;">Главная</div>
+  <div id="log" style="position:fixed; top:4px; right:4px; background:#fff8;"></div>
+  <script>
+    const log = [];
+    function render(tag) {
+      const section = new URLSearchParams(location.search).has('section');
+      document.getElementById('view').textContent = section ? 'Раздел' : 'Главная';
+      const slot = document.getElementById('close-slot');
+      if (section && !slot.firstChild) {
+        const btn = document.createElement('button');
+        btn.id = 'close';
+        btn.dataset.testid = 'close';
+        btn.textContent = 'Закрыть раздел';
+        btn.addEventListener('click', () => history.back());
+        slot.appendChild(btn);
+      }
+      if (!section && slot.firstChild) slot.removeChild(slot.firstChild);
+      log.push(tag + ':route=' + (section ? 'section' : 'main'));
+      document.getElementById('log').textContent = log.join('|');
+    }
+    document.getElementById('open').addEventListener('click', () => {
+      history.pushState({}, '', '/spa-demo.html?section=1');
+      render('pushState');
+    });
+    window.addEventListener('popstate', () => render('popstate'));
+  </script>
+</body>
+</html>

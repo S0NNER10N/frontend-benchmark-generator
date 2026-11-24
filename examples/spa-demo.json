@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "start_path": "/spa-demo.html",
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "steps": [
+    {
+      "id": "2320cf0a-f89c-435e-9a5e-0939399b2f0e",
+      "type": "navigate",
+      "value": "/spa-demo.html",
+      "targets": [],
+      "transition": "full"
+    },
+    {
+      "id": "bbb64241-690c-4c8b-a9c9-5662510ada76",
+      "type": "click",
+      "targets": [
+        {
+          "kind": "text",
+          "value": "Открыть раздел"
+        }
+      ],
+      "transition": "spa"
+    },
+    {
+      "id": "f221a65e-5073-4964-a278-9280559f7826",
+      "type": "click",
+      "targets": [
+        {
+          "kind": "test-id",
+          "value": "close"
+        }
+      ],
+      "transition": "spa"
+    }
+  ]
+}

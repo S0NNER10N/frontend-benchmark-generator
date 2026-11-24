@@ -1,0 +1,170 @@
+"""Общие фабрики фактов потока записи для тестов recorder и командного цикла cli.
+
+Единая точка форм фактов биндинга (формат транспортного слоя platform.session):
+тесты recorder строят из них сценарии сборки шагов, тесты cli record — очереди
+FakeRecordSession. Фабрики возвращают мутируемые словари с дефолтами осмотренного
+SUT; любые поля переопределяются ключевыми аргументами.
+"""
+
+from __future__ import annotations
+
+
+def _fact(base: dict[str, object], **overrides: object) -> dict[str, object]:
+    fact: dict[str, object] = dict(base)
+    fact.update(overrides)
+    return fact
+
+
+def _click_fact(**overrides: object) -> dict[str, object]:
+    """Факт клика: дизамбигуаторы follow-up D-1/D-2 — text_matches (счётчик
+    совпадений текста, ставит страница с ранним выходом на втором совпадении)
+    и css_path (структурный путь от body); None означает «страница не дала».
+    t — метка события (event.timeStamp, мс, D-2(iii)); None — «страница не
+    дала», трактуется прежним поведением материализации серий наведений."""
+
+    return _fact(
+        {
+            "type": "click",
+            "epoch": 1,
+            "test_id": None,
+            "label": None,
+            "text": "Кнопка",
+            "css": None,
+            "text_matches": None,
+            "css_path": None,
+            "t": None,
+        },
+        **overrides,
+    )
+
+
+def _field_focus_fact(**overrides: object) -> dict[str, object]:
+    return _fact(
+        {
+            "type": "field_focus",
+            "epoch": 1,
+            "test_id": None,
+            "label": None,
+            "placeholder": None,
+            "css": None,
+        },
+        **overrides,
+    )
+
+
+def _field_input_fact(value: str, **overrides: object) -> dict[str, object]:
+    return _fact(
+        {"type": "field_input", "epoch": 1, "value": value, "css": None}, **overrides
+    )
+
+
+def _field_end_fact(**overrides: object) -> dict[str, object]:
+    return _fact({"type": "field_end", "epoch": 1}, **overrides)
+
+
+def _key_fact(key: str, **overrides: object) -> dict[str, object]:
+    return _fact({"type": "key", "epoch": 1, "key": key}, **overrides)
+
+
+def _select_fact(**overrides: object) -> dict[str, object]:
+    """Факт change нативного <select> (форма биндинга): value — element.value
+    дословно, цель — собственные атрибуты селекта и css самого элемента.
+    t — метка события (D-2(iii)); None — «страница не дала», прежнее поведение."""
+
+    return _fact(
+        {
+            "type": "select",
+            "epoch": 1,
+            "value": "msk",
+            "test_id": None,
+            "label": None,
+            "css": None,
+            "t": None,
+        },
+        **overrides,
+    )
+
+
+def _hover_fact(**overrides: object) -> dict[str, object]:
+    """Факт mouseover (дескриптор как у кликов); счётчика совпадений текста нет —
+    подсчёт на каждом mouseover дорог, hover несёт только css-путь. t — метка
+    события (D-2(iii), точка отсчёта паузы серии); None — «страница не дала»,
+    прежнее поведение."""
+
+    return _fact(
+        {
+            "type": "hover",
+            "epoch": 1,
+            "test_id": None,
+            "label": None,
+            "text": "Зона",
+            "css": None,
+            "css_path": None,
+            "t": None,
+        },
+        **overrides,
+    )
+
+
+def _scroll_fact(x: int = 0, y: int = 0, **overrides: object) -> dict[str, object]:
+    """Факт оконной прокрутки: точка {x, y} = scrollX/scrollY документа."""
+
+    return _fact({"type": "scroll", "epoch": 1, "x": x, "y": y}, **overrides)
+
+
+def _drag_fact(**overrides: object) -> dict[str, object]:
+    """Факт пары dragstart/dragend HTML5-переноса: page-координаты from/to.
+    t — метка события dragend (D-2(iii)); None — «страница не дала», прежнее
+    поведение."""
+
+    return _fact(
+        {
+            "type": "drag",
+            "epoch": 1,
+            "from_x": 40,
+            "from_y": 60,
+            "to_x": 140,
+            "to_y": 260,
+            "t": None,
+        },
+        **overrides,
+    )
+
+
+def _spa_fact() -> dict[str, object]:
+    """SPA-маркер транспорта: без эпохи, границей документов не считается."""
+
+    return {"type": "spa"}
+
+
+def _epoch_end_fact(epoch: int = 2) -> dict[str, object]:
+    """Маркер флуша перед выгрузкой документа (граница, best-effort R-9)."""
+
+    return {"type": "epoch_end", "epoch": epoch}
+
+
+def _doc_start_fact(epoch: int = 2, path: str | None = None) -> dict[str, object]:
+    """Анонс нового документа; путь — pathname+search, когда доставлен."""
+
+    fact: dict[str, object] = {"type": "doc_start", "epoch": epoch}
+    if path is not None:
+        fact["path"] = path
+    return fact
+
+
+def _dialog_fact(method: str = "alert") -> dict[str, object]:
+    """Диагностический факт нативного диалога: шагов не создаёт (OQ-3, R8)."""
+
+    return {"type": "dialog", "method": method}
+
+
+def _download_fact() -> dict[str, object]:
+    """Диагностический факт скачивания файла: шагов не создаёт."""
+
+    return {"type": "download"}
+
+
+def _tab_fact() -> dict[str, object]:
+    """Диагностический факт второй вкладки: шагов не создаёт."""
+
+    return {"type": "tab"}

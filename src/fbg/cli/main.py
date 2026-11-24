@@ -1,0 +1,536 @@
+"""Команды fbg: разбор ключей, композиция слоёв, вывод прогресса (AD-10).
+
+Конфигурация распознаётся здесь однократно и передаётся вниз типизированными
+параметрами; флаги --repeat/--report перекрывают одноимённые ключи TOML, сам
+TOML сильнее дефолтов — единый мердж в _run. cli не устанавливает обработчики
+прерываний ни на время прогона, ни на время записи — единственный обработчик
+в core.benchmark (AD-8); Ctrl+C в цикле записи ловится как исключение
+KeyboardInterrupt, SIGINT-обработчики не ставятся. Предстартовые проверки
+(конфиг, сценарий, проба доступности портала) завершаются до открытия браузера;
+--verbose включает журнал диагностики итераций и шагов в stderr — один
+экземпляр VerboseJournal получают и реплейер, и раннер. Команда record —
+сквозной цикл записи пули (epic-recorder): сессия в режиме record, гейт входа,
+строчные команды консоли start/stop/save/quit; сборка шагов — только
+core.recorder, сериализация — только models.serialize_scenario; диагностические
+события записи при stop печатаются строками журнала записи.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import platform
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Final
+
+from fbg.cli.config import ConfigError, load_config
+from fbg.cli.journal import VerboseJournal
+from fbg.core.benchmark.runner import BenchmarkRunner
+from fbg.core.recorder import (
+    FACT_DIAGNOSTIC_DIALOG,
+    FACT_DIAGNOSTIC_DOWNLOAD,
+    FACT_DIAGNOSTIC_TAB,
+    build_scenario,
+    collect_result,
+)
+from fbg.core.replayer.replayer import Replayer
+from fbg.core.reporting.render import (
+    render_materialize_probes,
+    render_skipped_hovers,
+    render_stdout,
+    write_report,
+)
+from fbg.diaglog import close_diag_log, diag_log, open_diag_log
+from fbg.models.errors import ContractValidationError
+from fbg.models.report import EnvProfile, Outcome
+from fbg.models.scenario import Step, TargetKind, Viewport, parse_scenario, serialize_scenario
+from fbg.platform.injection import InjectionMode
+from fbg.platform.session import BrowserSession, SessionError
+
+_LOGIN_PROMPT = "Войдите в портал в открывшемся окне, затем нажмите Enter здесь: "
+
+#: Таймаут предстартовой пробы доступности портала, секунды. Внутренняя
+#: константа cli: проба — проверка, а не измерение, ключа конфигурации нет
+#: (AD-10: значение по умолчанию в одной точке).
+PORTAL_PROBE_TIMEOUT_S: Final[float] = 5.0
+
+#: Viewport сценария записи: применяется при создании контекста сессии один раз
+#: (R-8) и попадает в сохраняемый файл; единая точка дефолта записи (AD-10).
+_RECORD_VIEWPORT: Final[Viewport] = Viewport(width=1280, height=800)
+
+#: Список команд цикла записи для подсказок консоли.
+_RECORD_COMMANDS: Final[str] = "start | stop | save | quit"
+
+#: Диагностические типы фактов потока записи (OQ-3, R8): события вне шагов
+#: схемы v1; cli печатает их сводку при stop — строки журнала записи. Число
+#: SPA-переходов без действия-владельца даёт сборщик (orphan_spa из
+#: collect_result) — оно попадает в сводку отдельной строкой. Имена типов
+#: живут в core.recorder (FACT_DIAGNOSTIC_*) — единственном владельце форм
+#: фактов; здесь они только потребляются.
+
+
+def _record_journal_lines(
+    facts: Sequence[Mapping[str, object]], orphan_spa: int
+) -> list[str]:
+    """Строки журнала записи по диагностическим фактам потреблённого потока.
+
+    Нативный диалог (с методом alert/confirm/prompt из факта), скачивание и
+    вторая вкладка наблюдаются при записи как факты без URL и значений (NFR-6);
+    SPA-переходы без записанного действия-владельца счётчиком даёт сборщик
+    (orphan_spa из collect_result). Всё это шагов не создаёт — сводка живёт
+    только в журнале записи при stop.
+    """
+
+    dialogs: list[str] = []
+    downloads = 0
+    tabs = 0
+    for fact in facts:
+        fact_type = fact.get("type")
+        if fact_type == FACT_DIAGNOSTIC_DIALOG:
+            raw_method = fact.get("method")
+            method = (
+                raw_method if isinstance(raw_method, str) and raw_method else "unknown"
+            )
+            dialogs.append(method)
+        elif fact_type == FACT_DIAGNOSTIC_DOWNLOAD:
+            downloads += 1
+        elif fact_type == FACT_DIAGNOSTIC_TAB:
+            tabs += 1
+    lines: list[str] = []
+    if dialogs:
+        lines.append(
+            f"Журнал записи: нативных диалогов {len(dialogs)} "
+            f"({', '.join(dialogs)}) — закрыты dismiss, шагов не создают."
+        )
+    if downloads:
+        lines.append(f"Журнал записи: скачиваний файлов {downloads} — шагов не создают.")
+    if tabs:
+        lines.append(f"Журнал записи: новых вкладок {tabs} — закрыты, шагов не создают.")
+    if orphan_spa:
+        lines.append(
+            f"Журнал записи: SPA-переходов без записанного действия {orphan_spa} — "
+            "схемой v1 не выражаются, шагов не создают."
+        )
+    return lines
+
+
+def _single_text_targets_note(steps: Sequence[Step]) -> str | None:
+    """Строка журнала записи о шагах без резервного кандидата (follow-up D-2(iv)).
+
+    Шаг, чей targets[] свёлся к единственному text-кандидату, не имеет запасной
+    цели при реплее: иная запись текста на странице (мгновенный строгий отказ)
+    или её отсутствие сжигают шаг — HITL-сессия №7, «Оценки Архитектуры».
+    Счёт ведётся по шагам сегмента; строка печатается при stop, когда такие
+    шаги есть.
+    """
+
+    singles = sum(
+        1
+        for step in steps
+        if len(step.targets) == 1 and step.targets[0].kind is TargetKind.TEXT
+    )
+    if not singles:
+        return None
+    return (
+        f"Журнал записи: шагов с единственным text-кандидатом {singles} — "
+        "запасной цели нет."
+    )
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("fbg")
+    except importlib.metadata.PackageNotFoundError:  # pragma: no cover — запуск без установки
+        return "0+unknown"
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("значение должно быть целым числом >= 1")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fbg",
+        description="Прогон JSON-сценария по порталу с замером настенного времени.",
+    )
+    parser.add_argument("--version", action="version", version=f"fbg {_package_version()}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser(
+        "run",
+        help="открыть портал, дождаться подтверждения входа, прогнать сценарий",
+    )
+    run.add_argument("scenario", type=Path, help="JSON-файл сценария схемы v1")
+    run.add_argument(
+        "--repeat",
+        type=_positive_int,
+        default=None,
+        help="число замеряемых итераций; перекрывает ключ repeat конфигурации",
+    )
+    run.add_argument(
+        "--config",
+        type=Path,
+        default=Path("fbg.toml"),
+        help="TOML-конфигурация с ключом portal_url (по умолчанию fbg.toml)",
+    )
+    run.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="путь JSON-отчёта; перекрывает ключ report_path конфигурации",
+    )
+    run.add_argument(
+        "--verbose",
+        action="store_true",
+        help="журнал диагностики итераций и шагов в stderr (метрики не искажает)",
+    )
+    record = commands.add_parser(
+        "record",
+        help="записать сценарий живыми действиями в открытом окне портала",
+    )
+    record.add_argument("output", type=Path, help="путь сохранения JSON-сценария схемы v1")
+    record.add_argument(
+        "--config",
+        type=Path,
+        default=Path("fbg.toml"),
+        help="TOML-конфигурация с ключом portal_url (по умолчанию fbg.toml)",
+    )
+    return parser
+
+
+def _probe_portal(portal_url: str) -> None:
+    """Предстартовая проба доступности портала до запуска браузера.
+
+    Любой полученный HTTP-ответ — портал жив: 401/403/302 — стена аутентификации
+    или метод, не недоступность. Отказ соединения/DNS/таймаут (ответ получить не
+    удалось) — ConfigError с адресом и причиной: код 2 до создания сессии.
+    Метод GET, не HEAD: часть серверов отвергает HEAD соединением без ответа —
+    была бы ложная «недоступность». Тело ответа не читается.
+    """
+
+    request = urllib.request.Request(
+        portal_url,
+        headers={"User-Agent": f"fbg/{_package_version()}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=PORTAL_PROBE_TIMEOUT_S):
+            pass  # ответ получен; тело не читается
+    except urllib.error.HTTPError:
+        return  # любой HTTP-ответ, включая 4xx/5xx и редиректы, — портал отвечает
+    except urllib.error.URLError as exc:  # подкласс OSError: ловится раньше него
+        raise ConfigError(f"портал недоступен: {portal_url}: {exc.reason}") from exc
+    except OSError as exc:  # stray TimeoutError и прочие ошибки сокета
+        raise ConfigError(f"портал недоступен: {portal_url}: {exc}") from exc
+
+
+def _paired_log_path(artifact: Path) -> Path:
+    """Имя диагножурнала рядом с артефактом прогона/записи (follow-up V-4).
+
+    Пара по стеблю: x.json → x.log. Путь, уже оканчивающийся .log, получил бы
+    через with_suffix(".log") самого себя — журнал и артефакт совпали бы
+    (JSON затёр tee/журнал, следующая строка испортила бы JSON); такой путь
+    получает дополнительный суффикс: x.log → x.diag.log.
+    """
+
+    if artifact.suffix == ".log":
+        return artifact.with_suffix(".diag.log")
+    return artifact.with_suffix(".log")
+
+
+def _run(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    scenario = parse_scenario(args.scenario.read_bytes())
+    # Предстартовая проверка портала: недоступность видна до окна с кодом 2.
+    _probe_portal(config.portal_url)
+    # Семантика флага: argv сильнее TOML, TOML сильнее дефолта — единый мердж здесь.
+    repeat = config.repeat if args.repeat is None else args.repeat
+    report_path = config.report_path if args.report is None else args.report
+    # Автолог прогона (follow-up V-4): диагножурнал разрешения целей рядом с
+    # отчётом (<отчёт>.json → <отчёт>.log) на каждый run — без env-переключателя;
+    # шапка (команда/сценарий/отчёт), строки [resolve] допишет session. Отказ
+    # открытия журнала прогон не срывает (best-effort внутри diaglog). Имя
+    # журнала обязано расходиться с артефактом: путь, уже оканчивающийся
+    # .log, получил бы with_suffix(".log") самого себя — JSON-отчёт затёр бы
+    # собственный журнал.
+    open_diag_log(_paired_log_path(report_path))
+    diag_log(f"[diag] команда run: сценарий {args.scenario}, отчёт {report_path}")
+    print(f"Открываю портал {config.portal_url} ...")
+    session = BrowserSession(config.portal_url)
+    try:
+        # Реплей обязан иметь наблюдателя переходов — ровно один, биндинг инъекции
+        # в observe (AD-5): SPA-переходы после непереходных шагов не невидимы.
+        session.open(viewport=scenario.viewport, injection_mode=InjectionMode.OBSERVE)
+        _await_login_confirmation()
+        session.confirm_login()
+        # Снапшот окружения — один на прогон, сразу после подтверждения входа;
+        # версия браузера и режим окна — через интерфейс сессии (AD-9). Передаётся
+        # вниз неизменяемым, до отчёта доезжает тем же объектом.
+        env_profile = EnvProfile(
+            portal_profile=config.portal_profile,
+            portal_url=config.portal_url,
+            browser_version=session.browser_version(),
+            mode=session.runtime_mode(),
+            machine=platform.platform(),
+            python_version=platform.python_version(),
+        )
+        # Verbose-журнал: один экземпляр обоим потребителям событий прогресса
+        # (история 8); без --verbose наблюдателя нет — ни одного вызова.
+        journal = VerboseJournal() if args.verbose else None
+        replayer = Replayer(
+            session,
+            config.portal_url,
+            config.wait_strategy,
+            step_delay_ms=config.step_delay_budget_ms,
+            step_timeout_ms=config.step_timeout_ms,
+            step_idle_wait_ms=config.step_idle_wait_ms,
+            materialize_probe_max_ms=config.materialize_probe_max_ms,
+            observer=journal,
+        )
+        runner = BenchmarkRunner(
+            replayer,
+            repeat=repeat,
+            warmup=config.warmup,
+            env_profile=env_profile,
+            observer=journal,
+        )
+        print(
+            f"Прогон: {repeat} итерации(й), прогрев: {config.warmup}, "
+            f"стратегия ожидания '{config.wait_strategy.value}'."
+        )
+        report = runner.run(scenario)
+        write_report(report, report_path)
+        print(render_stdout(report))
+        # Наблюдаемость best-effort пропусков наведений (follow-up D-2(vii)):
+        # добавочная строка stdout только при непустом списке пропусков.
+        skipped_note = render_skipped_hovers(replayer.skipped_hover_steps)
+        if skipped_note is not None:
+            print(skipped_note)
+        # Наблюдаемость зонда материализации (follow-up V-1): добавочная строка
+        # stdout только при непустом списке активаций; JSON-отчёт v1 не меняется.
+        probe_note = render_materialize_probes(replayer.materialize_probe_steps)
+        if probe_note is not None:
+            print(probe_note)
+        print(f"Отчёт: {report_path}")
+        return 0 if report.outcome is Outcome.COMPLETED else 1
+    finally:
+        session.close()
+        close_diag_log()
+
+
+def _await_login_confirmation() -> None:
+    """Ждёт ручного входа; закрытый stdin или Ctrl+C до старта прогона — отказ сессии (AD-3)."""
+
+    try:
+        input(_LOGIN_PROMPT)
+    except EOFError as exc:
+        raise SessionError("вход не подтверждён: стандартный ввод закрыт") from exc
+    except KeyboardInterrupt as exc:
+        raise SessionError("прервано до начала прогона") from exc
+
+
+def _record(args: argparse.Namespace) -> int:
+    """Команда record: сквозной цикл записи пули (epic-recorder).
+
+    load_config → проба портала (недоступность — код 2 до открытия окна, как в
+    run) → сессия в режиме record (скрипт до первого документа, доставка ровно
+    одним биндингом, AD-4) → гейт входа → командный цикл консоли. Окно закрывается
+    в finally при любом исходе.
+    """
+
+    config = load_config(args.config)
+    _probe_portal(config.portal_url)
+    print(f"Открываю портал {config.portal_url} ...")
+    session = BrowserSession(config.portal_url)
+    try:
+        session.open(
+            viewport=_RECORD_VIEWPORT,
+            injection_mode=InjectionMode.RECORD,
+            css_path_max_depth=config.css_path_max_depth,
+            css_path_max_chars=config.css_path_max_chars,
+        )
+        _await_login_confirmation()
+        session.confirm_login()
+        return _record_loop(session, args.output)
+    finally:
+        session.close()
+
+
+def _fact_histogram(facts: Sequence[Mapping[str, object]]) -> str:
+    """Гистограмма типов фактов сегмента для строки статистики записи.
+
+    Детерминированная строка (алфавитный порядок имен типов): сколько фактов
+    каждого типа дошло до сборщика до свёртки в шаги — по ней видно фактическое
+    поведение сессии и потери доставки; факты без строкового type игнорируются.
+    """
+
+    counts: dict[str, int] = {}
+    for fact in facts:
+        kind = fact.get("type")
+        if isinstance(kind, str):
+            counts[kind] = counts.get(kind, 0) + 1
+    return ", ".join(f"{name} {counts[name]}" for name in sorted(counts))
+
+
+def _record_loop(session: BrowserSession, output: Path) -> int:
+    """Строчный цикл start/stop/save/quit (матрица I/O истории).
+
+    Шаги собирает только core.recorder; файл пишется через serialize_scenario —
+    строгий parse_scenario принимает его без правок. EOF и Ctrl+C завершают
+    без сохранения с кодом 1; quit — штатный выход с кодом 0; save продолжает
+    цикл (можно записать ещё и перезаписать файл). Автолог записи (follow-up
+    V-4): на входе открывается журнал рядом со сценарием (<сценарий>.json →
+    <сценарий>.log), каждая строка цикла печати идёт tee — stdout дословно
+    прежний, та же строка дописывается в журнал; журнал закрывается на всех
+    выходах.
+    """
+
+    def _echo(line: str) -> None:
+        """Tee строки цикла записи (follow-up V-4): print дословно прежнему
+        плюс допись той же строки в диагножурнал (отказ записи глушится
+        best-effort внутри diaglog)."""
+
+        print(line)
+        diag_log(line)
+
+    # Имя журнала обязано расходиться с выходным сценарием: путь, уже
+    # оканчивающийся .log, получил бы with_suffix(".log") самого себя — save
+    # записал бы JSON поверх tee-журнала и следующий _echo испортил бы файл.
+    open_diag_log(_paired_log_path(output))
+    _echo(f"Команды записи: {_RECORD_COMMANDS}.")
+    start_path: str | None = None
+    steps: list[Step] = []
+    recording = False
+    unsaved = False  # есть шаги, не попавшие в файл после последнего save
+    segment_index = 0
+    segment_started: float | None = None
+    try:
+        while True:
+            try:
+                command = input().strip()
+            except EOFError:
+                if recording:
+                    _echo("Запись ещё идёт: открытый сегмент будет потерян.")
+                _echo("Стандартный ввод закрыт: завершение без сохранения.")
+                _echo(
+                    f"[{datetime.now():%H:%M:%S}] Запись прервана: сегментов "
+                    f"{segment_index}, шагов всего {len(steps)}."
+                )
+                return 1
+            if command == "start":
+                if recording:
+                    _echo("Запись уже идёт: повторный start проигнорирован.")
+                    continue
+                session.consume_record_facts()  # факты до старта в шаги не попадают
+                if start_path is None:
+                    start_path = session.current_path()
+                recording = True
+                segment_index += 1
+                segment_started = time.monotonic()
+                _echo("Запись начата: выполняйте действия в окне портала.")
+                _echo(f"[{datetime.now():%H:%M:%S}] Сегмент {segment_index} открыт.")
+            elif command == "stop":
+                if not recording:
+                    _echo("Запись не активна: команда stop проигнорирована.")
+                    continue
+                recording = False
+                facts = session.consume_record_facts()
+                result = collect_result(facts, stream_from_open=False)
+                steps.extend(result.steps)
+                if result.steps:
+                    unsaved = True
+                _echo(
+                    f"Запись остановлена: добавлено шагов {len(result.steps)}, "
+                    f"всего {len(steps)}."
+                )
+                # Журнал записи: диагностические события (диалог/скачивание/
+                # вкладка) и SPA без действия-владельца (orphan_spa от сборщика)
+                # шагов не создают — видны только здесь, в stdout цикла.
+                for line in _record_journal_lines(facts, result.orphan_spa):
+                    _echo(line)
+                single_text = _single_text_targets_note(result.steps)
+                if single_text is not None:
+                    _echo(single_text)
+                segment_duration = (
+                    0.0 if segment_started is None else time.monotonic() - segment_started
+                )  # недостижимо: stop только при активной записи, где segment_started ставится
+                histogram = _fact_histogram(facts)
+                _echo(
+                    f"[{datetime.now():%H:%M:%S}] Сегмент {segment_index}: "
+                    f"{segment_duration:.1f} с, фактов {len(facts)}: "
+                    f"{histogram or 'нет'}."
+                )
+                segment_started = None
+            elif command == "save":
+                if recording:
+                    _echo("Запись ещё идёт: сначала остановите её командой stop.")
+                    continue
+                if not steps:
+                    _echo("Нет записанных шагов: файл не создан.")
+                    continue
+                if start_path is None:  # недостижимо: шаги появляются только после start
+                    _echo("Нет пути начала записи: файл не создан.")
+                    continue
+                scenario = build_scenario(start_path, _RECORD_VIEWPORT, steps)
+                output.write_text(serialize_scenario(scenario), encoding="utf-8")
+                unsaved = False
+                _echo(f"Сценарий сохранён: {output} (шагов: {len(steps)}).")
+            elif command == "quit":
+                if recording:
+                    _echo("Запись ещё идёт: открытый сегмент будет потерян.")
+                if steps and unsaved:
+                    _echo("Выход: несохранённые шаги потеряны.")
+                else:
+                    _echo("Выход.")
+                _echo(
+                    f"[{datetime.now():%H:%M:%S}] Запись завершена: сегментов "
+                    f"{segment_index}, шагов всего {len(steps)}."
+                )
+                return 0
+            else:
+                _echo(f"Неизвестная команда {command!r}. Доступны: {_RECORD_COMMANDS}.")
+    except KeyboardInterrupt:
+        if recording:
+            _echo("Запись ещё идёт: открытый сегмент будет потерян.")
+        _echo("Прервано (Ctrl+C): завершение без сохранения; сохранить можно было командой save.")
+        _echo(
+            f"[{datetime.now():%H:%M:%S}] Запись прервана: сегментов "
+            f"{segment_index}, шагов всего {len(steps)}."
+        )
+        return 1
+    finally:
+        close_diag_log()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа консольной команды ``fbg``; код возврата отражает исход."""
+
+    args = _build_parser().parse_args(argv)
+    try:
+        if args.command == "record":
+            return _record(args)
+        return _run(args)
+    except ContractValidationError as exc:
+        print(f"Контракт отклонён: {exc}", file=sys.stderr)
+        return 2
+    except ConfigError as exc:
+        print(f"Конфигурация: {exc}", file=sys.stderr)
+        return 2
+    except SessionError as exc:
+        print(f"Сессия: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Файлы: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -1,0 +1,39 @@
+.venv
+
+# Mac/OSX
+.DS_Store
+
+# Windows
+Thumbs.db
+
+# Editor directories and files
+.gigacode
+.idea
+.vscode
+.gigaide
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.code-workspace
+
+# Testing and debug output
+fbg-report*.json
+fbg-report*.log
+hitl-scenario*.json
+
+# Caches
+.mypy_cache
+.pytest_cache
+.ruff_cache
+__pycache__/
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+eggs/
+.eggs
+*.egg-info/
+*egg

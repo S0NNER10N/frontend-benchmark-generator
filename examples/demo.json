@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "start_path": "/main",
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "steps": [
+    {
+      "id": "29e9dfbf-afb4-41b0-a02b-37edac1c8442",
+      "type": "navigate",
+      "value": "/main",
+      "transition": "full",
+      "targets": []
+    },
+    {
+      "id": "3b60f090-a19a-461e-8cde-cdae4a54b1ef",
+      "type": "navigate",
+      "value": "/about",
+      "transition": "full",
+      "targets": []
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- Страница для ручного прогона examples/demo-steps.json (схема v1, все 8 типов шагов).
+     Запуск: в каталоге examples поднять локальный HTTP-сервер
+     (`python3 -m http.server 8000`), в fbg.toml указать portal_url = "http://localhost:8000",
+     затем `fbg run examples/demo-steps.json`. В правом верхнем углу журнал
+     исполненных событий: clicked | key:Enter | changed:opt2 | hovered |
+     mousedown@60,200 | mouseup@320,500 (окончательная прокрутка — scrollY 600). -->
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; height:2500px; font-family: sans-serif;">
+  <div style="padding:12px;">
+    <button id="btn">Нажми</button>
+    <input id="field" style="display:block; margin:8px 0;" placeholder="поле ввода">
+    <select id="sel" data-testid="sel" style="display:block; margin:8px 0;">
+      <option value="opt1">Один</option>
+      <option value="opt2">Два</option>
+    </select>
+    <div id="hover" style="width:100px; height:24px; margin:8px 0;">зона</div>
+  </div>
+  <div id="knob" style="position:absolute; left:40px; top:160px; width:40px; height:40px;
+       background:#4a7; border-radius:6px;"></div>
+  <div id="drop" style="position:absolute; left:280px; top:440px; width:120px; height:80px;
+       border:2px dashed #888;"></div>
+  <div id="log" style="position:fixed; top:4px; right:4px; background:#fff8;"></div>
+  <script>
+    const log = [];
+    function mark(tag) {
+      log.push(tag);
+      document.getElementById('log').textContent = log.join('|');
+    }
+    document.getElementById('btn').addEventListener('click', () => mark('clicked'));
+    document.getElementById('sel').addEventListener(
+      'change', e => mark('changed:' + e.target.value));
+    document.getElementById('hover').addEventListener('mouseenter', () => mark('hovered'));
+    document.addEventListener('keydown', e => mark('key:' + e.key));
+    // Клик по кнопке тоже порождает document-level mousedown/mouseup — такие
+    // события журналу не нужны, помечаем только координаты переноса.
+    function markMouse(tag, e) {
+      if (e.target.id === 'btn') return;
+      mark(tag + '@' + Math.round(e.pageX) + ',' + Math.round(e.pageY));
+    }
+    document.addEventListener('mousedown', e => markMouse('mousedown', e));
+    document.addEventListener('mouseup', e => markMouse('mouseup', e));
+  </script>
+</body>
+</html>

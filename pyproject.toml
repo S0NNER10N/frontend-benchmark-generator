@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fbg"
+version = "0.1.0"
+description = "fbg — генератор фронтенд-бенчмарков: реплей JSON-сценариев по порталу с замером настенного времени"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright==1.65.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    # Нижние границы — версии из Stack spine; точная фиксация установки — история 9.
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.5",
+]
+
+[project.scripts]
+fbg = "fbg.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+fbg = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+# follow-up V-3: keyword hint добавлен элементным методам протокола гейта,
+# BrowserSession и базовых фейков (conftest.FakeGateway). Подмены-наследники
+# в пинах перебора держат прежнюю сигнатуру по построению (пины без правок,
+# реплей передаёт hint только при вычисленном якоре) — несовместимость подписи
+# с расширенной базой ожидаема и локальна для этих двух тестовых модулей;
+# production-код остаётся под полной строгостью.
+[[tool.mypy.overrides]]
+module = ["tests.test_replay_steps", "tests.test_runner_iterations"]
+disable_error_code = ["override"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
