@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import signal
+import ssl
 import urllib.error
 import urllib.request
 import uuid
@@ -25,6 +26,7 @@ from fbg.cli import main as cli_main
 from fbg.cli.config import (
     DEFAULT_CSS_PATH_MAX_CHARS,
     DEFAULT_CSS_PATH_MAX_DEPTH,
+    DEFAULT_IGNORE_HTTPS_ERRORS,
     DEFAULT_MATERIALIZE_PROBE_MAX_MS,
     DEFAULT_PORTAL_PROFILE,
     DEFAULT_REPEAT,
@@ -89,6 +91,7 @@ def test_default_constants_are_pinned() -> None:
     """Дефолты — константы config.py; значения закреплены критериями истории."""
 
     assert DEFAULT_WAIT_STRATEGY is WaitStrategy.LOAD
+    assert DEFAULT_IGNORE_HTTPS_ERRORS is False
     assert DEFAULT_REPEAT == 1
     assert DEFAULT_WARMUP == 0
     assert DEFAULT_REPORT_PATH == "fbg-report.json"
@@ -117,13 +120,14 @@ def test_css_path_defaults_reexported_without_duplication() -> None:
 
 
 def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
-    """Только portal_url — остальные одиннадцать ключей применяются из констант
+    """Только portal_url — остальные двенадцать ключей применяются из констант
     config.py (таймаут шага, кап покоя и кап зонда материализации — через
     реэкспорт из replayer, пределы css-пути — через её реэкспорт из injection)."""
 
     config = load_config(_write_config(tmp_path, MINIMAL))
     assert config == Config(
         portal_url="https://portal.example",
+        ignore_https_errors=DEFAULT_IGNORE_HTTPS_ERRORS,
         wait_strategy=DEFAULT_WAIT_STRATEGY,
         repeat=DEFAULT_REPEAT,
         warmup=DEFAULT_WARMUP,
@@ -140,6 +144,7 @@ def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
 
 FULL_CONFIG = """\
 portal_url = "https://portal.example/"
+ignore_https_errors = true
 wait_strategy = "networkidle"
 repeat = 3
 warmup = 2
@@ -155,11 +160,12 @@ materialize_probe_max_ms = 900
 
 
 def test_full_config_resolves_all_keys(tmp_path: Path) -> None:
-    """Все двенадцать ключей: enum резолвнут, целые нормализованы, путь отчёта —
+    """Все тринадцать ключей: enum резолвнут, целые нормализованы, путь отчёта —
     Path, профиль портала — дословная строка."""
 
     config = load_config(_write_config(tmp_path, FULL_CONFIG))
     assert config.portal_url == "https://portal.example"  # завершающий слэш снят
+    assert config.ignore_https_errors is True
     assert config.wait_strategy is WaitStrategy.NETWORK_IDLE
     assert config.repeat == 3
     assert config.warmup == 2
@@ -214,6 +220,8 @@ def test_unknown_top_level_key_rejected_with_name(tmp_path: Path) -> None:
         (MINIMAL + 'materialize_probe_max_ms = "x"\n', "materialize_probe_max_ms"),
         (MINIMAL + 'wait_strategy = "lazy"\n', "wait_strategy"),
         (MINIMAL + "wait_strategy = 5\n", "wait_strategy"),  # нестроковое значение
+        (MINIMAL + 'ignore_https_errors = "true"\n', "ignore_https_errors"),
+        (MINIMAL + "ignore_https_errors = 1\n", "ignore_https_errors"),
         ("portal_url = 123\n", "portal_url"),
         ('portal_url = ""\n', "portal_url"),
         ('portal_url = "https://"\n', "portal_url"),  # схема без хоста
@@ -293,8 +301,9 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     captured["fail_urls"] = frozenset()  # URL, чей goto срывается (тест verbose-срыва)
 
     class FakeSession:
-        def __init__(self, portal_url: str) -> None:
+        def __init__(self, portal_url: str, *, ignore_https_errors: bool = False) -> None:
             sessions.append(portal_url)
+            captured["session_ignore_https_errors"] = ignore_https_errors
 
         def open(self, *, viewport: object, injection_mode: object) -> None:
             captured["opened"] = True
@@ -374,7 +383,10 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         captured["report_path"] = path
         return real_write_report(report, path)
 
-    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url: None)
+    def fake_probe(_portal_url: str, *, ignore_https_errors: bool = False) -> None:
+        captured["probe_ignore_https_errors"] = ignore_https_errors
+
+    monkeypatch.setattr(cli_main, "_probe_portal", fake_probe)
     monkeypatch.setattr(cli_main, "BrowserSession", FakeSession)
     monkeypatch.setattr(cli_main, "Replayer", SpyReplayer)
     monkeypatch.setattr(cli_main, "BenchmarkRunner", SpyRunner)
@@ -492,11 +504,15 @@ def test_run_writes_diag_log_with_resolve_journal_next_to_report(
 
     _write_config(tmp_path, MINIMAL)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url: None)
+    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url, **_kwargs: None)
     page = FakePortalPage()
 
-    def fake_session(portal_url: str) -> BrowserSession:
-        return BrowserSession(portal_url, page=page)
+    def fake_session(
+        portal_url: str, *, ignore_https_errors: bool = False
+    ) -> BrowserSession:
+        return BrowserSession(
+            portal_url, page=page, ignore_https_errors=ignore_https_errors
+        )
 
     monkeypatch.setattr(cli_main, "BrowserSession", fake_session)
     monkeypatch.setattr("builtins.input", lambda *_args: "")
@@ -525,11 +541,15 @@ def test_run_diag_log_name_never_collides_with_log_report(
 
     _write_config(tmp_path, MINIMAL)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url: None)
+    monkeypatch.setattr(cli_main, "_probe_portal", lambda _portal_url, **_kwargs: None)
     page = FakePortalPage()
 
-    def fake_session(portal_url: str) -> BrowserSession:
-        return BrowserSession(portal_url, page=page)
+    def fake_session(
+        portal_url: str, *, ignore_https_errors: bool = False
+    ) -> BrowserSession:
+        return BrowserSession(
+            portal_url, page=page, ignore_https_errors=ignore_https_errors
+        )
 
     monkeypatch.setattr(cli_main, "BrowserSession", fake_session)
     monkeypatch.setattr("builtins.input", lambda *_args: "")
@@ -580,6 +600,20 @@ def test_values_reach_services_as_typed_parameters(
     assert type(captured["repeat"]) is int
     assert isinstance(captured["report_path"], Path)
     assert captured["closed"] is True  # сессия закрыта в finally
+    assert captured["probe_ignore_https_errors"] is False
+    assert captured["session_ignore_https_errors"] is False
+
+
+def test_ignore_https_errors_flows_to_run_probe_and_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_config(tmp_path, MINIMAL + "ignore_https_errors = true\n")
+    monkeypatch.chdir(tmp_path)
+    captured = _install_fakes(monkeypatch)
+
+    assert _run_cli(str(_scenario_file(tmp_path))) == 0
+    assert captured["probe_ignore_https_errors"] is True
+    assert captured["session_ignore_https_errors"] is True
 
 
 def test_warmup_and_step_delay_flow_from_toml_to_services(
@@ -774,12 +808,27 @@ def test_probe_portal_accepts_successful_response(
 ) -> None:
     """Получен ответ — проба прошла; таймаут-константа cli реально используется."""
 
-    def responds(_request: object, timeout: float) -> object:
+    def responds(_request: object, timeout: float, context: object) -> object:
         assert timeout == cli_main.PORTAL_PROBE_TIMEOUT_S
+        assert context is None  # urllib применяет обычную проверку сертификата
         return nullcontext(object())
 
     monkeypatch.setattr(urllib.request, "urlopen", responds)
     cli_main._probe_portal("https://portal.example")  # не бросил — проба прошла
+
+
+def test_probe_portal_can_disable_certificate_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def responds(_request: object, timeout: float, context: object) -> object:
+        assert timeout == cli_main.PORTAL_PROBE_TIMEOUT_S
+        assert isinstance(context, ssl.SSLContext)
+        assert context.verify_mode is ssl.CERT_NONE
+        assert context.check_hostname is False
+        return nullcontext(object())
+
+    monkeypatch.setattr(urllib.request, "urlopen", responds)
+    cli_main._probe_portal("https://portal.example", ignore_https_errors=True)
 
 
 def test_probe_portal_treats_http_error_as_alive(
@@ -788,7 +837,7 @@ def test_probe_portal_treats_http_error_as_alive(
     """401/403/302 — полученный ответ: стена аутентификации или метод, а не
     недоступность; проба проходит и прогон продолжается прежним путём."""
 
-    def unauthorized(_request: object, timeout: float) -> object:
+    def unauthorized(_request: object, timeout: float, context: object) -> object:
         raise urllib.error.HTTPError(
             "https://portal.example", 401, "Unauthorized", Message(), None
         )
@@ -822,7 +871,7 @@ def test_probe_portal_rejects_when_no_response(
 ) -> None:
     """Отказ соединения/DNS/таймаут — ConfigError с адресом и причиной из исключения."""
 
-    def refuses(_request: object, timeout: float) -> object:
+    def refuses(_request: object, timeout: float, context: object) -> object:
         raise raised
 
     monkeypatch.setattr(urllib.request, "urlopen", refuses)
@@ -954,7 +1003,7 @@ def test_unreachable_portal_fails_before_browser(
     monkeypatch.chdir(tmp_path)
     captured = _install_fakes(monkeypatch)
 
-    def refuse(_portal_url: str) -> None:
+    def refuse(_portal_url: str, *, ignore_https_errors: bool = False) -> None:
         raise ConfigError(
             "портал недоступен: https://portal.example: [Errno 111] Connection refused"
         )
@@ -978,7 +1027,7 @@ def test_portal_behind_auth_wall_continues_run(
     monkeypatch.chdir(tmp_path)
     captured = _install_fakes(monkeypatch)
 
-    def unauthorized(_request: object, timeout: float) -> object:
+    def unauthorized(_request: object, timeout: float, context: object) -> object:
         raise urllib.error.HTTPError(
             "https://portal.example", 401, "Unauthorized", Message(), None
         )

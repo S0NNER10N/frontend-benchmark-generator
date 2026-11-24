@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import platform
+import ssl
 import sys
 import time
 import urllib.error
@@ -51,7 +52,7 @@ from fbg.models.errors import ContractValidationError
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import Step, TargetKind, Viewport, parse_scenario, serialize_scenario
 from fbg.platform.injection import InjectionMode
-from fbg.platform.session import BrowserSession, SessionError
+from fbg.platform.session import DEFAULT_IGNORE_HTTPS_ERRORS, BrowserSession, SessionError
 
 _LOGIN_PROMPT = "Войдите в портал в открывшемся окне, затем нажмите Enter здесь: "
 
@@ -206,14 +207,17 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _probe_portal(portal_url: str) -> None:
+def _probe_portal(
+    portal_url: str, *, ignore_https_errors: bool = DEFAULT_IGNORE_HTTPS_ERRORS
+) -> None:
     """Предстартовая проба доступности портала до запуска браузера.
 
     Любой полученный HTTP-ответ — портал жив: 401/403/302 — стена аутентификации
     или метод, не недоступность. Отказ соединения/DNS/таймаут (ответ получить не
     удалось) — ConfigError с адресом и причиной: код 2 до создания сессии.
     Метод GET, не HEAD: часть серверов отвергает HEAD соединением без ответа —
-    была бы ложная «недоступность». Тело ответа не читается.
+    была бы ложная «недоступность». Тело ответа не читается. Явный opt-out
+    отключает только проверку HTTPS-сертификата, не остальные проверки связи.
     """
 
     request = urllib.request.Request(
@@ -221,8 +225,11 @@ def _probe_portal(portal_url: str) -> None:
         headers={"User-Agent": f"fbg/{_package_version()}"},
         method="GET",
     )
+    context = ssl._create_unverified_context() if ignore_https_errors else None
     try:
-        with urllib.request.urlopen(request, timeout=PORTAL_PROBE_TIMEOUT_S):
+        with urllib.request.urlopen(
+            request, timeout=PORTAL_PROBE_TIMEOUT_S, context=context
+        ):
             pass  # ответ получен; тело не читается
     except urllib.error.HTTPError:
         return  # любой HTTP-ответ, включая 4xx/5xx и редиректы, — портал отвечает
@@ -250,7 +257,7 @@ def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     scenario = parse_scenario(args.scenario.read_bytes())
     # Предстартовая проверка портала: недоступность видна до окна с кодом 2.
-    _probe_portal(config.portal_url)
+    _probe_portal(config.portal_url, ignore_https_errors=config.ignore_https_errors)
     # Семантика флага: argv сильнее TOML, TOML сильнее дефолта — единый мердж здесь.
     repeat = config.repeat if args.repeat is None else args.repeat
     report_path = config.report_path if args.report is None else args.report
@@ -264,7 +271,9 @@ def _run(args: argparse.Namespace) -> int:
     open_diag_log(_paired_log_path(report_path))
     diag_log(f"[diag] команда run: сценарий {args.scenario}, отчёт {report_path}")
     print(f"Открываю портал {config.portal_url} ...")
-    session = BrowserSession(config.portal_url)
+    session = BrowserSession(
+        config.portal_url, ignore_https_errors=config.ignore_https_errors
+    )
     try:
         # Реплей обязан иметь наблюдателя переходов — ровно один, биндинг инъекции
         # в observe (AD-5): SPA-переходы после непереходных шагов не невидимы.
@@ -347,9 +356,11 @@ def _record(args: argparse.Namespace) -> int:
     """
 
     config = load_config(args.config)
-    _probe_portal(config.portal_url)
+    _probe_portal(config.portal_url, ignore_https_errors=config.ignore_https_errors)
     print(f"Открываю портал {config.portal_url} ...")
-    session = BrowserSession(config.portal_url)
+    session = BrowserSession(
+        config.portal_url, ignore_https_errors=config.ignore_https_errors
+    )
     try:
         session.open(
             viewport=_RECORD_VIEWPORT,

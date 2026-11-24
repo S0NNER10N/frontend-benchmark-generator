@@ -315,6 +315,39 @@ def _open_record_session(portal_url: str) -> BrowserSession:
     return session
 
 
+def test_chrome_record_barrier_retries_navigation_context_loss(
+    record_site: tuple[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Цепочка переходов может уничтожить контекст дважды подряд: барьер
+    повторяет временный отказ с паузой и дожидается нового документа."""
+
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = session._page
+        assert page is not None
+        original_evaluate = page.evaluate
+        invalidated = 0
+
+        def invalidate_twice(script: str, arg: object = None) -> object:
+            nonlocal invalidated
+            if script == "() => 0" and invalidated < 2:
+                invalidated += 1
+                return original_evaluate(
+                    "() => { location.href = '/second.html?invalidated="
+                    + str(invalidated)
+                    + "'; return new Promise(() => {}); }"
+                )
+            return original_evaluate(script, arg)
+
+        monkeypatch.setattr(page, "evaluate", invalidate_twice)
+
+        session.consume_record_facts()
+        assert invalidated == 2
+    finally:
+        session.close()
+
+
 def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:

@@ -1,20 +1,19 @@
 """Конфигурация распознаётся однократно в cli и передаётся вниз типизированно (AD-10).
 
 Имена ключей зафиксированы историей «Полный TOML-конфиг» и follow-up D-1/D-2:
-``portal_url`` (обязателен), ``wait_strategy``, ``repeat``, ``warmup``,
-``report_path``, ``step_delay_budget_ms``, ``step_timeout_ms``,
+``portal_url`` (обязателен), ``ignore_https_errors``, ``wait_strategy``, ``repeat``,
+``warmup``, ``report_path``, ``step_delay_budget_ms``, ``step_timeout_ms``,
 ``portal_profile``, ``css_path_max_depth``, ``css_path_max_chars``,
 ``step_idle_wait_ms`` (follow-up Q-1), ``materialize_probe_max_ms``
 (follow-up V-1) — все
 на верхнем уровне TOML, snake_case. Каждая семантическая ручка имеет ровно
 одну точку чтения и один дефолт (AD-10): точки чтения — здесь; дефолты —
-здесь, кроме ``step_timeout_ms``, ``step_idle_wait_ms`` и
-``materialize_probe_max_ms``, чьи дефолты принадлежат replayer
-(``DEFAULT_STEP_TIMEOUT_MS`` / ``DEFAULT_STEP_IDLE_WAIT_MS`` /
-``DEFAULT_MATERIALIZE_PROBE_MAX_MS``), и пределов css-пути follow-up D-2(v),
-чьи дефолты принадлежат platform.injection (``DEFAULT_CSS_PATH_MAX_DEPTH`` /
-``DEFAULT_CSS_PATH_MAX_CHARS``) и реэкспортируются ниже без дублирования
-значений. Перечислимые значения живут в ``models`` (готовый
+здесь, кроме реэкспортируемых ниже без дублирования значений. HTTPS-политика
+принадлежит platform.session; ``step_timeout_ms``, ``step_idle_wait_ms`` и
+``materialize_probe_max_ms`` — replayer (``DEFAULT_STEP_TIMEOUT_MS`` /
+``DEFAULT_STEP_IDLE_WAIT_MS`` / ``DEFAULT_MATERIALIZE_PROBE_MAX_MS``); пределы
+css-пути follow-up D-2(v) — platform.injection (``DEFAULT_CSS_PATH_MAX_DEPTH`` /
+``DEFAULT_CSS_PATH_MAX_CHARS``). Перечислимые значения живут в ``models`` (готовый
 ``WaitStrategy``). Неизвестный ключ или невалидное значение дают
 ``ConfigError`` до старта браузера. Чтение — stdlib ``tomllib``, сторонних
 TOML-парсеров нет.
@@ -33,6 +32,7 @@ from typing import Final
 # D-1/D-2 — ключ step_timeout_ms); кап сетевого покоя принадлежит replayer
 # (follow-up Q-1 — ключ step_idle_wait_ms); кап зонда материализации
 # принадлежит replayer (follow-up V-1 — ключ materialize_probe_max_ms);
+# HTTPS-политика принадлежит platform.session — владельцу браузерного контекста;
 # пределы структурного css-пути записи (follow-up D-2(v)) принадлежат
 # platform.injection — владельцу механики пути.
 from fbg.core.replayer.replayer import (
@@ -43,6 +43,7 @@ from fbg.core.replayer.replayer import DEFAULT_STEP_TIMEOUT_MS as DEFAULT_STEP_T
 from fbg.models.enums import WaitStrategy
 from fbg.platform.injection import DEFAULT_CSS_PATH_MAX_CHARS as DEFAULT_CSS_PATH_MAX_CHARS
 from fbg.platform.injection import DEFAULT_CSS_PATH_MAX_DEPTH as DEFAULT_CSS_PATH_MAX_DEPTH
+from fbg.platform.session import DEFAULT_IGNORE_HTTPS_ERRORS as DEFAULT_IGNORE_HTTPS_ERRORS
 
 #: Дефолт wait-стратегии до эксперимента OQ-1; единственная точка дефолта (AD-10).
 DEFAULT_WAIT_STRATEGY: Final[WaitStrategy] = WaitStrategy.LOAD
@@ -63,6 +64,7 @@ DEFAULT_PORTAL_PROFILE: Final[str] = "unspecified"
 _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
     {
         "portal_url",
+        "ignore_https_errors",
         "wait_strategy",
         "repeat",
         "warmup",
@@ -96,6 +98,7 @@ class Config:
     """
 
     portal_url: str
+    ignore_https_errors: bool
     wait_strategy: WaitStrategy
     repeat: int
     warmup: int
@@ -129,6 +132,9 @@ def load_config(path: Path) -> Config:
     _reject_unknown_keys(raw)
     return Config(
         portal_url=_read_portal_url(raw),
+        ignore_https_errors=_read_bool(
+            raw, "ignore_https_errors", DEFAULT_IGNORE_HTTPS_ERRORS
+        ),
         wait_strategy=_read_wait_strategy(raw),
         repeat=_read_int(raw, "repeat", DEFAULT_REPEAT, minimum=1),
         warmup=_read_int(raw, "warmup", DEFAULT_WARMUP, minimum=0),
@@ -198,6 +204,13 @@ def _read_wait_strategy(raw: Mapping[str, object]) -> WaitStrategy:
         raise ConfigError(
             f"ключ 'wait_strategy': неизвестная стратегия {value!r}; допустимо: {allowed}"
         ) from None
+
+
+def _read_bool(raw: Mapping[str, object], key: str, default: bool) -> bool:
+    value = raw.get(key, default)
+    if type(value) is not bool:
+        raise ConfigError(f"ключ '{key}' должен быть boolean, получено: {value!r}")
+    return value
 
 
 def _read_int(raw: Mapping[str, object], key: str, default: int, *, minimum: int) -> int:

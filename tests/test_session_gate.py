@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import time
+from typing import cast
+from unittest.mock import Mock
 
 import pytest
+from playwright.sync_api import Browser
 
 from fbg.models.enums import WaitStrategy
-from fbg.models.scenario import Target, TargetKind
+from fbg.models.scenario import Target, TargetKind, Viewport
 from fbg.platform.injection import (
     RECORD_BINDING_NAME,
     SPA_BINDING_NAME,
@@ -24,6 +27,7 @@ from fbg.platform.session import (
     SessionState,
     StrictAmbiguity,
     TargetNotFound,
+    _new_context,
 )
 
 from .conftest import FakeKeyboard, FakeLocator, FakeMouse, FakePortalPage
@@ -164,6 +168,42 @@ def test_record_facts_accumulate_and_drain_in_order() -> None:
     facts = session.consume_record_facts()
     assert [fact["type"] for fact in facts] == ["click", "spa", "epoch_end"]
     assert session.consume_record_facts() == ()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_attempts"),
+    [
+        ("backend broken", 1),
+        ("Page.evaluate: Execution context was destroyed during navigation", 5),
+    ],
+)
+def test_record_barrier_retry_is_specific_bounded_and_preserves_facts(
+    monkeypatch: pytest.MonkeyPatch, message: str, expected_attempts: int
+) -> None:
+    page = FakePortalPage()
+    session = _confirmed_record_session(page)
+    page.simulate_record_batch('[{"type": "click"}]')
+    original_evaluate = page.evaluate
+    attempts = 0
+    sleeps: list[float] = []
+
+    def fail_evaluate(script: str, arg: object = None) -> object:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError(message)
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(page, "evaluate", fail_evaluate)
+    monkeypatch.setattr("fbg.platform.session.time.sleep", fake_sleep)
+    with pytest.raises(SessionError, match="синхронизация доставки биндинга"):
+        session.consume_record_facts()
+
+    assert attempts == expected_attempts
+    assert sleeps == [0.05] * (expected_attempts - 1)
+    monkeypatch.setattr(page, "evaluate", original_evaluate)
+    assert session.consume_record_facts() == ({"type": "click"},)
 
 
 def test_record_facts_accumulate_only_in_record_mode() -> None:
@@ -554,6 +594,22 @@ def test_runtime_mode_reflects_window_mode() -> None:
     assert (
         BrowserSession(PORTAL_URL, page=FakePortalPage(), headless=True).runtime_mode()
         == "headless"
+    )
+
+
+@pytest.mark.parametrize("ignore_https_errors", [False, True])
+def test_new_context_passes_https_verification_policy(ignore_https_errors: bool) -> None:
+    browser = Mock()
+
+    _new_context(
+        cast(Browser, browser),
+        Viewport(width=800, height=600),
+        ignore_https_errors=ignore_https_errors,
+    )
+
+    browser.new_context.assert_called_once_with(
+        viewport={"width": 800, "height": 600},
+        ignore_https_errors=ignore_https_errors,
     )
 
 
