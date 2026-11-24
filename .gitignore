@@ -17,11 +17,13 @@ Thumbs.db
 *.sln
 *.sw?
 *.code-workspace
+_bmad/
 
 # Testing and debug output
 fbg-report*.json
 fbg-report*.log
 hitl-scenario*.json
+hitl-scenario*.log
 
 # Caches
 .mypy_cache
