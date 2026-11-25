@@ -103,6 +103,16 @@ class FakeLocator:
             return None
         return list(chains[self._index])
 
+    def evaluate(
+        self, script: str, arg: object = None, *, timeout: float | None = None
+    ) -> object:
+        """Живая грань Playwright умеет evaluate; подмена отвечает маркером
+        «метка контейнера» из ``container_label_descriptions`` — механика
+        пропуска контейнерных label-целей при реплее (HITL IFT 2026-11-25).
+        Скрипт и аргумент не разбираются: маркер задаёт описание локатора."""
+
+        return self.description in self._page.container_label_descriptions
+
 
 class FakeKeyboard:
     """Грань клавиатуры: нажатия записываются."""
@@ -223,6 +233,10 @@ class FakePortalPage:
         #: «тег[:nth-child(k)]» снизу вверх, follow-up V-3): механика chain()
         #: структурного уточнения; нет записи — чтение родословной не удаётся.
         self.match_chains: dict[str, tuple[tuple[str, ...], ...]] = {}
+        #: Описания label-целей, чья метка принадлежит контейнеру (механика
+        #: пропуска контейнерных меток при реплее, HITL IFT 2026-11-25):
+        #: FakeLocator.evaluate отвечает True для этих описаний.
+        self.container_label_descriptions: frozenset[str] = frozenset()
 
     def goto(self, url: str, *, wait_until: str) -> object:
         if url in self.fail_urls:

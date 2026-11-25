@@ -715,6 +715,68 @@ def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: P
     assert gateway.diagnose_calls == [["text:ИИ-решения", "css:a:nth-child(23)"]]
 
 
+def test_exhaustion_tail_names_current_document(tmp_path: Path) -> None:
+    """Хвост-аудит называет документ живой сессии (регрессия HITL ИФТ
+    2026-11-25): после полного перехода шага 22 цели отсутствовали, а из отчёта
+    нельзя было понять, В КАКОМ документе произошло исчерпание — URL добавляется
+    после вердиктов у гейта с current_url; подмены без метода хвост не меняют
+    (прежние пины дословны), отказ чтения URL — тоже."""
+
+    class UrlGateway(FakeGateway):
+        def __init__(self, root: Path, url: object) -> None:
+            super().__init__(root)
+            self._url = url
+
+        def current_url(self) -> str:
+            url = self._url
+            if not isinstance(url, str) or not url:
+                raise SessionError("URL текущей страницы не получен")
+            return url
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = UrlGateway(tmp_path, "https://portal.example/arch/main")
+    gateway.missing_targets = frozenset({"text:нет такого"})
+    raw = _raw([_step("click", targets=[{"kind": "text", "value": "нет такого"}])])
+
+    with pytest.raises(RunAborted) as err:
+        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    assert str(err.value) == (
+        "шаг 1 (click): цель не найдена; "
+        "проверены кандидаты: text='нет такого'; "
+        "диагностика: text='нет такого': нет в DOM"
+        "; документ: https://portal.example/arch/main"
+    )
+
+
+def test_exhaustion_tail_survives_document_read_failure(tmp_path: Path) -> None:
+    """Отказ чтения URL (SessionError гейта) и порченый тип гасятся: хвост
+    остаётся дословно прежним — диагностика добавочная и abort не маскирует."""
+
+    class BrokenUrlGateway(FakeGateway):
+        def current_url(self) -> str:
+            raise SessionError("URL текущей страницы не получен")
+
+    class WrongTypeGateway(FakeGateway):
+        def current_url(self) -> str:
+            return 12345  # type: ignore[return-value]
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    for gateway_class in (BrokenUrlGateway, WrongTypeGateway):
+        gateway = gateway_class(tmp_path)
+        gateway.missing_targets = frozenset({"text:нет такого"})
+        raw = _raw([_step("click", targets=[{"kind": "text", "value": "нет такого"}])])
+
+        with pytest.raises(RunAborted) as err:
+            _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+        assert str(err.value) == (
+            "шаг 1 (click): цель не найдена; "
+            "проверены кандидаты: text='нет такого'; "
+            "диагностика: text='нет такого': нет в DOM"
+        )
+
+
 def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
     """Аудит — только на исчерпании перебора (follow-up V-2): немедленный
     ActionFailed-срыв шага (R8) идёт прежним текстом без хвоста, диагностика

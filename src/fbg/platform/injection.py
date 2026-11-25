@@ -14,8 +14,9 @@ addScriptToEvaluateOnNewDocument + Runtime.addBinding. Режим record реа�
 dragstart/dragend HTML5-переноса) наполняют буфер страницы; значение
 пароля маскируется на странице, решение о шагах принимает core.recorder;
 дескриптор цели несёт кандидатов семантики (test-id; условная label — страница
-ставит её только при пустом тексте, осмотр SUT 2026-11-21 против overscope
-контейнерных меток nav/диалогов; видимый текст; placeholder), css-запасной
+ставит её только при пустом тексте и только с управляющего узла: контейнерные
+метки nav/диалогов не пишутся — overscope, регрессия HITL IFT 2026-11-25;
+видимый текст; placeholder), css-запасной
 рубеж (тег + валидные классы, регулярка с якорями исключает инъекцию в
 селектор) и два дизамбигуатора follow-up D-1/D-2: счётчик совпадений текста
 (факт клика; подсчёт с ранним выходом на втором совпадении — на mouseover-потоке
@@ -319,6 +320,27 @@ _RECORD_SOURCE: Final[str] = """(() => {
     if (parts.length < 2) return null;
     return parts;
   };
+  // Метка не-поля принимается только с управляющего узла (собственного или
+  // предка): aria-label контейнера (nav «Меню», диалог) описывает область, а не
+  // кликнутый иконочный элемент, и реплей по ней целится в чужой узел —
+  // регрессия HITL IFT 2026-11-25 (клики по шевронам раскрывали не те ветви,
+  // записанный сценарий срывался на пункте меню). Отсутствие метки безопасно:
+  // css-кандидат и структурный путь описывают клик дословно, а подпись
+  // собственного контрола (иконочная кнопка без текста) сохраняется.
+  const LABEL_CONTROL_SELECTOR = [
+    'button', 'a', 'input', 'select', 'textarea', 'summary',
+    '[role="button"]', '[role="link"]', '[role="menuitem"]',
+    '[role="menuitemcheckbox"]', '[role="menuitemradio"]', '[role="treeitem"]',
+    '[role="tab"]', '[role="switch"]', '[role="checkbox"]', '[role="radio"]',
+    '[role="option"]', '[role="combobox"]', '[role="textbox"]',
+    '[role="searchbox"]', '[role="spinbutton"]', '[role="slider"]',
+  ].join(', ');
+  const labelOwner = (element, labelled) => {
+    if (!labelled) return null;
+    if (labelled === element) return labelled;
+    if (typeof labelled.matches !== 'function') return null;
+    return labelled.matches(LABEL_CONTROL_SELECTOR) ? labelled : null;
+  };
   const describe = (element) => {
     const field = isTextField(element);
     // Поле целим только по его собственным атрибутам: closest к предкам дал бы
@@ -327,18 +349,20 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const labelled = element.closest ? element.closest('[aria-label]') : null;
     const raw = field ? '' : (element.innerText || element.textContent || '');
     const text = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
-    // Предковая aria-label читается, но пишется только при пустом тексте:
-    // контейнерные метки (nav, диалог «О версии») перебили бы текст пункта
-    // меню (overscope, осмотр SUT 2026-11-21), а у иконочных кнопок без
-    // текста подпись остаётся единственной опознаваемой целью. Порядок
-    // кандидатов сборщика решён follow-up D-1/D-2 и D-1(4): test-id → части
-    // конкатената при единственном совпадении → text при единственном
+    // Предковая aria-label читается, но пишется только при пустом тексте и
+    // только с управляющего узла: контейнерные метки (nav, диалог «О версии»)
+    // не описывают кликнутый узел (overscope, осмотр SUT 2026-11-21; реплей
+    // по такой метке целится в чужой элемент — регрессия HITL IFT 2026-11-25),
+    // а у иконочных кнопок без текста подпись остаётся опознаваемой целью.
+    // Порядок кандидатов сборщика решён follow-up D-1/D-2 и D-1(4): test-id →
+    // части конкатената при единственном совпадении → text при единственном
     // совпадении → сразу за ним стабилизированный префикс → label → css →
     // демотированный text с его префиксом рядом → css-путь (замыкает всегда);
     // канон порядка живёт в _interaction_targets сборщика.
+    const owner = field ? null : labelOwner(element, labelled);
     const label = field
       ? (element.getAttribute('aria-label') || boundLabel(element))
-      : (text.length > 0 ? null : (labelled ? labelled.getAttribute('aria-label') : null));
+      : (text.length > 0 || owner === null ? null : owner.getAttribute('aria-label'));
     const placeholder = field ? (element.getAttribute('placeholder') || null) : null;
     return {
       test_id: field

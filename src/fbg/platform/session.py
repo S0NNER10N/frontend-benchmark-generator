@@ -802,6 +802,20 @@ class BrowserSession:
         self._record_facts.clear()
         return facts
 
+    def current_url(self) -> str:
+        """Полный URL текущего документа — диагностика срыва шага (хвост-аудит
+        исчерпания кандидатов и журналы разрешения, регрессия HITL ИФТ
+        2026-11-25: после полного перехода отчёт не показывал, В КАКОМ документе
+        цели отсутствуют). NavigationGateway не расширяет (AD-3): replayer
+        обращается утино через getattr — подмены гейта метода не несут и прежних
+        дополнений не видят."""
+
+        page = self._require_run_state()
+        url = getattr(page, "url", None)
+        if not isinstance(url, str) or not url:
+            raise SessionError("URL текущей страницы не получен")
+        return url
+
     def current_path(self) -> str:
         """Путь (pathname) текущего документа без хоста — аксессор cli для
         start_path сценария на момент start; NavigationGateway не расширяет
@@ -1019,13 +1033,27 @@ class BrowserSession:
                 else "нет"
             )
         )
-        try:
-            face = _locator_for(page, target)
-            operation(
-                _resolve_single_visible(
-                    face, anchor, semantic=target.kind is not TargetKind.CSS
-                )
+        face = _resolve_single_visible(
+            _locator_for(page, target),
+            anchor,
+            semantic=target.kind is not TargetKind.CSS,
+        )
+        if target.kind is TargetKind.LABEL and _label_owner_is_container(face):
+            # Контейнерная aria-label (nav «Меню», диалог) описывает область, а
+            # не кликнутый узел: клик по контейнеру попадает в его центр —
+            # произвольный потомок, состояние страницы уходит от записи
+            # (регрессия HITL IFT 2026-11-25). Кандидат уступает css и
+            # структурному пути штатным перебором targets[].
+            _resolve_debug_log(
+                f"цель {target.kind.value}={target.value!r}: "
+                "метка контейнера (не управляющий узел) → TargetNotFound"
             )
+            raise TargetNotFound(
+                f"цель label={target.value!r}: метка принадлежит контейнеру, "
+                "действие над ним не исполняется"
+            )
+        try:
+            operation(face)
         except PlaywrightTimeoutError as exc:
             _resolve_debug_log(
                 f"цель {target.kind.value}={target.value!r}: TargetNotFound (таймаут)"
@@ -1149,6 +1177,36 @@ _CHAIN_ANCESTRY_JS: Final[str] = """(el) => {
 #: прежним best-effort (None — клон без цепи).
 _CHAIN_EVAL_TIMEOUT_MS: Final[int] = 250
 
+#: Мгновенная проверка «label-цель указывает на контейнер, а не на
+#: управляющий узел» (регрессия HITL IFT 2026-11-25): контейнерная aria-label
+#: (nav «Меню», диалог, список) описывает область, и клик по ней Playwright
+#: исполняет в центре контейнера — событие получает произвольный потомок.
+#: Запись теперь такую метку не пишет (injection.labelOwner), но сценарии
+#: прежних записей её несут: кандидат отвергается, перебор идёт к css и
+#: структурному пути. Метки управляющих узлов (button, a, поля, роли пунктов
+#: меню/дерева/табов) контейнерами не считаются.
+_LABEL_CONTAINER_JS: Final[str] = """(el) => {
+    if (!el || el.nodeType !== 1) {
+        return false;
+    }
+    const containerTags = [
+        'html', 'body', 'nav', 'main', 'header', 'footer', 'aside', 'section',
+        'article', 'form', 'dialog', 'ul', 'ol', 'table', 'thead', 'tbody',
+        'tfoot', 'tr',
+    ];
+    if (containerTags.indexOf(el.tagName.toLowerCase()) !== -1) {
+        return true;
+    }
+    const containerRoles = [
+        'navigation', 'main', 'banner', 'contentinfo', 'complementary',
+        'region', 'form', 'dialog', 'group', 'list', 'listbox', 'menu',
+        'menubar', 'tree', 'treegrid', 'grid', 'table', 'tablist', 'toolbar',
+        'radiogroup', 'article', 'document',
+    ];
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return containerRoles.indexOf(role) !== -1;
+}"""
+
 
 def _parse_chain_segment(segment: str) -> _ChainSegment | None:
     """Сегмент цепочки «тег[:nth-child(k)]» → (тег в нижнем регистре, индекс).
@@ -1228,6 +1286,30 @@ def _read_element_chain(face: ElementFace) -> list[str] | None:
     except Exception:
         return None
     return _normalized_chain(raw)
+
+
+def _label_owner_is_container(face: ElementFace) -> bool:
+    """Проверка «метка описывает контейнер» для label-цели (регрессия HITL IFT
+    2026-11-25): контейнерные aria-label (nav «Меню», диалоги, списки) не
+    описывают кликнутый узел — операция по такому кандидату попадает в центр
+    контейнера и уводит состояние страницы от записи; кандидат уступает css и
+    структурному пути штатным перебором targets[].
+
+    Живая грань Playwright проверяется evaluate-JS в окне _CHAIN_EVAL_TIMEOUT_MS
+    (никаких дефолтных 30 с); грань без evaluate (подмены тестов прежней
+    сигнатуры) и отказ механики — False: прежний путь операции сохраняется,
+    реальную поломку вскроет сам перебор. Проверка выполняется только для
+    kind=label, остальные цели её не касаются.
+    """
+
+    evaluate = getattr(face, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        raw: object = evaluate(_LABEL_CONTAINER_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+    except Exception:
+        return False
+    return raw is True
 
 
 def _common_suffix_depth(
