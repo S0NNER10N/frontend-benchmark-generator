@@ -1,0 +1,136 @@
+tests/test_record_chrome.py
+  s_3bc05051da8f21::t_c821bf61944b6e 309-329,334
+  s_3bc05051da8f21::t_5fd69eb4025602 348
+  s_3bc05051da8f21::t_cac208cf54a7c7 262-308,347
+  s_3bc05051da8f21::t_faf38c0f21b4a3 34-38
+  s_3bc05051da8f21::t_ca68837b621d89 1213
+  s_3bc05051da8f21::t_0233c69893ce87 1184-1185,1246-1268,1271-1357
+  s_3bc05051da8f21::t_6a8f060f466000 1186-1212,1214-1245
+  s_3bc05051da8f21::t_5b0b7c2701592a 1269-1270
+_bmad-output/initiative-frontend-benchmark-generator/architecture-frontend-benchmark-generator/architecture-frontend-benchmark-generator.md
+  s_3bc05051da8f21::t_0fb98b5accdfb2 70,74
+_bmad-output/initiative-frontend-benchmark-generator/tickets/tickets.toml
+  s_3bc05051da8f21::t_9d45d11d799208 18-24
+src/fbg/core/recorder/__init__.py
+  s_3bc05051da8f21::t_f26260ef74f53f 188-191,197
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-write-actions/epic-write-actions.md
+  s_3bc05051da8f21::t_2431c0493c1c4f 1-66
+tests/test_injection_observe.py
+  s_3bc05051da8f21::t_23baf4e02da38c 145-155
+  s_3bc05051da8f21::t_41e30700c40e99 103
+  s_3bc05051da8f21::t_4201d8e6ae89ed 400-401,409-416,419-420,426-434,437-441
+  s_3bc05051da8f21::t_037eebade8f725 254-256
+  s_3bc05051da8f21::t_fc3d919ac3e25a 280-281,284,286
+  s_3bc05051da8f21::t_f448bc9db7b584 92-102,104-113
+  s_3bc05051da8f21::t_8c843809548852 402-408,417-418,421-425,435-436
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-follow-up-1-3-full-reload-plan.md
+  s_3bc05051da8f21::t_0ddf551f852ea9 38
+  s_3bc05051da8f21::t_3beabde88bbba5 87-99
+  s_3bc05051da8f21::t_d0da8035594ff7 76
+  s_3bc05051da8f21::t_afd267b7a55015 60-62
+  s_3bc05051da8f21::t_8d7de15b5387a6 69
+  s_3bc05051da8f21::t_c123684bdf8b57 51
+  s_3bc05051da8f21::t_8f7aa7a16300a8 1-5,7-10,15-25,27-29,31,33-37,39-42,44-48,50,52-54,56-59,63-64,66-68,70-74,80-81,85-86,117-118,121-131
+  s_3bc05051da8f21::t_b0d456fa0e6d81 77-78
+  s_3bc05051da8f21::t_59b457b0699215 83
+  s_3bc05051da8f21::t_6bec953ad4f837 120
+  s_3bc05051da8f21::t_41a472c04ed0b3 30
+  s_3bc05051da8f21::t_48ae694407d911 82,84
+  s_3bc05051da8f21::t_519d35b8bfd192 65
+  s_3bc05051da8f21::t_a850985ff9adcc 75
+  s_3bc05051da8f21::t_30c99f28538c51 6,11-12
+  s_3bc05051da8f21::t_14aaa6b3f9bdbe 119
+  s_3bc05051da8f21::t_5374689ec8b1e1 55
+  s_3bc05051da8f21::t_2c0bc3f476532b 79
+  s_3bc05051da8f21::t_8b36f671a2830c 43
+  s_3bc05051da8f21::t_bbaf240593e054 49
+  s_3bc05051da8f21::t_227623f399d100 13-14
+  s_3bc05051da8f21::t_f9df16d8c1e1ed 26,32
+  s_3bc05051da8f21::t_b016c844a59488 100-101
+  s_3bc05051da8f21::t_c5ba9076cbf33c 102-116
+tests/test_session_gate.py
+  s_3bc05051da8f21::t_fcf0c17555ff08 646-659
+  s_3bc05051da8f21::t_39bdba23ad5e54 660-675,680-711,715-727
+  s_3bc05051da8f21::t_cbd9ad6f8068bc 560-631
+  s_3bc05051da8f21::t_04fc8a439c1ac6 712-714
+  s_3bc05051da8f21::t_89330061cf0583 676-679
+src/fbg/platform/session.py
+  s_3bc05051da8f21::t_030ad3a824074e 923-926
+  s_3bc05051da8f21::t_43841921a96599 543-549,557-558
+  s_3bc05051da8f21::t_7634717aa69bb9 51-53
+  s_3bc05051da8f21::t_1ddde4b36eb37f 390-391
+  s_3bc05051da8f21::t_a7b1f1a9924d76 431-433
+  s_3bc05051da8f21::t_459b42eb79f4ac 825
+  s_3bc05051da8f21::t_fa00eb093b75c0 796-798,803,808-824,826-831
+  s_3bc05051da8f21::t_545a397e32ba30 725-727
+  s_3bc05051da8f21::t_7255d5fef472d8 715-724,732
+  s_3bc05051da8f21::t_b7bcd98bb02e60 832
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-write-actions/tickets/tickets.toml
+  s_3bc05051da8f21::t_a4ba448c7525a5 1-93
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-write-actions/tickets/story-w-1-plan.md
+  s_3bc05051da8f21::t_f5fe06739bc897 118
+  s_3bc05051da8f21::t_22acb9fba409d1 108,110
+  s_3bc05051da8f21::t_df989e372d014b 6
+  s_3bc05051da8f21::t_4b0884fe33ebc1 11-12
+  s_3bc05051da8f21::t_983ce1cedade9e 89-90
+  s_3bc05051da8f21::t_68457e3751cdff 97-100,103-104,106-107,109,111
+  s_3bc05051da8f21::t_a68ffd41d5c895 86-88
+  s_3bc05051da8f21::t_e8e8ba7d05663f 84
+  s_3bc05051da8f21::t_cc912594edeb46 1-5,7-10,15-25,27-29,31-42,45-50,53,56,58-63,71-83,85,91-92,95-96,112-113,117,119-128
+  s_3bc05051da8f21::t_88adc86aa6bda3 114-116
+  s_3bc05051da8f21::t_5e580ff365b41b 105
+  s_3bc05051da8f21::t_51d0640e3d4206 101-102
+  s_3bc05051da8f21::t_094fbfdb6af2e6 93-94
+  s_3bc05051da8f21::t_379eebf1bda192 13-14
+  s_3bc05051da8f21::t_46ceab1ca50ea4 26
+  s_3bc05051da8f21::t_fae467c8d947cd 30
+  s_3bc05051da8f21::t_dbdc021e3bcf3b 43-44
+  s_3bc05051da8f21::t_c182c9e91129ae 51-52
+  s_3bc05051da8f21::t_72d4047bc9eea4 54-55
+  s_3bc05051da8f21::t_84cc53b008f4eb 57
+  s_3bc05051da8f21::t_953a018d055094 64-66,68-70
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/tickets.toml
+  s_3bc05051da8f21::t_aa6f23e55195a5 114-118,121-129
+  s_3bc05051da8f21::t_3aa7beec60bbfc 119
+  s_3bc05051da8f21::t_fc6d3ea8f8d43c 120
+src/fbg/platform/injection.py
+  s_3bc05051da8f21::t_d103adecd21b10 19-21
+  s_3bc05051da8f21::t_f916b0667545e8 193-201,210-211
+  s_3bc05051da8f21::t_e9f792aed748de 430,458
+  s_3bc05051da8f21::t_1f4ecff7f60966 112-119
+  s_3bc05051da8f21::t_88bf6b107d16de 8-12
+  s_3bc05051da8f21::t_3dad1091b8dbd4 110
+  s_3bc05051da8f21::t_16f9d25d3d61c3 191-192,206-209,212-221
+  s_3bc05051da8f21::t_d36f80aeab3a47 443-445
+  s_3bc05051da8f21::t_8d774d26399708 104-108
+  s_3bc05051da8f21::t_04dd1647111c81 102-103
+  s_3bc05051da8f21::t_0840a5966ab5db 58-60
+tests/test_cli_record.py
+  s_3bc05051da8f21::t_a362d69ed7a03e 751-793
+tests/test_recorder.py
+  s_3bc05051da8f21::t_1d0a5bf2528f80 1107-1125
+  s_3bc05051da8f21::t_8985457b15c07b 1070-1106
+  s_3bc05051da8f21::t_e66e126c8aff90 9-10
+  s_3bc05051da8f21::t_7cae3be2acc9f9 16-17
+  s_3bc05051da8f21::t_01dd38eba012df 1019-1021
+src/fbg/cli/main.py
+  s_3bc05051da8f21::t_d6930a7ce33c34 15-16
+  s_3bc05051da8f21::t_8ca7881614eedf 148-168
+  s_3bc05051da8f21::t_9999b263d75ecf 487-491
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "ef04c2e23c661e65eef30e740285ed614462a6e7",
+  "prompts": {},
+  "sessions": {
+    "s_3bc05051da8f21": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "a318c681-c6ed-4644-ab50-13c142b2cf0a",
+        "model": "DeepSeek-V4.1-Flash-1017"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
