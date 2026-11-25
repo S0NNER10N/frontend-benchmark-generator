@@ -1,0 +1,45 @@
+tests/test_session_gate.py
+  s_bddfd6294083ee::t_a0cc7c516e7899 1368-1396
+src/fbg/core/replayer/replayer.py
+  s_bddfd6294083ee::t_6a43b2b9b48387 566-584,590-592,610-611
+  s_bddfd6294083ee::t_baeb6abe5ed651 450-452
+  s_bddfd6294083ee::t_c29693959a2981 464
+  s_bddfd6294083ee::t_066303bcbb0a67 468
+src/fbg/platform/session.py
+  s_bddfd6294083ee::t_1303f4311e99a6 1180-1209
+  s_bddfd6294083ee::t_191ae8f5958b86 1291-1314
+  s_bddfd6294083ee::t_ad3c9b9127ee9c 805-818
+  s_bddfd6294083ee::t_ee01e38b719ed2 1036-1049,1051-1056
+src/fbg/platform/injection.py
+  s_bddfd6294083ee::t_060e3f8a7f8f90 17-19
+  s_bddfd6294083ee::t_4548066334ece3 323-343,352-358,362,365
+tests/conftest.py
+  s_bddfd6294083ee::t_0ecfa40e56eff9 106-115
+  s_bddfd6294083ee::t_2c83e506d33108 236
+  s_bddfd6294083ee::t_0ef25af91f0200 237-239
+tests/test_injection_observe.py
+  s_bddfd6294083ee::t_5b36562a0681bc 390-394,409-413,415-416
+tests/test_record_chrome.py
+  s_bddfd6294083ee::t_e84d636e31e8d3 276,279-287
+  s_bddfd6294083ee::t_27253cb8a0cc7b 310
+  s_bddfd6294083ee::t_8732755dc9f312 256-275,277-278,288-291
+  s_bddfd6294083ee::t_3869c1b9594ff0 1019-1091
+tests/test_replay_steps.py
+  s_bddfd6294083ee::t_839e34354c0dd2 718-779
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "98d90c6448f9d4c25422970c8a72b966508ef2e5",
+  "prompts": {},
+  "sessions": {
+    "s_bddfd6294083ee": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "30b9749a-a32e-4059-b709-00d343eb333a",
+        "model": "openai::GLM-5.3-Flash"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
