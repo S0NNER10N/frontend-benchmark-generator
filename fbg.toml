@@ -1,8 +1,10 @@
 # Конфигурация fbg 
 # Обязательный ключ — portal_url; остальные ключи эпика опциональны: ignore_https_errors, wait_strategy, repeat, warmup,
 # report_path, step_delay_budget_ms, portal_profile, css_path_max_depth, css_path_max_chars — дефолты живут в src/fbg/cli/config.py.
-portal_url = "https://seaf-archtool-26-11-24-1645-da2578.archtool.cicd-01.seaf.infra"
-ignore_https_errors = true
+#portal_url = "https://seaf-ift.delta.sbrf.ru"
+#ignore_https_errors = true
+portal_url = "https://seaf.sberbank.ru"
+ignore_https_errors = false
 css_path_max_depth = 100
 css_path_max_chars = 2000
 step_timeout_ms = 15000

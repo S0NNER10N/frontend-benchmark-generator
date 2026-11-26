@@ -447,7 +447,9 @@ class Replayer:
         поздний кандидат. Исчерпание списка — срыв шага с перечнем проверенных
         кандидатов (AD-8, FR-22), к которому добавляется мгновенный хвост-аудит
         целей (follow-up V-2): счётчик совпадений и видимость каждого кандидата
-        делают класс отказа диагностируемым из отчёта. Прочий ActionFailed
+        делают класс отказа диагностируемым из отчёта; следом — документ, в
+        котором аудит исполнен (регрессия HITL ИФТ 2026-11-25: после полного
+        перехода цели отсутствовали, а документ оставался неизвестным). Прочий ActionFailed
         (отказ исполнения вне таймаута готовности) перебор не продолжает и под
         TargetNotFound не маскируется — всплывает в _execute для перевода в
         RunAborted «шаг N» (R8). Для hover-шагов исход иного рода обрабатывает
@@ -459,9 +461,11 @@ class Replayer:
 
         self._materialize_probe(step, number)
         hint = _chain_hint(step)
+        document = _document_note(self._navigation)
         _resolve_debug_log(
             f"шаг {number} ({step.type.value}): якорь шага="
             + (repr(hint) if hint is not None else "нет")
+            + (f"; документ={document!r}" if document else "")
         )
         tried: list[str] = []
         for target in step.targets:
@@ -559,12 +563,33 @@ def _targets_note(step: Step) -> str:
     return f"; кандидаты шага: {listed}"
 
 
+def _document_note(gateway: NavigationGateway) -> str:
+    """Полный URL текущего документа живой сессии — утино (AD-3): метод
+    current_url есть только у BrowserSession, подмены гейта его не несут и
+    прежних дополнений не видят. Отказ чтения или порченый тип — пустая строка:
+    добавка диагностическая, реальную поломку вскроют сами вердикты и перебор
+    (регрессия HITL ИФТ 2026-11-25: после полного перехода шага 22 отчёт
+    показывал лишь «нет в DOM» — документ, в котором исчерпание произошло,
+    оставался неизвестным)."""
+
+    reader = getattr(gateway, "current_url", None)
+    if not callable(reader):
+        return ""
+    try:
+        url: object = reader()
+    except Exception:
+        return ""
+    return url if isinstance(url, str) and url else ""
+
+
 def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target]) -> str:
     """Хвост-аудит исчерпания кандидатов (follow-up V-2): мгновенная диагностика
     каждой цели гейта — счётчик совпадений и видимость без единого ожидания,
     добавленная к reason ПОСЛЕ перечня кандидатов (прецедент суффикса
     _targets_note 2.8). Класс отказа становится видимым из отчёта: «нет в DOM» /
-    «есть, но невидим» / «неоднозначен». Отказ диагностики целиком (гейт
+    «есть, но невидим» / «неоднозначен»; следом — документ, в котором аудит
+    исполнен (_document_note, утино: у живой сессии URL есть, у подмен нет —
+    прежние пины дословны). Отказ диагностики целиком (гейт
     недоступен) или расхождение числа вердиктов — хвост опускается: прежний
     префикс reason сохраняется дословно, abort не маскируется; шаги без целей
     дополнения не получают.
@@ -582,7 +607,8 @@ def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target
         f"{target.kind.value}={target.value!r}: {verdict}"
         for target, verdict in zip(targets, verdicts, strict=True)
     )
-    return f"; диагностика: {listed}"
+    document = _document_note(gateway)
+    return f"; диагностика: {listed}" + (f"; документ: {document}" if document else "")
 
 
 def _measure_s(call: Callable[[], None]) -> float:

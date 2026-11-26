@@ -253,6 +253,42 @@ _SELECT_PAGE: Final[str] = """<!doctype html>
 </html>
 """
 
+#: Страница контейнерной метки (регрессия HITL IFT 2026-11-25): иконки
+#: раскрытия ветвей внутри nav[aria-label="Меню"] не должны получать label
+#: контейнера (клик по метке на реплее уходит в центр nav — произвольный
+#: потомок), а иконочная кнопка со своей aria-label подпись сохраняет.
+_NAV_LABEL_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <nav aria-label="Меню" style="display:block; width:240px;">
+    <span id="toggle-plain" class="dh-nav__toggle"
+          style="display:inline-block;width:24px;height:24px;background:#ddd;">
+      <i class="mdi-menu-right icon-toggle"
+         style="display:inline-block;width:12px;height:12px;background:#333;"></i>
+    </span>
+    <span id="toggle-labelled" class="dh-nav__toggle" aria-label="Меню"
+          style="display:inline-block;width:24px;height:24px;background:#ccc;">
+      <i class="mdi-menu-right icon-toggle"
+         style="display:inline-block;width:12px;height:12px;background:#333;"></i>
+    </span>
+    <button id="icon-button" aria-label="Добавить"
+            style="width:80px;height:24px;margin-top:8px;background:#eee;"></button>
+    <a id="nav-item" class="dh-nav__item" href="#" style="display:block;">Пункт меню</a>
+  </nav>
+  <script>
+    const bump = (id) => {
+      const node = document.getElementById(id);
+      node.dataset.clicks = String((parseInt(node.dataset.clicks || '0', 10)) + 1);
+    };
+    document.getElementById('toggle-plain').addEventListener('click', () => bump('toggle-plain'));
+    document.getElementById('toggle-labelled').addEventListener('click', () => bump('toggle-labelled'));
+    document.getElementById('icon-button').addEventListener('click', () => bump('icon-button'));
+  </script>
+</body>
+</html>
+"""
+
 
 @pytest.fixture(scope="module")
 def record_site(
@@ -271,6 +307,7 @@ def record_site(
     (root / "targets.html").write_text(_TARGETS_PAGE, encoding="utf-8")
     (root / "switcher.html").write_text(_SWITCHER_PAGE, encoding="utf-8")
     (root / "select.html").write_text(_SELECT_PAGE, encoding="utf-8")
+    (root / "nav-label.html").write_text(_NAV_LABEL_PAGE, encoding="utf-8")
     _SiteHandler.root = root
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SiteHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -974,6 +1011,79 @@ def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
         assert (
             page.evaluate("() => document.getElementById('mark-shifter').style.display")
             == "block"
+        )
+    finally:
+        session.close()
+
+
+def test_chrome_container_aria_label_is_not_recorded_as_target(
+    record_site: tuple[str, Path],
+) -> None:
+    """Живой пин регрессии HITL ИФТ 2026-11-25: контейнерная aria-label не
+    становится целью клика. Клик по иконке раскрытия ветки внутри
+    nav[aria-label="Меню"] раньше записывался label='Меню' (ближайший предок
+    с aria-label при пустом тексте); на реплее Playwright-движок label матчит
+    ЛЮБОЙ узел с такой меткой, включая сам nav, поэтому клик попадал в центр
+    контейнера, дерево раскрывалось не так, как при записи, и следующий пункт
+    сценария отсутствовал в DOM. Теперь метка пишется только с управляющего
+    узла: у иконки без собственной подписи label нет — шаг реплеится своей css
+    целью и структурным путём; у иконочной кнопки с собственной aria-label
+    подпись сохраняется. Реплей без правок файла кликает именно оба шеврона
+    (счётчики на странице) и кнопку."""
+
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/nav-label.html")
+    try:
+        page = session._page
+        assert page is not None
+        start_path = session.current_path()
+        assert start_path == "/nav-label.html"
+
+        # Шеврон без собственной метки (метка только у контейнера nav) и с
+        # меткой на неинтерактивном span — плюс иконочная кнопка со своей
+        # aria-label на самом управляющем узле.
+        for selector in ("#toggle-plain i", "#toggle-labelled i", "#icon-button"):
+            _mouse_click_center(session, selector)
+
+        facts = _drain_until(
+            session,
+            lambda collected: sum(1 for f in collected if f.get("type") == "click") >= 3,
+        )
+        click_facts = [fact for fact in facts if fact.get("type") == "click"]
+        assert len(click_facts) == 3, click_facts
+        plain_fact, labelled_fact, button_fact = click_facts
+        assert plain_fact.get("label") is None
+        assert labelled_fact.get("label") is None
+        assert button_fact.get("label") == "Добавить"
+
+        steps = collect_steps(facts)
+        assert [step.type.value for step in steps] == ["click", "click", "click"]
+        plain_step, labelled_step, button_step = steps
+        assert all(target.kind is not TargetKind.LABEL for target in plain_step.targets)
+        assert all(target.kind is not TargetKind.LABEL for target in labelled_step.targets)
+        assert button_step.targets[0] == Target(TargetKind.LABEL, "Добавить")
+        assert any(target.kind is TargetKind.CSS for target in plain_step.targets)
+        assert any(target.kind is TargetKind.CSS for target in labelled_step.targets)
+
+        scenario = build_scenario(start_path, Viewport(width=1280, height=800), steps)
+        raw = serialize_scenario(scenario)
+        reparsed = parse_scenario(raw.encode("utf-8"))
+        assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
+        assert reparsed == scenario
+
+        gateway = RecordingGateway(session)
+        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        assert (
+            page.evaluate("() => document.getElementById('toggle-plain').dataset.clicks")
+            == "1"
+        )
+        assert (
+            page.evaluate("() => document.getElementById('toggle-labelled').dataset.clicks")
+            == "1"
+        )
+        assert (
+            page.evaluate("() => document.getElementById('icon-button').dataset.clicks")
+            == "1"
         )
     finally:
         session.close()

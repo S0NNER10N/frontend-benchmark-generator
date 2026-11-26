@@ -387,9 +387,11 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     регистре + классы, каждый матчится регуляркой с якорями — инъекция в
     селектор исключена; строка обрезается до 200 символов; сборка одинакова для
     полевого и не-полевого режимов. Label не-полевого режима ставится страницей
-    только при пустом тексте (осмотр SUT: предковые aria-label на nav/диалогах
-    перебивали бы текст пункта — overscope-защита; иконочные кнопки без текста
-    подпись сохраняют); чтение closest('[aria-label]') сохранено. Все
+    только при пустом тексте и только с управляющего узла: контейнерные
+    aria-label (nav «Меню», диалоги) не описывают кликнутый узел и на реплее
+    уводят действие в центр контейнера (регрессия HITL IFT 2026-11-25;
+    осмотр SUT 2026-11-21 — overscope), иконочные кнопки без текста подпись
+    сохраняют; чтение closest('[aria-label]') сохранено. Все
     потребители дескриптора несут css в факте, select — css самого элемента."""
 
     source = source_for(InjectionMode.RECORD)
@@ -404,10 +406,14 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     # describe (клик, фокус, ввод, наведение) — через описанное поле.
     assert normalized.count("css: described.css,") == 4
     assert normalized.count("css: cssOf(element),") == 2  # describe + select
-    # Условность label: только при пустом тексте; closest сохранён.
+    # Условность label: только при пустом тексте и только с управляющего узла
+    # (контейнерные метки nav/диалогов не пишутся); closest сохранён.
+    assert "const LABEL_CONTROL_SELECTOR" in normalized
+    assert "const labelOwner = (element, labelled) =>" in normalized
+    assert "labelled.matches(LABEL_CONTROL_SELECTOR)" in normalized
     assert (
-        "text.length > 0 ? null : "
-        "(labelled ? labelled.getAttribute('aria-label') : null)" in normalized
+        "text.length > 0 || owner === null "
+        "? null : owner.getAttribute('aria-label')" in normalized
     )
     assert "closest('[aria-label]')" in normalized
 

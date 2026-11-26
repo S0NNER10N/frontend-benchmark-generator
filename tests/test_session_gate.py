@@ -1365,3 +1365,32 @@ def test_label_candidate_without_winner_falls_back_to_first_visible() -> None:
     session.click(Target(TargetKind.LABEL, "Поле"), 5000, hint="form > input:nth-child(3)")
 
     assert page.actions == [("click", "label:Поле[0]", "", 5000.0)]
+
+
+def test_container_label_target_is_skipped_before_action() -> None:
+    """Контейнерная aria-label (nav «Меню») не исполняется (HITL IFT
+    2026-11-25): метка описывает область, а не кликнутый узел — клик по
+    центру контейнера уводит состояние страницы от записи, и записанный
+    сценарий срывается на следующем пункте меню. Кандидат отвергается
+    TargetNotFound и уступает перебору следующий targets[] (css/путь)."""
+
+    page = FakePortalPage()
+    page.container_label_descriptions = frozenset({"label:Меню"})
+    session = _confirmed_session(page)
+
+    with pytest.raises(TargetNotFound):
+        session.click(Target(TargetKind.LABEL, "Меню"), 5000)
+
+    assert page.actions == []
+
+
+def test_control_label_target_is_clicked_as_before() -> None:
+    """Метка управляющего узла (кнопка/поле) контейнером не считается:
+    проверка label-цели действие не отменяет — прежний путь дословно."""
+
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+
+    session.click(Target(TargetKind.LABEL, "Добавить"), 5000)
+
+    assert page.actions == [("click", "label:Добавить", "", 5000.0)]
