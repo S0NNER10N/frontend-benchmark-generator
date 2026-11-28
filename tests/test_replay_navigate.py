@@ -11,7 +11,6 @@ import pytest
 from fbg.core.benchmark.errors import RunAborted
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import Replayer
-from fbg.models.enums import WaitStrategy
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import parse_scenario
 from fbg.platform.session import ActionFailed, SessionError
@@ -57,7 +56,7 @@ def _make(
 ) -> tuple[BenchmarkRunner, FakeGateway]:
     gateway = FakeGateway(tmp_path)
     gateway.fail_urls = fail_urls
-    replayer = Replayer(gateway, f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     return BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE), gateway
 
 
@@ -72,14 +71,14 @@ def test_iteration_visits_start_then_steps_in_order(tmp_path: Path) -> None:
         f"file://{tmp_path}/a.html",
         f"file://{tmp_path}/b.html",
     ]
-    assert all(strategy == "load" for _, strategy in gateway.visited)
+    assert all(strategy == "commit" for _, strategy in gateway.visited)
     assert report.wall_time_ms > 0
 
 
 def test_each_iteration_returns_to_start(tmp_path: Path) -> None:
     _write_site(tmp_path)
     gateway = FakeGateway(tmp_path)
-    replayer = Replayer(gateway, f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=2, warmup=0, env_profile=_ENV_PROFILE)
     raw = _scenario_raw()
     report = runner.run(parse_scenario(raw))
@@ -91,31 +90,86 @@ def test_each_iteration_returns_to_start(tmp_path: Path) -> None:
     assert urls[-1] == f"file://{tmp_path}/b.html"
 
 
+class CurrentUrlGateway(FakeGateway):
+    def __init__(self, root: Path, initial_url: str) -> None:
+        super().__init__(root)
+        self._current_url = initial_url
+
+    def current_url(self) -> str:
+        return self._current_url
+
+    def goto(self, url: str) -> None:
+        super().goto(url)
+        self._current_url = url
+
+
+def test_first_iteration_reuses_exact_current_start_url(tmp_path: Path) -> None:
+    start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
+    raw = _scenario_raw(start="/main?_sfa-orgctx=Apexmed", pages=("/a", "/b"))
+    gateway = CurrentUrlGateway(tmp_path, start_url)
+    replayer = Replayer(
+        gateway, "https://portal.example", step_delay_ms=0
+    )
+    runner = BenchmarkRunner(replayer, repeat=2, warmup=1, env_profile=_ENV_PROFILE)
+
+    report = runner.run(parse_scenario(raw))
+
+    assert report.outcome is Outcome.COMPLETED
+    assert [url for url, _ in gateway.visited] == [
+        "https://portal.example/a",
+        "https://portal.example/b",
+        start_url,
+        "https://portal.example/a",
+        "https://portal.example/b",
+        start_url,
+        "https://portal.example/a",
+        "https://portal.example/b",
+    ]
+
+
+def test_reused_start_waits_for_current_page_readiness(tmp_path: Path) -> None:
+    start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
+    raw = json.dumps(
+        {
+            "schema_version": 1,
+            "start_path": "/main?_sfa-orgctx=Apexmed",
+            "viewport": {"width": 800, "height": 600},
+            "steps": [{"id": str(uuid.uuid4()), "type": "keypress", "key": "Tab"}],
+        }
+    )
+    gateway = CurrentUrlGateway(tmp_path, start_url)
+    replayer = Replayer(
+        gateway, "https://portal.example", step_delay_ms=0
+    )
+
+    replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
+
+    assert gateway.ready_waits == 2
+
+
+def test_first_iteration_reloads_when_current_url_differs(tmp_path: Path) -> None:
+    start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
+    raw = _scenario_raw(start="/main?_sfa-orgctx=Apexmed", pages=("/a",))
+    gateway = CurrentUrlGateway(tmp_path, "https://portal.example/other")
+    replayer = Replayer(
+        gateway, "https://portal.example", step_delay_ms=0
+    )
+
+    replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
+
+    assert [url for url, _ in gateway.visited] == [
+        start_url,
+        "https://portal.example/a",
+    ]
+
+
 def test_absolute_navigate_passes_through(tmp_path: Path) -> None:
     _write_site(tmp_path)
     raw = _scenario_raw(pages=("http://example.com/elsewhere",))
     runner, gateway = _make(tmp_path, raw)
     report = runner.run(parse_scenario(raw))
     assert report.outcome is Outcome.COMPLETED
-    assert ("http://example.com/elsewhere", "load") in gateway.visited
-
-
-def test_navigate_uses_selected_wait_strategy_verbatim(tmp_path: Path) -> None:
-    """Каждая из трёх wait-стратегий передаётся goto дословно (R2, матрица I/O)."""
-
-    _write_site(tmp_path)
-    scenario = parse_scenario(_scenario_raw(pages=("/a.html",)))
-    for strategy in (
-        WaitStrategy.LOAD,
-        WaitStrategy.NETWORK_IDLE,
-        WaitStrategy.DOM_CONTENT_LOADED,
-    ):
-        gateway = FakeGateway(tmp_path)
-        Replayer(gateway, f"file://{tmp_path}", strategy, step_delay_ms=0).run_iteration(scenario)
-        assert gateway.visited == [
-            (f"file://{tmp_path}/index.html", strategy.value),
-            (f"file://{tmp_path}/a.html", strategy.value),
-        ]
+    assert ("http://example.com/elsewhere", "commit") in gateway.visited
 
 
 def test_step_failure_aborts_run_with_failed_report(tmp_path: Path) -> None:
@@ -133,7 +187,7 @@ def test_run_aborted_message_carries_step_number(tmp_path: Path) -> None:
     _write_site(tmp_path)
     gateway = FakeGateway(tmp_path)
     gateway.fail_urls = frozenset({f"file://{tmp_path}/b.html"})
-    replayer = Replayer(gateway, f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     with pytest.raises(RunAborted) as err:
         replayer.run_iteration(parse_scenario(_scenario_raw()))
     assert "шаг 2" in str(err.value)
@@ -144,14 +198,14 @@ def test_keyboard_interrupt_gives_cancelled_partial_report(tmp_path: Path) -> No
     calls = {"count": 0}
 
     class InterruptingGateway(FakeGateway):
-        def goto(self, url: str, wait_until: WaitStrategy) -> None:
+        def goto(self, url: str) -> None:
             calls["count"] += 1
             if calls["count"] == 2:
                 raise KeyboardInterrupt
-            super().goto(url, wait_until)
+            super().goto(url)
 
     replayer = Replayer(
-        InterruptingGateway(tmp_path), f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0
+        InterruptingGateway(tmp_path), f"file://{tmp_path}", step_delay_ms=0
     )
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
     report = runner.run(parse_scenario(_scenario_raw()))
@@ -164,10 +218,10 @@ def test_session_gate_error_propagates_out_of_runner(tmp_path: Path) -> None:
     _write_site(tmp_path)
 
     class LockedGateway(FakeGateway):
-        def goto(self, url: str, wait_until: WaitStrategy) -> None:
+        def goto(self, url: str) -> None:
             raise SessionError("вход не подтверждён")
 
-    replayer = Replayer(LockedGateway(tmp_path), f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(LockedGateway(tmp_path), f"file://{tmp_path}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
     with pytest.raises(SessionError):
         runner.run(parse_scenario(_scenario_raw()))
@@ -198,7 +252,7 @@ def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -
     )
     scenario = parse_scenario(raw)
     replayer = Replayer(
-        FailingScrollGateway(tmp_path), f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0
+        FailingScrollGateway(tmp_path), f"file://{tmp_path}", step_delay_ms=0
     )
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
 
@@ -212,6 +266,6 @@ def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -
 
 def test_repeat_below_one_rejected(tmp_path: Path) -> None:
     gateway = FakeGateway(tmp_path)
-    replayer = Replayer(gateway, f"file://{tmp_path}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     with pytest.raises(ValueError):
         BenchmarkRunner(replayer, repeat=0, warmup=0, env_profile=_ENV_PROFILE)

@@ -26,9 +26,15 @@ from fbg.core.replayer.replayer import (
     DEFAULT_STEP_TIMEOUT_MS,
     Replayer,
 )
-from fbg.models.enums import WaitStrategy
 from fbg.models.report import EnvProfile, Outcome
-from fbg.models.scenario import MASKED_VALUE, Target, TargetKind, Viewport, parse_scenario
+from fbg.models.scenario import (
+    MASKED_VALUE,
+    Target,
+    TargetKind,
+    Viewport,
+    WheelEvent,
+    parse_scenario,
+)
 from fbg.platform.session import (
     ActionFailed,
     BrowserSession,
@@ -67,7 +73,7 @@ def _raw(steps: list[dict[str, object]]) -> str:
 
 
 def _replayer(gateway: FakeGateway, root: Path) -> Replayer:
-    return Replayer(gateway, f"file://{root}", WaitStrategy.LOAD, step_delay_ms=0)
+    return Replayer(gateway, f"file://{root}", step_delay_ms=0)
 
 
 # ---------------------------------------------------------------- юнит на фейках
@@ -120,6 +126,146 @@ def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
     assert gateway.keys_pressed == ["Enter"]
     assert gateway.scrolls == [(0, 600)]
     assert gateway.drags == [(10, 20, 30, 40)]
+
+
+def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"test-id:missing"})
+    targeted_events = [
+        {"x": 100, "y": 120, "delta_x": 0, "delta_y": -120, "shift": True},
+        {"x": 100, "y": 120, "delta_x": 0, "delta_y": 120, "shift": True},
+    ]
+    page_event = {"x": 300, "y": 200, "delta_x": 0, "delta_y": 80, "shift": False}
+    raw = _raw(
+        [
+            _step(
+                "scroll",
+                targets=[
+                    {"kind": "test-id", "value": "missing"},
+                    {"kind": "css", "value": "#diagram"},
+                ],
+                coords={"events": targeted_events},
+            ),
+            _step("scroll", coords={"events": [page_event]}),
+        ]
+    )
+
+    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    assert gateway.actions == []
+    assert gateway.wheels == [
+        (
+            WheelEvent(x=100, y=120, delta_x=0, delta_y=-120, shift=True),
+            WheelEvent(x=100, y=120, delta_x=0, delta_y=120, shift=True),
+        ),
+        (WheelEvent(x=300, y=200, delta_x=0, delta_y=80, shift=False),),
+    ]
+    assert gateway.scrolls == []
+
+
+def test_consecutive_wheel_steps_share_one_readiness_wait(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    event = {"x": 100, "y": 120, "delta_x": 0, "delta_y": 100, "shift": False}
+    raw = _raw(
+        [
+            _step("scroll", coords={"events": [event]}),
+            _step("scroll", coords={"events": [event]}),
+            _step("click", targets=[{"kind": "css", "value": "#next"}]),
+        ]
+    )
+
+    iteration = _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    assert len(gateway.wheels) == 2
+    assert gateway.ready_waits == 2
+    assert iteration.steps[0].ready_wait_ms == 0
+    assert iteration.steps[1].ready_wait_ms > 0
+    assert gateway.actions == [("click", "css:#next", "", DEFAULT_STEP_TIMEOUT_MS)]
+
+
+def test_mixed_continuous_scroll_run_shares_one_readiness_wait(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    event = {"x": 100, "y": 120, "delta_x": 0, "delta_y": 100, "shift": False}
+    raw = _raw(
+        [
+            _step("scroll", coords={"events": [event]}),
+            _step(
+                "scroll",
+                targets=[{"kind": "css", "value": "#scroller"}],
+                coords={"x": 0, "y": 100},
+            ),
+            _step("scroll", coords={"events": [event]}),
+            _step("scroll", coords={"x": 0, "y": 200}),
+            _step("click", targets=[{"kind": "css", "value": "#next"}]),
+        ]
+    )
+
+    iteration = _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    assert len(gateway.wheels) == 2
+    assert gateway.scrolls == [(0, 200)]
+    assert gateway.actions == [
+        ("scroll", "css:#scroller", "0,100", DEFAULT_STEP_TIMEOUT_MS),
+        ("click", "css:#next", "", DEFAULT_STEP_TIMEOUT_MS),
+    ]
+    assert gateway.ready_waits == 2
+    assert [step.ready_wait_ms for step in iteration.steps[:3]] == [0.0, 0.0, 0.0]
+    assert iteration.steps[3].ready_wait_ms > 0
+
+
+def test_replay_reports_recorded_duration_delta_and_page_overrun(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.ready_delay_s = 0.01
+    raw = json.loads(
+        _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}], duration_ms=1.0)])
+    )
+    raw["duration_ms"] = 1.0
+    runner = BenchmarkRunner(
+        _replayer(gateway, tmp_path),
+        repeat=1,
+        warmup=0,
+        env_profile=_ENV_PROFILE,
+    )
+
+    report = runner.run(parse_scenario(json.dumps(raw)))
+
+    step = report.iterations[0].steps[0]
+    assert step.recorded_duration_ms == 1.0
+    assert step.duration_delta_ms == step.duration_ms - 1.0
+    assert step.page_overrun_ms > 0
+    assert report.iterations[0].recorded_duration_ms == 1.0
+    assert report.iterations[0].duration_delta_ms == step.duration_delta_ms
+    assert report.recorded_duration_ms == 1.0
+    assert report.duration_delta_ms == step.duration_delta_ms
+    assert report.page_overrun_ms == step.page_overrun_ms
+
+
+def test_targeted_scroll_tries_fallback_targets(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"test-id:missing"})
+    raw = _raw(
+        [
+            _step(
+                "scroll",
+                targets=[
+                    {"kind": "test-id", "value": "missing"},
+                    {"kind": "css", "value": "#scroller"},
+                ],
+                coords={"x": 120, "y": 80},
+            )
+        ]
+    )
+
+    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    assert gateway.actions == [("scroll", "css:#scroller", "120,80", DEFAULT_STEP_TIMEOUT_MS)]
+    assert gateway.scrolls == []
+    assert gateway.materialize_probes == []
 
 
 def test_targets_tried_in_array_order_until_first_found(tmp_path: Path) -> None:
@@ -800,16 +946,13 @@ def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
     assert gateway.diagnose_calls == []
 
 
-# ------------------------------------------- пост-шаговое наблюдение переходов (AD-5)
+# ------------------------------------------- готовность после действий
 
 
-def test_observed_transition_after_step_triggers_settle(tmp_path: Path) -> None:
-    """Наблюдаемый переход после непереходного шага активирует wait-стратегию
-    на текущем документе (R7/AD-5); таймаут — общий DEFAULT_STEP_TIMEOUT_MS."""
+def test_every_non_navigate_action_waits_ready(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
     raw = _raw(
         [
             _step("click", targets=[{"kind": "css", "value": "#btn"}]),
@@ -819,13 +962,10 @@ def test_observed_transition_after_step_triggers_settle(tmp_path: Path) -> None:
 
     _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
-    # Первый шаг увидел переход (переход → settle), второй — хвостов нет.
-    assert gateway.consumed == [1, 0]
-    assert gateway.settles == [(WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS)]
+    assert gateway.ready_waits == 2
 
 
-def test_no_observed_transition_skips_settle(tmp_path: Path) -> None:
-    """Без наблюдаемого перехода следующий шаг стартует немедленно (матрица I/O)."""
+def test_action_without_history_also_waits_ready(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
@@ -833,18 +973,14 @@ def test_no_observed_transition_skips_settle(tmp_path: Path) -> None:
 
     _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
-    assert gateway.consumed == [0]
-    assert gateway.settles == []
+    assert gateway.ready_waits == 1
 
 
-def test_settle_timeout_aborts_step(tmp_path: Path) -> None:
-    """Недостижимая стратегия после наблюдаемого перехода — управляемый таймаут,
-    срыв шага RunAborted «шаг N» и отчёт failed (AD-8, матрица I/O)."""
+def test_readiness_timeout_aborts_step(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    gateway.fail_settle = True
+    gateway.fail_ready = True
     scenario = parse_scenario(
         _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])])
     )
@@ -853,38 +989,29 @@ def test_settle_timeout_aborts_step(tmp_path: Path) -> None:
         _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
 
-    gateway.pending_transitions = 1  # второй прогон: снова наблюдаемый переход
     report = BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_navigate_steps_do_not_settle(tmp_path: Path) -> None:
-    """navigate ждёт своим wait_until; пост-шаговое чтение переходов его не касается."""
+def test_navigate_steps_do_not_wait_twice(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1  # даже неиспотреблённый хвост navigate не читает
     raw = _raw([_step("navigate", value="/a.html"), _step("navigate", value="/a.html")])
 
     _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
-    assert gateway.consumed == []
-    assert gateway.settles == []
+    assert gateway.ready_waits == 0
 
 
-def test_custom_step_timeout_reaches_actions_and_settle(tmp_path: Path) -> None:
-    """Конфигурируемый таймаут шага (follow-up D-1/D-2): параметр конструктора
-    step_timeout_ms доходит и до ожиданий кандидатов (вызовы гейта), и до
-    settle наблюдаемого перехода — единый рычаг; без параметра действует
-    DEFAULT_STEP_TIMEOUT_MS (пин остальными тестами файла)."""
+def test_custom_step_timeout_reaches_target_actions(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
     scenario = parse_scenario(
         _raw(
             [
@@ -897,27 +1024,22 @@ def test_custom_step_timeout_reaches_actions_and_settle(tmp_path: Path) -> None:
     Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
         step_timeout_ms=1234,
     ).run_iteration(scenario)
 
     assert gateway.actions == [("click", "css:#btn", "", 1234)]
-    assert gateway.settles == [(WaitStrategy.LOAD, 1234)]
+    assert gateway.ready_waits == 1
 
 
-# --------------------------------- пост-переходный сетевой покой (follow-up Q-1)
+# --------------------------------- тайминги ожидания готовности
 
 
-def test_network_idle_waited_after_settle_within_cap(tmp_path: Path) -> None:
-    """Покой достигнут до капа (follow-up Q-1): после settle наблюдаемого перехода
-    wait_network_idle вызван с настроенным капом; ожидание — в ready_wait шага
-    (то же место, что settle); следующий шаг стартует после тишины."""
+def test_readiness_wait_is_measured_inside_step(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    gateway.network_idle_delay_s = 0.03
+    gateway.ready_delay_s = 0.03
     raw = _raw(
         [
             _step("click", targets=[{"kind": "css", "value": "#btn"}]),
@@ -928,142 +1050,14 @@ def test_network_idle_waited_after_settle_within_cap(tmp_path: Path) -> None:
     result = Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
-        step_idle_wait_ms=777,
     ).run_iteration(parse_scenario(raw))
 
-    # Покой ждали один раз, с капом конфигурации, после штатного settle.
-    assert gateway.network_idles == [777]
-    assert gateway.settles == [(WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS)]
-    assert gateway.consumed == [1, 0]
-    # Ожидание покоя поглощено ready_wait (правило среза AD-7).
+    assert gateway.ready_waits == 2
     assert result.steps[0].ready_wait_ms >= 25.0
     assert 0.0 < result.steps[0].action_dispatch_ms < result.steps[0].ready_wait_ms
     # Следующий шаг исполнен после тишины.
     assert gateway.keys_pressed == ["Enter"]
-
-
-def test_network_idle_cap_exhausted_keeps_step_normal(tmp_path: Path) -> None:
-    """Кап исчерпан — не срыв (follow-up Q-1): False гейта («покоя нет» за окно
-    капа) завершает шаг обычным порядком — не RunAborted, маршрут продолжается;
-    полный кап попадает в ready_wait."""
-
-    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
-    gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    gateway.network_idle_reached = False  # сеть не затихла за кап
-    gateway.network_idle_delay_s = 0.02
-    scenario = parse_scenario(
-        _raw(
-            [
-                _step("click", targets=[{"kind": "css", "value": "#btn"}]),
-                _step("keypress", key="Enter"),
-            ]
-        )
-    )
-
-    result = Replayer(
-        gateway,
-        f"file://{tmp_path}",
-        WaitStrategy.LOAD,
-        step_delay_ms=0,
-        step_idle_wait_ms=555,
-    ).run_iteration(scenario)
-
-    # Шаг завершён обычным порядком: полный кап в ready_wait, следующий шаг исполнен.
-    assert result.steps[0].ready_wait_ms >= 15.0
-    assert gateway.keys_pressed == ["Enter"]
-
-    gateway2 = FakeGateway(tmp_path)
-    gateway2.pending_transitions = 1
-    gateway2.network_idle_reached = False
-    report = BenchmarkRunner(
-        Replayer(
-            gateway2,
-            f"file://{tmp_path}",
-            WaitStrategy.LOAD,
-            step_delay_ms=0,
-            step_idle_wait_ms=555,
-        ),
-        repeat=1,
-        warmup=0,
-        env_profile=_ENV_PROFILE,
-    ).run(scenario)
-    assert report.outcome is Outcome.COMPLETED
-
-
-def test_zero_idle_wait_disables_quiescence(tmp_path: Path) -> None:
-    """step_idle_wait_ms = 0 — ожидание покоя выключено: wait_network_idle не
-    вызывается, settle исполняется как прежде (дословно прежнее поведение)."""
-
-    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
-    gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    raw = _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])])
-
-    Replayer(
-        gateway,
-        f"file://{tmp_path}",
-        WaitStrategy.LOAD,
-        step_delay_ms=0,
-        step_idle_wait_ms=0,
-    ).run_iteration(parse_scenario(raw))
-
-    assert gateway.network_idles == []
-    assert gateway.settles == [(WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS)]
-    assert gateway.consumed == [1]
-
-
-def test_no_observed_transition_skips_quiescence(tmp_path: Path) -> None:
-    """Непереходный шаг не задерживается вовсе (матрица Q-1): ни settle, ни покоя
-    — совместимо с прежним поведением без наблюдаемых переходов."""
-
-    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
-    gateway = FakeGateway(tmp_path)
-    raw = _raw([_step("hover", targets=[{"kind": "css", "value": "#btn"}])])
-
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
-
-    assert gateway.consumed == [0]
-    assert gateway.network_idles == []
-    assert gateway.settles == []
-
-
-def test_navigate_steps_have_no_quiescence_wait(tmp_path: Path) -> None:
-    """navigate ждёт своим goto-критерием (уже включает выбранную стратегию):
-    добавочного ожидания покоя у navigate-шагов нет (матрица Q-1)."""
-
-    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
-    (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
-    gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1  # даже неиспотреблённый хвост navigate не читает
-    raw = _raw([_step("navigate", value="/a.html"), _step("navigate", value="/a.html")])
-
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
-
-    assert gateway.consumed == []
-    assert gateway.network_idles == []
-    assert gateway.settles == []
-
-
-def test_network_idle_session_error_passes_through_unmasked(tmp_path: Path) -> None:
-    """SessionError гейта при ожидании покоя (отказ вне TimeoutError) проходит
-    насквозь немаскированным (AD-3): не превращается в RunAborted, шаг не
-    завершён; до отказа дошёл штатный settle."""
-
-    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
-    gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    gateway.fail_network_idle = True
-    replayer = _replayer(gateway, tmp_path)
-    raw = _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])])
-
-    with pytest.raises(SessionError):
-        replayer.run_iteration(parse_scenario(raw))
-
-    assert gateway.settles == [(WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS)]
-    assert replayer.completed_steps == ()  # шаг не завершён: исключение до тика
 
 
 # ------------------------------------ зонд материализации целей (follow-up V-1)
@@ -1107,7 +1101,6 @@ def test_probe_materializes_missing_target_then_step_executes(
     replayer = Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
         materialize_probe_max_ms=1234,
     )
@@ -1182,7 +1175,6 @@ def test_probe_exits_when_non_text_css_target_present(tmp_path: Path) -> None:
     replayer = Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
         materialize_probe_max_ms=555,
     )
@@ -1259,7 +1251,6 @@ def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
     replayer = Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
         materialize_probe_max_ms=0,
     )
@@ -1329,7 +1320,6 @@ def test_navigate_scroll_type_steps_are_not_probed(tmp_path: Path) -> None:
     replayer = Replayer(
         gateway,
         f"file://{tmp_path}",
-        WaitStrategy.LOAD,
         step_delay_ms=0,
         materialize_probe_max_ms=1234,
     )
@@ -1428,7 +1418,7 @@ def chrome_site(
 
 
 def _chrome_replayer(session: BrowserSession, root: Path) -> Replayer:
-    return Replayer(session, f"file://{root}", WaitStrategy.LOAD, step_delay_ms=0)
+    return Replayer(session, f"file://{root}", step_delay_ms=0)
 
 
 def _evaluate(session: BrowserSession, expression: str) -> object:

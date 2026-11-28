@@ -20,8 +20,10 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import platform
+import queue
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +39,7 @@ from fbg.core.recorder import (
     FACT_DIAGNOSTIC_DIALOG,
     FACT_DIAGNOSTIC_DOWNLOAD,
     FACT_DIAGNOSTIC_TAB,
+    FACT_READY,
     build_scenario,
     collect_result,
 )
@@ -67,6 +70,24 @@ _RECORD_VIEWPORT: Final[Viewport] = Viewport(width=1280, height=800)
 
 #: Список команд цикла записи для подсказок консоли.
 _RECORD_COMMANDS: Final[str] = "start | stop | save | quit"
+_RECORD_POLL_INTERVAL_S: Final[float] = 0.02
+_READY_TRIGGER_FACTS: Final[frozenset[str]] = frozenset(
+    {
+        "click",
+        "field_focus",
+        "field_input",
+        "field_end",
+        "key",
+        "select",
+        "hover",
+        "scroll",
+        "wheel",
+        "drag",
+        "spa",
+        "doc_start",
+        "epoch_end",
+    }
+)
 
 #: Диагностические типы фактов потока записи (OQ-3, R8): события вне шагов
 #: схемы v1; cli печатает их сводку при stop — строки журнала записи. Число
@@ -275,9 +296,7 @@ def _run(args: argparse.Namespace) -> int:
         config.portal_url, ignore_https_errors=config.ignore_https_errors
     )
     try:
-        # Реплей обязан иметь наблюдателя переходов — ровно один, биндинг инъекции
-        # в observe (AD-5): SPA-переходы после непереходных шагов не невидимы.
-        session.open(viewport=scenario.viewport, injection_mode=InjectionMode.OBSERVE)
+        session.open(viewport=scenario.viewport)
         _await_login_confirmation()
         session.confirm_login()
         # Снапшот окружения — один на прогон, сразу после подтверждения входа;
@@ -297,10 +316,8 @@ def _run(args: argparse.Namespace) -> int:
         replayer = Replayer(
             session,
             config.portal_url,
-            config.wait_strategy,
             step_delay_ms=config.step_delay_budget_ms,
             step_timeout_ms=config.step_timeout_ms,
-            step_idle_wait_ms=config.step_idle_wait_ms,
             materialize_probe_max_ms=config.materialize_probe_max_ms,
             observer=journal,
         )
@@ -311,10 +328,7 @@ def _run(args: argparse.Namespace) -> int:
             env_profile=env_profile,
             observer=journal,
         )
-        print(
-            f"Прогон: {repeat} итерации(й), прогрев: {config.warmup}, "
-            f"стратегия ожидания '{config.wait_strategy.value}'."
-        )
+        print(f"Прогон: {repeat} итерации(й), прогрев: {config.warmup}.")
         report = runner.run(scenario)
         write_report(report, report_path)
         print(render_stdout(report))
@@ -386,9 +400,37 @@ def _fact_histogram(facts: Sequence[Mapping[str, object]]) -> str:
     counts: dict[str, int] = {}
     for fact in facts:
         kind = fact.get("type")
+        if kind == FACT_READY:
+            continue
         if isinstance(kind, str):
             counts[kind] = counts.get(kind, 0) + 1
     return ", ".join(f"{name} {counts[name]}" for name in sorted(counts))
+
+
+def _read_record_commands(commands: queue.Queue[str | KeyboardInterrupt | None]) -> None:
+    try:
+        while True:
+            try:
+                commands.put(input())
+            except EOFError:
+                break
+            except KeyboardInterrupt as exc:
+                commands.put(exc)
+                break
+    finally:
+        commands.put(None)
+
+
+def _capture_ready_facts(
+    session: BrowserSession, facts: list[dict[str, object]]
+) -> None:
+    captured = session.consume_record_facts()
+    if not captured:
+        return
+    facts.extend(captured)
+    if any(fact.get("type") in _READY_TRIGGER_FACTS for fact in captured):
+        session.wait_ready()
+        facts.append({"type": FACT_READY, "t": session.record_timestamp()})
 
 
 def _record_loop(session: BrowserSession, output: Path) -> int:
@@ -423,11 +465,25 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
     unsaved = False  # есть шаги, не попавшие в файл после последнего save
     segment_index = 0
     segment_started: float | None = None
+    pending_facts: list[dict[str, object]] = []
+    commands: queue.Queue[str | KeyboardInterrupt | None] = queue.Queue()
+    threading.Thread(
+        target=_read_record_commands,
+        args=(commands,),
+        daemon=True,
+    ).start()
     try:
         while True:
+            if recording:
+                _capture_ready_facts(session, pending_facts)
             try:
-                command = input().strip()
-            except EOFError:
+                raw_command = commands.get_nowait()
+            except queue.Empty:
+                time.sleep(_RECORD_POLL_INTERVAL_S)
+                continue
+            if isinstance(raw_command, KeyboardInterrupt):
+                raise raw_command
+            if raw_command is None:
                 if recording:
                     _echo("Запись ещё идёт: открытый сегмент будет потерян.")
                 _echo("Стандартный ввод закрыт: завершение без сохранения.")
@@ -436,11 +492,14 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                     f"{segment_index}, шагов всего {len(steps)}."
                 )
                 return 1
+            command = raw_command.strip()
             if command == "start":
                 if recording:
                     _echo("Запись уже идёт: повторный start проигнорирован.")
                     continue
+                session.wait_ready()
                 session.consume_record_facts()  # факты до старта в шаги не попадают
+                pending_facts.clear()
                 if start_path is None:
                     start_path = session.current_path()
                 recording = True
@@ -453,7 +512,9 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                     _echo("Запись не активна: команда stop проигнорирована.")
                     continue
                 recording = False
-                facts = session.consume_record_facts()
+                session.wait_ready()
+                facts = tuple(pending_facts)
+                pending_facts.clear()
                 result = collect_result(facts, stream_from_open=False)
                 steps.extend(result.steps)
                 if result.steps:
@@ -476,7 +537,8 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                 histogram = _fact_histogram(facts)
                 _echo(
                     f"[{datetime.now():%H:%M:%S}] Сегмент {segment_index}: "
-                    f"{segment_duration:.1f} с, фактов {len(facts)}: "
+                    f"{segment_duration:.1f} с, фактов "
+                    f"{sum(fact.get('type') != FACT_READY for fact in facts)}: "
                     f"{histogram or 'нет'}."
                 )
                 segment_started = None

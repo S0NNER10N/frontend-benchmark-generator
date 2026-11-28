@@ -13,6 +13,7 @@ value}, адрес navigate в ``value``, координаты ``coords``, senti
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import dataclass
 from enum import Enum
@@ -30,15 +31,22 @@ MASKED_VALUE: Final[str] = "__FBG_MASKED__"
 _ABSOLUTE_SCHEMES: Final[tuple[str, ...]] = ("http://", "https://")
 
 _ROOT_KEYS: Final[frozenset[str]] = frozenset(
-    {"schema_version", "start_path", "viewport", "steps"},
+    {"schema_version", "start_path", "viewport", "steps", "duration_ms"},
+)
+_REQUIRED_ROOT_KEYS: Final[frozenset[str]] = frozenset(
+    {"schema_version", "start_path", "viewport", "steps"}
 )
 _STEP_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "type", "targets", "value", "transition", "key", "coords"},
+    {"id", "type", "targets", "value", "transition", "key", "coords", "duration_ms"},
 )
 _REQUIRED_STEP_KEYS: Final[frozenset[str]] = frozenset({"id", "type"})
 _VIEWPORT_KEYS: Final[frozenset[str]] = frozenset({"width", "height"})
 _TARGET_KEYS: Final[frozenset[str]] = frozenset({"kind", "value"})
 _POINT_COORD_KEYS: Final[frozenset[str]] = frozenset({"x", "y"})
+_WHEEL_COORD_KEYS: Final[frozenset[str]] = frozenset({"events"})
+_WHEEL_EVENT_KEYS: Final[frozenset[str]] = frozenset(
+    {"x", "y", "delta_x", "delta_y", "shift"}
+)
 _DRAG_COORD_KEYS: Final[frozenset[str]] = frozenset({"from_x", "from_y", "to_x", "to_y"})
 
 
@@ -98,7 +106,7 @@ _TYPE_RULES: Final[dict[StepType, _TypeRule]] = {
         required=frozenset({"targets"}), forbidden=frozenset({"value", "key", "coords"})
     ),
     StepType.SCROLL: _TypeRule(
-        required=frozenset({"coords"}), forbidden=frozenset({"targets", "value", "key"})
+        required=frozenset({"coords"}), forbidden=frozenset({"value", "key"})
     ),
     StepType.DRAG_AND_DROP: _TypeRule(
         required=frozenset({"coords"}), forbidden=frozenset({"targets", "value", "key"})
@@ -112,7 +120,14 @@ _VALUE_TYPES: Final[frozenset[StepType]] = frozenset(
     {StepType.NAVIGATE, StepType.TYPE, StepType.SELECT_OPTION}
 )
 _TARGETED_TYPES: Final[frozenset[StepType]] = frozenset(
-    {StepType.NAVIGATE, StepType.CLICK, StepType.TYPE, StepType.SELECT_OPTION, StepType.HOVER}
+    {
+        StepType.NAVIGATE,
+        StepType.CLICK,
+        StepType.TYPE,
+        StepType.SELECT_OPTION,
+        StepType.HOVER,
+        StepType.SCROLL,
+    }
 )
 #: Типы, для которых непустой targets[] обязателен; navigate сохраняет прежнее
 #: поведение (цели допустимы, но не требуются).
@@ -143,10 +158,28 @@ class Target:
 
 @dataclass(frozen=True)
 class Coords:
-    """Точка страницы: page-координаты в пикселях (scroll, AD-6)."""
+    """Смещения прокрутки окна или элемента в пикселях (scroll, AD-6)."""
 
     x: int
     y: int
+
+
+@dataclass(frozen=True)
+class WheelEvent:
+    """Одно событие колёсика: viewport-точка, дельты и состояние Shift."""
+
+    x: int
+    y: int
+    delta_x: int | float
+    delta_y: int | float
+    shift: bool
+
+
+@dataclass(frozen=True)
+class WheelCoords:
+    """Серия событий колёсика, воспроизводимых в исходном порядке."""
+
+    events: tuple[WheelEvent, ...]
 
 
 @dataclass(frozen=True)
@@ -163,8 +196,9 @@ class DragCoords:
 class Step:
     """Шаг сценария; мутация невозможна после загрузки (AD-11).
 
-    ``key`` заполнен только у keypress, ``coords`` — только у scroll ({x, y})
-    и drag_and_drop ({from_x, from_y, to_x, to_y}); неприменимые поля равны None.
+    ``key`` заполнен только у keypress, ``coords`` — только у scroll ({x, y}
+    либо {events}) и drag_and_drop ({from_x, from_y, to_x, to_y}); у scroll
+    необязательные targets задают элемент; прочие поля равны None.
     """
 
     id: str
@@ -173,7 +207,8 @@ class Step:
     value: str | None = None
     transition: Transition = Transition.FULL
     key: str | None = None
-    coords: Coords | DragCoords | None = None
+    coords: Coords | WheelCoords | DragCoords | None = None
+    duration_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +222,7 @@ class Scenario:
     start_path: str
     viewport: Viewport
     steps: tuple[Step, ...]
+    duration_ms: float | None = None
 
 
 def is_absolute_url(value: str) -> bool:
@@ -225,7 +261,17 @@ def parse_scenario(data: str | bytes) -> Scenario:
     start_path = _check_start_path(root["start_path"])
     viewport = _parse_viewport(root["viewport"])
     steps = _parse_steps(root["steps"])
-    return Scenario(start_path=start_path, viewport=viewport, steps=steps)
+    duration_ms = (
+        _optional_duration(root["duration_ms"], "duration_ms")
+        if "duration_ms" in root
+        else None
+    )
+    return Scenario(
+        start_path=start_path,
+        viewport=viewport,
+        steps=steps,
+        duration_ms=duration_ms,
+    )
 
 
 def serialize_scenario(scenario: Scenario) -> str:
@@ -237,6 +283,8 @@ def serialize_scenario(scenario: Scenario) -> str:
         "viewport": {"width": scenario.viewport.width, "height": scenario.viewport.height},
         "steps": [_step_payload(step) for step in scenario.steps],
     }
+    if scenario.duration_ms is not None:
+        payload["duration_ms"] = scenario.duration_ms
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -247,9 +295,9 @@ def _check_root_keys(root: dict[str, object]) -> None:
         raise ScenarioValidationError(
             "неизвестные поля корня: "
             + ", ".join(unknown)
-            + "; допустимые: schema_version, start_path, viewport, steps"
+            + "; допустимые: schema_version, start_path, viewport, steps, duration_ms"
         )
-    missing = sorted(_ROOT_KEYS - keys)
+    missing = sorted(_REQUIRED_ROOT_KEYS - keys)
     if missing:
         raise ScenarioValidationError(
             "отсутствуют обязательные поля корня: " + ", ".join(missing)
@@ -267,6 +315,19 @@ def _check_start_path(raw: object) -> str:
     if not isinstance(raw, str) or not raw.startswith("/"):
         raise ScenarioValidationError("start_path должен быть маршрутом без хоста, начиная с '/'")
     return raw
+
+
+def _optional_duration(raw: object, what: str) -> float:
+    if (
+        not isinstance(raw, (int, float))
+        or isinstance(raw, bool)
+        or raw < 0
+        or not math.isfinite(raw)
+    ):
+        raise ScenarioValidationError(
+            f"{what} должен быть конечным неотрицательным числом, получено: {raw!r}"
+        )
+    return float(raw)
 
 
 def _parse_positive_int(raw: object, what: str) -> int:
@@ -335,8 +396,8 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
         )
     key = _parse_key(index, step_raw["key"]) if "key" in step_raw else None
     coords = _parse_coords_field(index, step_raw["coords"]) if "coords" in step_raw else None
-    if step_type is StepType.SCROLL and not isinstance(coords, Coords):
-        raise step_error(index, "scroll.coords должен быть объектом {x, y}")
+    if step_type is StepType.SCROLL and not isinstance(coords, (Coords, WheelCoords)):
+        raise step_error(index, "scroll.coords должен быть объектом {x, y} либо {events}")
     if step_type is StepType.DRAG_AND_DROP and not isinstance(coords, DragCoords):
         raise step_error(
             index,
@@ -346,6 +407,11 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
         transition = _parse_transition(index, step_raw["transition"])
     else:
         transition = Transition.FULL  # значение по умолчанию (schema-v1.md)
+    duration_ms = (
+        _optional_duration(step_raw["duration_ms"], "duration_ms")
+        if "duration_ms" in step_raw
+        else None
+    )
     return Step(
         id=step_id,
         type=step_type,
@@ -354,6 +420,7 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
         transition=transition,
         key=key,
         coords=coords,
+        duration_ms=duration_ms,
     )
 
 
@@ -412,12 +479,11 @@ def _coord_int(index: int, raw: object, what: str) -> int:
     return raw
 
 
-def _parse_coords_field(index: int, raw: object) -> Coords | DragCoords:
-    """Форма coords определяется набором ключей (schema-v1.md): точка {x, y}
-    либо перенос {from_x, from_y, to_x, to_y}; применимость формы проверяет шаг."""
+def _parse_coords_field(index: int, raw: object) -> Coords | WheelCoords | DragCoords:
     if not isinstance(raw, dict):
         raise step_error(
-            index, "coords должен быть объектом {x, y} либо {from_x, from_y, to_x, to_y}"
+            index,
+            "coords должен быть объектом {x, y}, {events} либо {from_x, from_y, to_x, to_y}",
         )
     coords = cast(dict[str, object], raw)
     keys = frozenset(coords)
@@ -426,6 +492,8 @@ def _parse_coords_field(index: int, raw: object) -> Coords | DragCoords:
             x=_coord_int(index, coords["x"], "coords.x"),
             y=_coord_int(index, coords["y"], "coords.y"),
         )
+    if keys == _WHEEL_COORD_KEYS:
+        return _parse_wheel_coords(index, coords["events"])
     if keys == _DRAG_COORD_KEYS:
         return DragCoords(
             from_x=_coord_int(index, coords["from_x"], "coords.from_x"),
@@ -434,8 +502,44 @@ def _parse_coords_field(index: int, raw: object) -> Coords | DragCoords:
             to_y=_coord_int(index, coords["to_y"], "coords.to_y"),
         )
     raise step_error(
-        index, "coords допускает ровно поля {x, y} либо {from_x, from_y, to_x, to_y}"
+        index,
+        "coords допускает ровно поля {x, y}, {events} либо {from_x, from_y, to_x, to_y}",
     )
+
+
+def _parse_wheel_coords(index: int, raw: object) -> WheelCoords:
+    if not isinstance(raw, list) or not raw:
+        raise step_error(index, "scroll.coords.events должен быть непустым массивом")
+    events: list[WheelEvent] = []
+    for position, item in enumerate(raw):
+        where = f"coords.events[{position}]"
+        if not isinstance(item, dict) or frozenset(item) != _WHEEL_EVENT_KEYS:
+            raise step_error(
+                index,
+                f"{where} допускает ровно поля {{x, y, delta_x, delta_y, shift}}",
+            )
+        event = cast(dict[str, object], item)
+        shift = event["shift"]
+        if type(shift) is not bool:
+            raise step_error(index, f"{where}.shift должен быть boolean")
+        events.append(
+            WheelEvent(
+                x=_coord_int(index, event["x"], f"{where}.x"),
+                y=_coord_int(index, event["y"], f"{where}.y"),
+                delta_x=_wheel_delta(index, event["delta_x"], f"{where}.delta_x"),
+                delta_y=_wheel_delta(index, event["delta_y"], f"{where}.delta_y"),
+                shift=shift,
+            )
+        )
+    return WheelCoords(events=tuple(events))
+
+
+def _wheel_delta(index: int, raw: object, what: str) -> int | float:
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        raise step_error(index, f"{what} должен быть конечным числом, получено: {raw!r}")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise step_error(index, f"{what} должен быть конечным числом, получено: {raw!r}")
+    return raw
 
 
 def _parse_targets(index: int, raw: object) -> tuple[Target, ...]:
@@ -490,7 +594,7 @@ def _step_payload(step: Step) -> dict[str, object]:
         if step.value is None:  # не встречается после строгой валидации; защита типов
             raise ValueError(f"шаг типа '{step.type.value}' без value (шаг id={step.id})")
         payload["value"] = step.value
-    if step.type in _TARGETED_TYPES:
+    if step.type in _TARGETED_TYPES and (step.targets or step.type is not StepType.SCROLL):
         payload["targets"] = [
             {"kind": target.kind.value, "value": target.value} for target in step.targets
         ]
@@ -502,6 +606,19 @@ def _step_payload(step: Step) -> dict[str, object]:
         coords = step.coords
         if isinstance(coords, Coords):
             payload["coords"] = {"x": coords.x, "y": coords.y}
+        elif isinstance(coords, WheelCoords):
+            payload["coords"] = {
+                "events": [
+                    {
+                        "x": event.x,
+                        "y": event.y,
+                        "delta_x": event.delta_x,
+                        "delta_y": event.delta_y,
+                        "shift": event.shift,
+                    }
+                    for event in coords.events
+                ]
+            }
         elif isinstance(coords, DragCoords):
             payload["coords"] = {
                 "from_x": coords.from_x,
@@ -511,5 +628,7 @@ def _step_payload(step: Step) -> dict[str, object]:
             }
         else:  # не встречается после строгой валидации; защита типов
             raise ValueError(f"шаг типа '{step.type.value}' без coords (шаг id={step.id})")
+    if step.duration_ms is not None:
+        payload["duration_ms"] = step.duration_ms
     payload["transition"] = step.transition.value
     return payload

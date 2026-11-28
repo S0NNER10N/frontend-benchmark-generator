@@ -11,7 +11,7 @@ test-id → label → css; dedup пар (kind, value);
 осмотр SUT 2026-11-21), пропуск кликов/select'ов/hover'ов без единого
 кандидата, коалесинг периодов фокуса в
 шаги type и управляющие клавиши Enter/Escape/Tab в keypress, pointer-линия —
-SELECT_OPTION/HOVER/SCROLL/DRAG_AND_DROP со свёрткой серий к последнему факту,
+SELECT_OPTION/HOVER/SCROLL/DRAG_AND_DROP, включая серии исходных wheel-событий,
 правилом значимости наведения перед кликом и владельцами поглощения границы,
 свежие уникальные UUIDv4, канон сериализации.
 """
@@ -43,6 +43,8 @@ from fbg.models.scenario import (
     TargetKind,
     Transition,
     Viewport,
+    WheelCoords,
+    WheelEvent,
     parse_scenario,
     serialize_scenario,
 )
@@ -58,11 +60,55 @@ from .recorder_facts import (
     _key_fact,
     _scroll_fact,
     _select_fact,
+    _wheel_fact,
 )
 
 
 def test_empty_facts_collect_no_steps() -> None:
     assert collect_steps([]) == ()
+
+
+def test_ready_markers_set_action_durations_and_scenario_total() -> None:
+    facts = [
+        _click_fact(t=100),
+        {"type": "ready", "t": 250},
+        _click_fact(t=300, test_id="second", text=None),
+        {"type": "ready", "t": 500},
+    ]
+
+    steps = collect_steps(facts)
+    scenario = build_scenario("/index.html", Viewport(width=1280, height=800), steps)
+
+    assert [step.duration_ms for step in steps] == [150.0, 200.0]
+    assert scenario.duration_ms == 350.0
+
+
+def test_full_navigation_duration_uses_new_document_readiness() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(t=100),
+            {"type": "ready", "t": 150},
+            {"type": "doc_start", "epoch": 2, "path": "/next", "t": 200},
+            {"type": "ready", "t": 500},
+        ]
+    )
+
+    assert len(steps) == 1
+    assert steps[0].transition is Transition.FULL
+    assert steps[0].duration_ms == 400.0
+
+
+def test_wheel_duration_starts_at_first_event_and_ends_when_ready() -> None:
+    steps = collect_steps(
+        [
+            _wheel_fact(t=100, test_id="diagram"),
+            _wheel_fact(t=250, test_id="diagram"),
+            {"type": "ready", "t": 600},
+        ]
+    )
+
+    assert len(steps) == 1
+    assert steps[0].duration_ms == 500.0
 
 
 def test_single_click_is_step_with_text_target_and_none_transition() -> None:
@@ -1723,6 +1769,60 @@ def test_scroll_series_collapses_to_last_point_and_precedes_click() -> None:
     ]
     assert steps[0].coords == Coords(x=0, y=600)
     assert steps[0].targets == () and steps[0].value is None
+
+
+def test_targeted_scroll_coalesces_per_element_and_preserves_horizontal_offset() -> None:
+    table = {"test_id": "table", "css": "div.table", "css_path": "body > div"}
+    steps = collect_steps(
+        [
+            _scroll_fact(x=0, y=80, **table),
+            _scroll_fact(x=120, y=80, **table),
+            _scroll_fact(x=0, y=40, test_id="other"),
+            _scroll_fact(x=0, y=600),
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.SCROLL] * 3
+    assert steps[0].targets == (
+        Target(TargetKind.TEST_ID, "table"),
+        Target(TargetKind.CSS, "div.table"),
+        Target(TargetKind.CSS, "body > div"),
+    )
+    assert steps[0].coords == Coords(x=120, y=80)
+    assert steps[1].targets == (Target(TargetKind.TEST_ID, "other"),)
+    assert steps[1].coords == Coords(x=0, y=40)
+    assert steps[2].targets == ()
+    assert steps[2].coords == Coords(x=0, y=600)
+
+
+def test_wheel_series_preserves_each_delta_modifier_and_pointer_position() -> None:
+    steps = collect_steps(
+        [
+            _wheel_fact(x=100, y=120, delta_y=-120, shift=True, test_id="diagram"),
+            _wheel_fact(x=100, y=120, delta_y=-120, shift=True, test_id="diagram"),
+            _wheel_fact(x=101, y=121, delta_y=120, shift=True, test_id="diagram"),
+            _wheel_fact(x=300, y=200, delta_y=80, test_id="table"),
+        ]
+    )
+
+    assert len(steps) == 1
+    assert steps[0].targets == (Target(TargetKind.TEST_ID, "table"),)
+    assert steps[0].coords == WheelCoords(
+        events=(
+            WheelEvent(x=100, y=120, delta_x=0, delta_y=-120, shift=True),
+            WheelEvent(x=100, y=120, delta_x=0, delta_y=-120, shift=True),
+            WheelEvent(x=101, y=121, delta_x=0, delta_y=120, shift=True),
+            WheelEvent(x=300, y=200, delta_x=0, delta_y=80, shift=False),
+        )
+    )
+
+
+def test_wheel_fact_with_invalid_values_is_skipped() -> None:
+    assert collect_steps([_wheel_fact(delta_x=True)]) == ()
+    assert collect_steps([_wheel_fact(delta_y=float("nan"))]) == ()
+    broken = _wheel_fact()
+    broken["shift"] = 1
+    assert collect_steps([broken]) == ()
 
 
 def test_scroll_fact_with_broken_coords_is_skipped() -> None:

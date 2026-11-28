@@ -3,8 +3,9 @@
 Полный канон отчёта: версия, метка времени старта, исход с причиной и числом
 сорванных итераций, тайминги per-iteration/per-step с интервалами AD-7,
 агрегаты шагов min/медиана/p95 с числом наблюдений и профиль окружения.
-Форма едина для completed/failed/cancelled; расширяется только с новой версией
-контракта. Единственные serialize/parse отчёта живут здесь; DTO зеркалят поля
+Форма едина для completed/failed/cancelled; необязательные поля сравнения с записью
+обратносовместимы и при чтении старых отчётов равны None/0. Единственные
+serialize/parse отчёта живут здесь; DTO зеркалят поля
 JSON, импортов из core нет — models остаётся листовым (AD-11).
 """
 
@@ -35,10 +36,55 @@ _REPORT_KEYS: Final[frozenset[str]] = frozenset(
         "inter_iteration_overhead_ms",
         "harness_overhead_ms",
         "env_profile",
+        "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
     }
 )
-_ITERATION_KEYS: Final[frozenset[str]] = frozenset({"wall_ms", "return_start_ms", "steps"})
+_REQUIRED_REPORT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "report_version",
+        "outcome",
+        "wall_time_ms",
+        "started_at",
+        "reason",
+        "aborted_iterations",
+        "iterations",
+        "step_aggregates",
+        "inter_iteration_overhead_ms",
+        "harness_overhead_ms",
+        "env_profile",
+    }
+)
+_ITERATION_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "wall_ms",
+        "return_start_ms",
+        "steps",
+        "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
+    }
+)
+_REQUIRED_ITERATION_KEYS: Final[frozenset[str]] = frozenset(
+    {"wall_ms", "return_start_ms", "steps"}
+)
 _STEP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "step_number",
+        "step_type",
+        "ready_wait_ms",
+        "action_dispatch_ms",
+        "harness_overhead_ms",
+        "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
+    }
+)
+_REQUIRED_STEP_KEYS: Final[frozenset[str]] = frozenset(
     {
         "step_number",
         "step_type",
@@ -89,6 +135,9 @@ class StepReport:
     action_dispatch_ms: float
     harness_overhead_ms: float
     duration_ms: float
+    recorded_duration_ms: float | None = None
+    duration_delta_ms: float | None = None
+    page_overrun_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -96,12 +145,19 @@ class IterationReport:
     """Анатомия одной замеряемой итерации в отчёте (AD-7).
 
     ``wall_ms`` — настенное время итерации раннера (включая return_start и
-    межшаговые задержки); ``return_start_ms`` — загрузка возврата на start_path.
+    межшаговые задержки); ``return_start_ms`` — загрузка возврата на start_path
+    либо ожидание готовности уже открытого точного URL в первой итерации.
+    При failed/cancelled последняя итерация может быть незавершённой: её
+    ``steps`` содержит только успешно завершённые шаги.
     """
 
     wall_ms: float
     return_start_ms: float
     steps: tuple[StepReport, ...]
+    duration_ms: float | None = None
+    recorded_duration_ms: float | None = None
+    duration_delta_ms: float | None = None
+    page_overrun_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -156,6 +212,10 @@ class ReportV1:
     inter_iteration_overhead_ms: float
     harness_overhead_ms: float
     env_profile: EnvProfile
+    duration_ms: float | None = None
+    recorded_duration_ms: float | None = None
+    duration_delta_ms: float | None = None
+    page_overrun_ms: float = 0.0
 
 
 def serialize_report(report: ReportV1) -> str:
@@ -172,6 +232,10 @@ def serialize_report(report: ReportV1) -> str:
             {
                 "wall_ms": iteration.wall_ms,
                 "return_start_ms": iteration.return_start_ms,
+                "duration_ms": iteration.duration_ms,
+                "recorded_duration_ms": iteration.recorded_duration_ms,
+                "duration_delta_ms": iteration.duration_delta_ms,
+                "page_overrun_ms": iteration.page_overrun_ms,
                 "steps": [
                     {
                         "step_number": step.step_number,
@@ -180,6 +244,9 @@ def serialize_report(report: ReportV1) -> str:
                         "action_dispatch_ms": step.action_dispatch_ms,
                         "harness_overhead_ms": step.harness_overhead_ms,
                         "duration_ms": step.duration_ms,
+                        "recorded_duration_ms": step.recorded_duration_ms,
+                        "duration_delta_ms": step.duration_delta_ms,
+                        "page_overrun_ms": step.page_overrun_ms,
                     }
                     for step in iteration.steps
                 ],
@@ -199,6 +266,10 @@ def serialize_report(report: ReportV1) -> str:
         ],
         "inter_iteration_overhead_ms": report.inter_iteration_overhead_ms,
         "harness_overhead_ms": report.harness_overhead_ms,
+        "duration_ms": report.duration_ms,
+        "recorded_duration_ms": report.recorded_duration_ms,
+        "duration_delta_ms": report.duration_delta_ms,
+        "page_overrun_ms": report.page_overrun_ms,
         "env_profile": {
             "portal_profile": report.env_profile.portal_profile,
             "portal_url": report.env_profile.portal_url,
@@ -228,7 +299,8 @@ def parse_report(data: str | bytes) -> ReportV1:
     if not isinstance(raw, dict):
         raise ReportValidationError("корень отчёта должен быть JSON-объектом")
     root = cast(dict[str, object], raw)
-    if frozenset(root) != _REPORT_KEYS:
+    keys = frozenset(root)
+    if keys - _REPORT_KEYS or _REQUIRED_REPORT_KEYS - keys:
         raise ReportValidationError(
             "отчёт допускает ровно поля: " + ", ".join(sorted(_REPORT_KEYS))
         )
@@ -267,6 +339,14 @@ def parse_report(data: str | bytes) -> ReportV1:
             "harness_overhead_ms", root["harness_overhead_ms"]
         ),
         env_profile=_read_env_profile(root["env_profile"]),
+        duration_ms=_read_nullable_nonnegative_ms("duration_ms", root.get("duration_ms")),
+        recorded_duration_ms=_read_nullable_nonnegative_ms(
+            "recorded_duration_ms", root.get("recorded_duration_ms")
+        ),
+        duration_delta_ms=_read_nullable_ms("duration_delta_ms", root.get("duration_delta_ms")),
+        page_overrun_ms=_read_nonnegative_ms(
+            "page_overrun_ms", root.get("page_overrun_ms", 0.0)
+        ),
     )
 
 
@@ -312,6 +392,23 @@ def _read_nonnegative_ms(path: str, value: object) -> float:
     return number
 
 
+def _read_nullable_nonnegative_ms(path: str, value: object) -> float | None:
+    if value is None:
+        return None
+    return _read_nonnegative_ms(path, value)
+
+
+def _read_nullable_ms(path: str, value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ReportValidationError(f"{path} должен быть числом или null")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ReportValidationError(f"{path} должен быть конечным числом или null")
+    return number
+
+
 def _read_list(value: object, path: str) -> list[object]:
     if not isinstance(value, list):
         raise ReportValidationError(f"{path} должен быть массивом")
@@ -329,6 +426,17 @@ def _require_keys(item: dict[str, object], keys: frozenset[str], path: str) -> N
         raise ReportValidationError(f"{path} допускает ровно поля: " + ", ".join(sorted(keys)))
 
 
+def _require_keys_with_optional(
+    item: dict[str, object],
+    keys: frozenset[str],
+    required: frozenset[str],
+    path: str,
+) -> None:
+    actual = frozenset(item)
+    if actual - keys or required - actual:
+        raise ReportValidationError(f"{path} допускает ровно поля: " + ", ".join(sorted(keys)))
+
+
 def _read_step_type(path: str, value: object) -> str:
     if not isinstance(value, str) or value not in _STEP_TYPE_VALUES:
         raise ReportValidationError(f"{path}: неизвестный тип шага {value!r}")
@@ -338,7 +446,7 @@ def _read_step_type(path: str, value: object) -> str:
 def _read_iteration(value: object, index: int) -> IterationReport:
     path = f"iterations[{index}]"
     item = _read_object(value, path)
-    _require_keys(item, _ITERATION_KEYS, path)
+    _require_keys_with_optional(item, _ITERATION_KEYS, _REQUIRED_ITERATION_KEYS, path)
     steps_raw = _read_list(item["steps"], f"{path}.steps")
     return IterationReport(
         wall_ms=_read_nonnegative_ms(f"{path}.wall_ms", item["wall_ms"]),
@@ -346,13 +454,25 @@ def _read_iteration(value: object, index: int) -> IterationReport:
         steps=tuple(
             _read_step(step, index, step_index) for step_index, step in enumerate(steps_raw)
         ),
+        duration_ms=_read_nullable_nonnegative_ms(
+            f"{path}.duration_ms", item.get("duration_ms")
+        ),
+        recorded_duration_ms=_read_nullable_nonnegative_ms(
+            f"{path}.recorded_duration_ms", item.get("recorded_duration_ms")
+        ),
+        duration_delta_ms=_read_nullable_ms(
+            f"{path}.duration_delta_ms", item.get("duration_delta_ms")
+        ),
+        page_overrun_ms=_read_nonnegative_ms(
+            f"{path}.page_overrun_ms", item.get("page_overrun_ms", 0.0)
+        ),
     )
 
 
 def _read_step(value: object, iteration_index: int, step_index: int) -> StepReport:
     path = f"iterations[{iteration_index}].steps[{step_index}]"
     item = _read_object(value, path)
-    _require_keys(item, _STEP_KEYS, path)
+    _require_keys_with_optional(item, _STEP_KEYS, _REQUIRED_STEP_KEYS, path)
     return StepReport(
         step_number=_read_int_at_least(f"{path}.step_number", item["step_number"], 1),
         step_type=_read_step_type(f"{path}.step_type", item["step_type"]),
@@ -364,6 +484,15 @@ def _read_step(value: object, iteration_index: int, step_index: int) -> StepRepo
             f"{path}.harness_overhead_ms", item["harness_overhead_ms"]
         ),
         duration_ms=_read_nonnegative_ms(f"{path}.duration_ms", item["duration_ms"]),
+        recorded_duration_ms=_read_nullable_nonnegative_ms(
+            f"{path}.recorded_duration_ms", item.get("recorded_duration_ms")
+        ),
+        duration_delta_ms=_read_nullable_ms(
+            f"{path}.duration_delta_ms", item.get("duration_delta_ms")
+        ),
+        page_overrun_ms=_read_nonnegative_ms(
+            f"{path}.page_overrun_ms", item.get("page_overrun_ms", 0.0)
+        ),
     )
 
 

@@ -2,7 +2,7 @@
 
 Чистые юниты без браузера: BrowserSession подменяется фейком, службы
 оборачиваются шпионами — проверяется поток конфигурации до их границ (AD-10):
-Replayer получает член WaitStrategy, BenchmarkRunner — int, write_report — Path.
+Replayer получает типизированные параметры, BenchmarkRunner — int, write_report — Path.
 """
 
 from __future__ import annotations
@@ -32,9 +32,7 @@ from fbg.cli.config import (
     DEFAULT_REPEAT,
     DEFAULT_REPORT_PATH,
     DEFAULT_STEP_DELAY_BUDGET_MS,
-    DEFAULT_STEP_IDLE_WAIT_MS,
     DEFAULT_STEP_TIMEOUT_MS,
-    DEFAULT_WAIT_STRATEGY,
     DEFAULT_WARMUP,
     Config,
     ConfigError,
@@ -46,7 +44,6 @@ from fbg.core.benchmark.errors import CANCELLED_REASON
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import Replayer
 from fbg.core.reporting.render import write_report as render_write_report
-from fbg.models.enums import WaitStrategy
 from fbg.models.report import EnvProfile, ReportV1
 from fbg.models.scenario import StepType
 from fbg.platform import injection as platform_injection
@@ -90,14 +87,12 @@ def _scenario_file(tmp_path: Path) -> Path:
 def test_default_constants_are_pinned() -> None:
     """Дефолты — константы config.py; значения закреплены критериями истории."""
 
-    assert DEFAULT_WAIT_STRATEGY is WaitStrategy.LOAD
     assert DEFAULT_IGNORE_HTTPS_ERRORS is False
     assert DEFAULT_REPEAT == 1
     assert DEFAULT_WARMUP == 0
     assert DEFAULT_REPORT_PATH == "fbg-report.json"
     assert DEFAULT_STEP_DELAY_BUDGET_MS == 30
     assert DEFAULT_STEP_TIMEOUT_MS == 5000
-    assert DEFAULT_STEP_IDLE_WAIT_MS == 2000  # follow-up Q-1, решение владельца
     assert DEFAULT_MATERIALIZE_PROBE_MAX_MS == 2000  # follow-up V-1, решение владельца
     assert DEFAULT_PORTAL_PROFILE == "unspecified"
     assert DEFAULT_CSS_PATH_MAX_DEPTH == 100
@@ -128,7 +123,6 @@ def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
     assert config == Config(
         portal_url="https://portal.example",
         ignore_https_errors=DEFAULT_IGNORE_HTTPS_ERRORS,
-        wait_strategy=DEFAULT_WAIT_STRATEGY,
         repeat=DEFAULT_REPEAT,
         warmup=DEFAULT_WARMUP,
         report_path=Path(DEFAULT_REPORT_PATH),
@@ -137,7 +131,6 @@ def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
         portal_profile=DEFAULT_PORTAL_PROFILE,
         css_path_max_depth=DEFAULT_CSS_PATH_MAX_DEPTH,
         css_path_max_chars=DEFAULT_CSS_PATH_MAX_CHARS,
-        step_idle_wait_ms=DEFAULT_STEP_IDLE_WAIT_MS,
         materialize_probe_max_ms=DEFAULT_MATERIALIZE_PROBE_MAX_MS,
     )
 
@@ -145,7 +138,6 @@ def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
 FULL_CONFIG = """\
 portal_url = "https://portal.example/"
 ignore_https_errors = true
-wait_strategy = "networkidle"
 repeat = 3
 warmup = 2
 report_path = "out/report.json"
@@ -154,7 +146,6 @@ step_timeout_ms = 8000
 portal_profile = "prod"
 css_path_max_depth = 25
 css_path_max_chars = 600
-step_idle_wait_ms = 1500
 materialize_probe_max_ms = 900
 """
 
@@ -166,7 +157,6 @@ def test_full_config_resolves_all_keys(tmp_path: Path) -> None:
     config = load_config(_write_config(tmp_path, FULL_CONFIG))
     assert config.portal_url == "https://portal.example"  # завершающий слэш снят
     assert config.ignore_https_errors is True
-    assert config.wait_strategy is WaitStrategy.NETWORK_IDLE
     assert config.repeat == 3
     assert config.warmup == 2
     assert config.report_path == Path("out/report.json")
@@ -175,23 +165,7 @@ def test_full_config_resolves_all_keys(tmp_path: Path) -> None:
     assert config.portal_profile == "prod"
     assert config.css_path_max_depth == 25
     assert config.css_path_max_chars == 600
-    assert config.step_idle_wait_ms == 1500
     assert config.materialize_probe_max_ms == 900
-
-
-@pytest.mark.parametrize(
-    ("line", "member"),
-    [
-        ('wait_strategy = "load"', WaitStrategy.LOAD),
-        ('wait_strategy = "networkidle"', WaitStrategy.NETWORK_IDLE),
-        ('wait_strategy = "domcontentloaded"', WaitStrategy.DOM_CONTENT_LOADED),
-    ],
-)
-def test_each_strategy_resolves_to_enum_member(
-    tmp_path: Path, line: str, member: WaitStrategy
-) -> None:
-    config = load_config(_write_config(tmp_path, MINIMAL + line + "\n"))
-    assert config.wait_strategy is member
 
 
 # --- Отказы до старта браузера ------------------------------------------------
@@ -202,6 +176,12 @@ def test_unknown_top_level_key_rejected_with_name(tmp_path: Path) -> None:
         load_config(_write_config(tmp_path, MINIMAL + "unknown_extra = 1\n"))
 
 
+@pytest.mark.parametrize("key", ["wait_strategy", "step_idle_wait_ms"])
+def test_removed_wait_keys_are_rejected(tmp_path: Path, key: str) -> None:
+    with pytest.raises(ConfigError, match=key):
+        load_config(_write_config(tmp_path, MINIMAL + f'{key} = "load"\n'))
+
+
 @pytest.mark.parametrize(
     ("body", "key"),
     [
@@ -210,16 +190,10 @@ def test_unknown_top_level_key_rejected_with_name(tmp_path: Path) -> None:
         (MINIMAL + "step_delay_budget_ms = -5\n", "step_delay_budget_ms"),
         (MINIMAL + "step_timeout_ms = 0\n", "step_timeout_ms"),
         (MINIMAL + "step_timeout_ms = true\n", "step_timeout_ms"),  # bool не int
-        (MINIMAL + "step_idle_wait_ms = -1\n", "step_idle_wait_ms"),  # минимум 0
-        (MINIMAL + "step_idle_wait_ms = true\n", "step_idle_wait_ms"),  # bool не int
-        (MINIMAL + "step_idle_wait_ms = 1.5\n", "step_idle_wait_ms"),
-        (MINIMAL + 'step_idle_wait_ms = "x"\n', "step_idle_wait_ms"),
         (MINIMAL + "materialize_probe_max_ms = -1\n", "materialize_probe_max_ms"),  # минимум 0
         (MINIMAL + "materialize_probe_max_ms = true\n", "materialize_probe_max_ms"),
         (MINIMAL + "materialize_probe_max_ms = 1.5\n", "materialize_probe_max_ms"),
         (MINIMAL + 'materialize_probe_max_ms = "x"\n', "materialize_probe_max_ms"),
-        (MINIMAL + 'wait_strategy = "lazy"\n', "wait_strategy"),
-        (MINIMAL + "wait_strategy = 5\n", "wait_strategy"),  # нестроковое значение
         (MINIMAL + 'ignore_https_errors = "true"\n', "ignore_https_errors"),
         (MINIMAL + "ignore_https_errors = 1\n", "ignore_https_errors"),
         ("portal_url = 123\n", "portal_url"),
@@ -305,7 +279,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             sessions.append(portal_url)
             captured["session_ignore_https_errors"] = ignore_https_errors
 
-        def open(self, *, viewport: object, injection_mode: object) -> None:
+        def open(self, *, viewport: object, injection_mode: object = None) -> None:
             captured["opened"] = True
 
         def confirm_login(self) -> None:
@@ -320,10 +294,13 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             captured["events"].append("runtime_mode")
             return "headed"
 
-        def goto(self, url: str, wait_until: object = None) -> None:
+        def goto(self, url: str) -> None:
             if url in captured["fail_urls"]:
                 raise NavigationFailed(f"симуляция недоступности страницы: {url}")
             captured.setdefault("visited", []).append(url)
+
+        def wait_ready(self) -> None:
+            pass
 
         def close(self) -> None:
             captured["closed"] = True
@@ -333,27 +310,21 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self,
             navigation: NavigationGateway,
             origin: str,
-            wait_strategy: WaitStrategy,
             *,
             step_delay_ms: int,
             step_timeout_ms: int = DEFAULT_STEP_TIMEOUT_MS,
-            step_idle_wait_ms: int = DEFAULT_STEP_IDLE_WAIT_MS,
             materialize_probe_max_ms: int = DEFAULT_MATERIALIZE_PROBE_MAX_MS,
             observer: ProgressObserver | None = None,
         ) -> None:
-            captured["wait_strategy"] = wait_strategy
             captured["step_delay_ms"] = step_delay_ms
             captured["step_timeout_ms"] = step_timeout_ms
-            captured["step_idle_wait_ms"] = step_idle_wait_ms
             captured["materialize_probe_max_ms"] = materialize_probe_max_ms
             captured["observer_replayer"] = observer
             super().__init__(
                 navigation,
                 origin,
-                wait_strategy,
                 step_delay_ms=step_delay_ms,
                 step_timeout_ms=step_timeout_ms,
-                step_idle_wait_ms=step_idle_wait_ms,
                 materialize_probe_max_ms=materialize_probe_max_ms,
                 observer=observer,
             )
@@ -569,26 +540,14 @@ def test_run_diag_log_name_never_collides_with_log_report(
     assert '"report_version"' in report_text  # в отчёте нет строк журнала
 
 
-def test_wait_strategy_from_toml_reaches_replayer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _write_config(tmp_path, MINIMAL + 'wait_strategy = "domcontentloaded"\n')
-    monkeypatch.chdir(tmp_path)
-    captured = _install_fakes(monkeypatch)
-    code = _run_cli(str(_scenario_file(tmp_path)))
-    assert code == 0
-    assert captured["wait_strategy"] is WaitStrategy.DOM_CONTENT_LOADED
-
-
 def test_values_reach_services_as_typed_parameters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Границы служб получают WaitStrategy/int/Path, не dict (AD-10)."""
+    """Границы служб получают int/Path, не dict (AD-10)."""
 
     _write_config(
         tmp_path,
         MINIMAL
-        + 'wait_strategy = "networkidle"\n'
         + "repeat = 2\n"
         + 'report_path = "rep.json"\n',
     )
@@ -596,7 +555,6 @@ def test_values_reach_services_as_typed_parameters(
     captured = _install_fakes(monkeypatch)
     code = _run_cli(str(_scenario_file(tmp_path)))
     assert code == 0
-    assert isinstance(captured["wait_strategy"], WaitStrategy)  # не строка и не dict
     assert type(captured["repeat"]) is int
     assert isinstance(captured["report_path"], Path)
     assert captured["closed"] is True  # сессия закрыта в finally
@@ -648,14 +606,13 @@ def test_warmup_and_step_delay_defaults_reach_services(
     assert captured["warmup"] == DEFAULT_WARMUP
     assert captured["step_delay_ms"] == DEFAULT_STEP_DELAY_BUDGET_MS
     assert captured["step_timeout_ms"] == DEFAULT_STEP_TIMEOUT_MS
-    assert captured["step_idle_wait_ms"] == DEFAULT_STEP_IDLE_WAIT_MS
 
 
 def test_step_timeout_flows_from_toml_to_replayer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """TOML step_timeout_ms=8000 доходит до Replayer типизированным int (AD-10):
-    единый рычаг follow-up D-1/D-2 — таймаут готовности кандидатов и settle."""
+    таймаут готовности кандидатов цели действия."""
 
     _write_config(tmp_path, MINIMAL + "step_timeout_ms = 8000\n")
     monkeypatch.chdir(tmp_path)
@@ -664,29 +621,6 @@ def test_step_timeout_flows_from_toml_to_replayer(
     assert code == 0
     assert captured["step_timeout_ms"] == 8000
     assert type(captured["step_timeout_ms"]) is int
-
-
-def test_step_idle_wait_flows_from_toml_to_replayer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """TOML step_idle_wait_ms=1200 доходит до Replayer типизированным int (AD-10):
-    кап сетевого покоя follow-up Q-1 — одна ручка из одного ключа TOML."""
-
-    _write_config(tmp_path, MINIMAL + "step_idle_wait_ms = 1200\n")
-    monkeypatch.chdir(tmp_path)
-    captured = _install_fakes(monkeypatch)
-    code = _run_cli(str(_scenario_file(tmp_path)))
-    assert code == 0
-    assert captured["step_idle_wait_ms"] == 1200
-    assert type(captured["step_idle_wait_ms"]) is int
-
-
-def test_step_idle_wait_zero_is_valid_switch_off(tmp_path: Path) -> None:
-    """step_idle_wait_ms = 0 валиден (минимум 0): ожидание покоя выключено,
-    поведение дословно прежнее; Config хранит ноль как есть."""
-
-    config = load_config(_write_config(tmp_path, MINIMAL + "step_idle_wait_ms = 0\n"))
-    assert config.step_idle_wait_ms == 0
 
 
 def test_materialize_probe_flows_from_toml_to_replayer(

@@ -16,17 +16,16 @@ Navigate-синтез (Матрица «адресная строка/назад
 методом грани session.goto (адресная строка headless-клику недоступна) — поток
 фактов с момента открытия сессии даёт navigate с путём нового документа;
 сохранённый сценарий строгим разбором валиден и реплеится goto'м с ожиданием
-выбранной стратегии. Нативный диалог живой записью: alert во время записи даёт
+полной готовности страницы. Нативный диалог живой записью: alert во время записи даёт
 диагностический факт (шагов не создаёт), диалог закрыт dismiss, запись
 продолжается.
-Pointer-линия живой записью: выбор опции нативного select, наведение на зону
-и оконная прокрутка колёсиком записываются шагами SELECT_OPTION/HOVER/SCROLL,
-скролл внутри контейнера факта не даёт; сценарий строгим разбором валиден и
-реплеится (опция выбрана, метка показана, окно в точке). Перенос HTML5 DnD —
+Pointer-линия живой записью: select, hover, оконный scroll и обе оси прокрутки
+контейнера записываются шагами и реплеятся; Shift+wheel задаёт горизонтальное
+смещение элемента. Перенос HTML5 DnD —
 только запись пары dragstart/dragend и строгий разбор: синтетическая мышь
 Playwright событий DnD не порождает, реплей переноса живой записью не
 исполняется (R-6).
-Без Chrome — skip (паттерн test_injection_observe).
+Без Chrome — skip (паттерн test_injection).
 Follow-up D-1(4): клик по элементу из двух текстовых узлов («имя» + «алиас»
 строки switcher) даёт факт с text_parts — нормализованные тексты прямых детей
 со счётчиками совпадений каждой; сборщик ставит part-кандидаты перед полным
@@ -38,31 +37,38 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final, cast
 
 import pytest
 
+from fbg.cli.main import _capture_ready_facts, _record_loop
+from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.recorder import build_scenario, collect_steps
 from fbg.core.replayer.replayer import Replayer
-from fbg.models.enums import WaitStrategy
+from fbg.core.reporting.render import write_report
+from fbg.models.report import EnvProfile, Outcome, parse_report
 from fbg.models.scenario import (
     MASKED_VALUE,
     Coords,
     DragCoords,
+    Step,
     StepType,
     Target,
     TargetKind,
     Transition,
     Viewport,
+    WheelCoords,
     parse_scenario,
     serialize_scenario,
 )
 from fbg.platform.injection import InjectionMode
+from fbg.platform.readiness import ReadinessFailed
 from fbg.platform.session import BrowserSession, SessionError
 
-from .test_injection_observe import RecordingGateway, _SiteHandler
+from .test_injection import _SiteHandler
 
 _INDEX_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
@@ -72,6 +78,65 @@ _INDEX_PAGE: Final[str] = """<!doctype html>
 </body>
 </html>
 """
+
+_DYNAMIC_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body>
+  <style>@keyframes fbg-spin { to { transform: rotate(360deg); } }</style>
+  <div id="visible-status">Готово</div>
+  <svg id="infinite-spinner" width="24" height="24"
+       style="animation:fbg-spin 1s linear infinite;">
+    <rect x="4" y="4" width="16" height="16"></rect>
+  </svg>
+  <div id="hidden-status" hidden></div>
+  <div id="visibility-hidden" role="progressbar" style="visibility:hidden;"></div>
+  <div style="position:relative;width:40px;height:20px;overflow:hidden;">
+    <div id="clipped" role="progressbar" style="position:absolute;top:50px;"></div>
+  </div>
+  <div id="offscreen" style="position:absolute;left:-10000px;top:0;"></div>
+  <script>
+    let revision = 0;
+    setInterval(() => {
+      revision += 1;
+      const hidden = document.getElementById('hidden-status');
+      hidden.dataset.revision = String(revision);
+      hidden.textContent = String(revision);
+      document.getElementById('visibility-hidden').textContent = String(revision);
+      const clipped = document.getElementById('clipped');
+      clipped.style.width = String(100 + revision) + 'px';
+      clipped.textContent = String(revision);
+      const offscreen = document.getElementById('offscreen');
+      offscreen.style.width = String(100 + revision) + 'px';
+      offscreen.textContent = String(revision);
+    }, 20);
+  </script>
+</body>
+</html>
+"""
+
+
+_LOADING_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body>
+  <style>@keyframes fbg-spin { to { transform: rotate(360deg); } }</style>
+  <div id="loading" role="progressbar">
+    <svg width="24" height="24" style="animation:fbg-spin 1s linear infinite;">
+      <rect x="4" y="4" width="16" height="16"></rect>
+    </svg>
+  </div>
+  <div id="content">Waiting</div>
+  <script>
+    setTimeout(() => {
+      document.getElementById('loading').remove();
+      document.getElementById('content').textContent = 'Loaded';
+    }, 1200);
+  </script>
+</body>
+</html>
+"""
+
 
 _SECOND_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
@@ -151,10 +216,8 @@ _ALERT_PAGE: Final[str] = """<!doctype html>
 #: Секрет, вводимый живой клавиатурой в password-поле; в файле его быть не должно.
 _SECRET: Final[str] = "супер-секрет-007"
 
-#: Страница pointer-линии: нативный select с test-id, зона наведения с
-#: обработчиком mouseover (показ метки), прокручиваемый контейнер (его скролл
-#: факта scroll не даёт — фильтр источника), перетаскиваемый блок HTML5 DnD и
-#: высокое тело для оконной прокрутки колёсиком.
+#: Страница pointer-линии: select, зона наведения, двухосный прокручиваемый
+#: контейнер, перетаскиваемый блок HTML5 DnD и высокое тело для окна.
 _POINTER_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
@@ -167,8 +230,9 @@ _POINTER_PAGE: Final[str] = """<!doctype html>
   <div id="zone" data-testid="hover-zone"
        style="width:200px;height:80px;background:#ddd;margin-top:16px;">Зона наведения</div>
   <p id="hover-mark" style="display:none;margin:4px 0;">Метка наведения</p>
-  <div id="scroller" style="height:120px;overflow:auto;margin-top:12px;">
-    <div style="height:600px;">Содержимое контейнера</div>
+  <div id="scroller" data-testid="scroll-area"
+       style="width:240px;height:120px;overflow:auto;margin-top:12px;">
+    <div style="width:900px;height:600px;">Содержимое контейнера</div>
   </div>
   <div id="box" draggable="true" data-testid="drag-box"
        style="width:80px;height:40px;background:#bbf;margin-top:12px;">Блок переноса</div>
@@ -177,6 +241,80 @@ _POINTER_PAGE: Final[str] = """<!doctype html>
     document.getElementById('zone').addEventListener('mouseover', () => {
       document.getElementById('hover-mark').style.display = 'block';
     });
+  </script>
+</body>
+</html>
+"""
+
+
+_NESTED_SCROLL_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <div id="outer" style="width:240px;height:120px;overflow-y:auto;overflow-x:hidden;">
+    <div id="inner" style="width:240px;height:40px;overflow-x:auto;overflow-y:hidden;">
+      <div style="width:900px;height:40px;">Горизонтальная таблица</div>
+    </div>
+    <div style="height:600px;">Вертикальное содержимое</div>
+  </div>
+</body>
+</html>
+"""
+
+
+_FIELD_STATE_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <div>10</div>
+  <div id="field" role="button"
+       class="v-field v-field--active v-field--dirty v-field--focused v-field--appended v-field--center-affix v-theme--light"
+       style="width:200px;height:40px;">10</div>
+  <script>
+    window.fieldClicks = 0;
+    window.selected = '';
+    document.getElementById('field').addEventListener('click', () => {
+      window.fieldClicks += 1;
+      if (document.getElementById('all-option')) return;
+      const option = document.createElement('div');
+      option.id = 'all-option';
+      option.className = 'v-list-item';
+      option.textContent = 'Все';
+      option.addEventListener('click', () => {
+        window.selected = 'all';
+        option.remove();
+      });
+      document.body.appendChild(option);
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_ZOOM_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <div id="diagram" data-testid="diagram" data-scale="1"
+       style="width:240px;height:140px;background:#dde;margin:40px;transform-origin:center;">
+    Схема
+  </div>
+  <script>
+    window.zoomEvents = [];
+    let scale = 1;
+    const diagram = document.getElementById('diagram');
+    diagram.addEventListener('wheel', (event) => {
+      if (!event.shiftKey) return;
+      event.preventDefault();
+      const delta = event.deltaY || event.deltaX;
+      scale = Math.min(3, Math.max(0.5, scale + (delta < 0 ? 0.25 : -0.25)));
+      diagram.dataset.scale = String(scale);
+      diagram.style.transform = 'scale(' + String(scale) + ')';
+      window.zoomEvents.push({
+        deltaX: event.deltaX, deltaY: event.deltaY, shiftKey: event.shiftKey,
+      });
+    }, {passive: false});
   </script>
 </body>
 </html>
@@ -294,16 +432,21 @@ _NAV_LABEL_PAGE: Final[str] = """<!doctype html>
 def record_site(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[tuple[str, Path]]:
-    """Локальный HTTP-сайт из десяти страниц; сервер живёт весь модуль."""
+    """Локальный HTTP-сайт; сервер живёт весь модуль."""
 
     root = tmp_path_factory.mktemp("record-site")
     (root / "index.html").write_text(_INDEX_PAGE, encoding="utf-8")
     (root / "second.html").write_text(_SECOND_PAGE, encoding="utf-8")
+    (root / "dynamic.html").write_text(_DYNAMIC_PAGE, encoding="utf-8")
+    (root / "loading.html").write_text(_LOADING_PAGE, encoding="utf-8")
     (root / "spa.html").write_text(_SPA_PAGE, encoding="utf-8")
     (root / "form.html").write_text(_FORM_PAGE, encoding="utf-8")
     (root / "done.html").write_text(_DONE_PAGE, encoding="utf-8")
     (root / "alert.html").write_text(_ALERT_PAGE, encoding="utf-8")
     (root / "pointer.html").write_text(_POINTER_PAGE, encoding="utf-8")
+    (root / "nested-scroll.html").write_text(_NESTED_SCROLL_PAGE, encoding="utf-8")
+    (root / "field-state.html").write_text(_FIELD_STATE_PAGE, encoding="utf-8")
+    (root / "zoom.html").write_text(_ZOOM_PAGE, encoding="utf-8")
     (root / "targets.html").write_text(_TARGETS_PAGE, encoding="utf-8")
     (root / "switcher.html").write_text(_SWITCHER_PAGE, encoding="utf-8")
     (root / "select.html").write_text(_SELECT_PAGE, encoding="utf-8")
@@ -352,6 +495,40 @@ def _open_record_session(portal_url: str) -> BrowserSession:
     return session
 
 
+def test_chrome_current_path_preserves_query(record_site: tuple[str, Path]) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html?_sfa-orgctx=Apexmed")
+    try:
+        assert session.current_path() == "/index.html?_sfa-orgctx=Apexmed"
+    finally:
+        session.close()
+
+
+def test_chrome_only_requested_reuse_preserves_current_document(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = session._page
+        assert page is not None
+        scenario = build_scenario(
+            "/index.html",
+            Viewport(width=1280, height=800),
+            [Step(id="0892a0b2-1fb4-45ae-9358-e538fa34c38d", type=StepType.KEYPRESS, key="Tab")],
+        )
+        replayer = Replayer(session, origin, step_delay_ms=0)
+        page.evaluate("() => { window.replayMarker = 'preserved'; }")
+
+        replayer.run_iteration(scenario, reuse_current_start=True)
+        assert page.evaluate("() => window.replayMarker") == "preserved"
+
+        replayer.run_iteration(scenario)
+        assert page.evaluate("() => window.replayMarker") is None
+    finally:
+        session.close()
+
+
 def test_chrome_record_barrier_retries_navigation_context_loss(
     record_site: tuple[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -381,6 +558,265 @@ def test_chrome_record_barrier_retries_navigation_context_loss(
 
         session.consume_record_facts()
         assert invalidated == 2
+    finally:
+        session.close()
+
+
+def test_chrome_readiness_ignores_invisible_changes_and_infinite_animation(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        page.goto(f"{origin}/dynamic.html", wait_until="commit")
+        readiness = session._readiness
+        assert readiness is not None
+        geometry = page.evaluate(
+            """async () => {
+                const spinner = document.getElementById('infinite-spinner');
+                const before = spinner.getBoundingClientRect();
+                await new Promise(resolve => setTimeout(resolve, 100));
+                const after = spinner.getBoundingClientRect();
+                return {
+                    before: [before.x, before.y, before.width, before.height],
+                    after: [after.x, after.y, after.width, after.height],
+                    infinite: document.getAnimations().some(animation =>
+                        animation.effect?.target?.id === 'infinite-spinner' &&
+                        animation.effect.getComputedTiming().endTime === Infinity
+                    ),
+                };
+            }"""
+        )
+        assert geometry["infinite"] is True
+        assert geometry["before"] != geometry["after"]
+
+        readiness.wait(timeout_ms=3000)
+
+        page.evaluate(
+            "() => setInterval(() => {"
+            " document.getElementById('visible-status').textContent = String(performance.now());"
+            " }, 20)"
+        )
+        with pytest.raises(ReadinessFailed, match="page is still changing") as error:
+            readiness.wait(timeout_ms=3000)
+        assert "last visible change: div#visible-status" in str(error.value)
+    finally:
+        session.close()
+
+
+def test_chrome_readiness_waits_for_visible_progress_indicator(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        page.goto(f"{origin}/loading.html", wait_until="commit")
+        readiness = session._readiness
+        assert readiness is not None
+
+        readiness.wait(timeout_ms=3000)
+
+        assert page.evaluate("() => document.getElementById('content').textContent") == "Loaded"
+        assert page.evaluate("() => document.getElementById('loading')") is None
+    finally:
+        session.close()
+
+
+def test_chrome_readiness_requires_paint_frames_only_when_visible(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        page.evaluate(
+            """() => {
+                window.fakeHidden = true;
+                Object.defineProperty(document, 'hidden', {get: () => window.fakeHidden});
+                Object.defineProperty(document, 'visibilityState', {
+                    get: () => window.fakeHidden ? 'hidden' : 'visible',
+                });
+                window.paintRequests = 0;
+                window.requestAnimationFrame = () => {
+                    window.paintRequests += 1;
+                    return 1;
+                };
+            }"""
+        )
+        readiness = session._readiness
+        assert readiness is not None
+
+        readiness.wait(timeout_ms=3000)
+
+        assert page.evaluate("() => window.paintRequests") == 0
+        page.evaluate("() => { window.fakeHidden = false; }")
+        with pytest.raises(
+            ReadinessFailed, match="paint frames did not arrive while document is visible"
+        ):
+            readiness.wait(timeout_ms=1500)
+        assert page.evaluate("() => window.paintRequests") > 0
+    finally:
+        session.close()
+
+
+def test_chrome_action_to_ready_duration_survives_full_navigation(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        page.evaluate("() => document.getElementById('next').click()")
+        facts: list[dict[str, object]] = []
+
+        _capture_ready_facts(session, facts)
+        steps = collect_steps(facts)
+
+        assert len(steps) == 1
+        assert steps[0].type is StepType.CLICK
+        assert steps[0].duration_ms is not None and steps[0].duration_ms > 0
+        scenario = build_scenario("/index.html", Viewport(width=1280, height=800), steps)
+        assert scenario.duration_ms == steps[0].duration_ms
+        assert parse_scenario(serialize_scenario(scenario)) == scenario
+    finally:
+        session.close()
+
+
+def test_chrome_record_loop_and_replay_report_duration_comparison(
+    record_site: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        scheduled = False
+        original_wait = session.wait_ready
+
+        def wait_and_schedule() -> None:
+            nonlocal scheduled
+            original_wait()
+            if not scheduled:
+                scheduled = True
+                page.evaluate(
+                    "() => setTimeout(() => document.getElementById('next').click(), 100)"
+                )
+
+        monkeypatch.setattr(session, "wait_ready", wait_and_schedule)
+        commands = iter(("start", "stop", "save", "quit"))
+
+        def fake_input(_prompt: str = "") -> str:
+            try:
+                command = next(commands)
+            except StopIteration:
+                raise EOFError from None
+            if command == "stop":
+                time.sleep(3.0)
+            return command
+
+        monkeypatch.setattr("builtins.input", fake_input)
+        output = tmp_path / "timed.json"
+        assert _record_loop(session, output) == 0
+        scenario = parse_scenario(output.read_bytes())
+        assert scenario.duration_ms is not None and scenario.duration_ms > 0
+        recorded = scenario.steps[0].duration_ms
+        assert recorded is not None and recorded > 0
+        assert recorded == scenario.duration_ms
+
+        env = EnvProfile(
+            portal_profile="test",
+            portal_url=origin,
+            browser_version="test",
+            mode="headless",
+            machine="test",
+            python_version="test",
+        )
+        runner = BenchmarkRunner(
+            Replayer(session, origin, step_delay_ms=0),
+            repeat=1,
+            warmup=0,
+            env_profile=env,
+        )
+        report = runner.run(scenario)
+
+        assert report.outcome is Outcome.COMPLETED
+        step = report.iterations[0].steps[0]
+        assert step.recorded_duration_ms == recorded
+        assert step.duration_delta_ms == step.duration_ms - recorded
+        assert report.recorded_duration_ms == scenario.duration_ms
+        assert report.duration_delta_ms == step.duration_delta_ms
+        assert report.page_overrun_ms >= 0
+    finally:
+        session.close()
+
+
+def test_chrome_failed_replay_report_keeps_completed_steps(
+    record_site: tuple[str, Path],
+    tmp_path: Path,
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        page.evaluate("() => document.getElementById('next').click()")
+        facts = _drain_until(
+            session,
+            lambda collected: sum(fact.get("type") == "doc_start" for fact in collected) >= 2,
+        )
+        recorded_step = replace(collect_steps(facts)[0], duration_ms=1000.0)
+        scenario = build_scenario(
+            "/index.html",
+            Viewport(width=1280, height=800),
+            [
+                recorded_step,
+                Step(
+                    id="70c8c19d-27e8-46ea-8526-a56e8efbe0f7",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.CSS, "#missing"),),
+                    duration_ms=100.0,
+                ),
+            ],
+        )
+        env = EnvProfile(
+            portal_profile="test",
+            portal_url=origin,
+            browser_version="test",
+            mode="headless",
+            machine="test",
+            python_version="test",
+        )
+        runner = BenchmarkRunner(
+            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100),
+            repeat=1,
+            warmup=0,
+            env_profile=env,
+        )
+
+        report = runner.run(scenario)
+        output = tmp_path / "failed.json"
+        write_report(report, output)
+        restored = parse_report(output.read_bytes())
+
+        assert restored.outcome is Outcome.FAILED
+        assert restored.reason is not None
+        assert "; состояние страницы: {" in restored.reason
+        assert '"ready_state": "complete"' in restored.reason
+        assert '"progress_indicators": 0' in restored.reason
+        assert len(restored.iterations) == 1
+        iteration = restored.iterations[0]
+        assert [step.step_number for step in iteration.steps] == [1]
+        step = iteration.steps[0]
+        assert step.duration_ms > 0
+        assert step.recorded_duration_ms == 1000.0
+        assert step.duration_delta_ms == step.duration_ms - 1000.0
+        assert iteration.recorded_duration_ms == 1000.0
+        assert iteration.duration_delta_ms == step.duration_delta_ms
+        assert restored.duration_ms == step.duration_ms
+        assert restored.recorded_duration_ms == 1000.0
+        assert restored.duration_delta_ms == step.duration_delta_ms
     finally:
         session.close()
 
@@ -440,8 +876,7 @@ def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
         assert reparsed == scenario
 
         # Реплей без правок: click-шаг ведёт браузер на вторую страницу.
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         final_path = session.current_path()
         assert final_path == "/second.html"
     finally:
@@ -517,13 +952,13 @@ def _mouse_click_center(session: BrowserSession, selector: str) -> None:
 
 
 def _wait_for_path(session: BrowserSession, expected: str, timeout_s: float = 5.0) -> None:
-    """Ждёт путь текущего документа (навигация от keypress реплея асинхронна:
+    """Ждёт pathname без query (навигация от keypress реплея асинхронна:
     keyboard.press не ждёт сабмита формы, в отличие от locator.click)."""
 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            if session.current_path() == expected:
+            if session.current_path().split("?", 1)[0] == expected:
                 return
         except Exception:
             pass  # контекст исполнения пересоздаётся навигацией — опрос продолжается
@@ -585,8 +1020,7 @@ def test_chrome_typing_is_coalesced_and_password_masked(record_site: tuple[str, 
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
         # Реплей без правок: заполнение полей и Enter сабмитят форму.
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         _wait_for_path(session, "/done.html")
         search = page.evaluate("() => location.search")
         assert isinstance(search, str)
@@ -655,7 +1089,7 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
     недоступна) даёт navigate с путём нового документа; поток фактов собирается
     с момента открытия сессии — ведущий doc_start означает начало записи и
     navigate не создаёт. Сценарий строгим разбором валиден и реплеится: goto
-    с ожиданием выбранной стратегии (AC пули)."""
+    с ожиданием полной готовности страницы (AC пули)."""
 
     origin, _root = record_site
     session = _open_record_session(f"{origin}/index.html")
@@ -673,7 +1107,7 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
             f"ожидался только анонс стартового документа до перехода: {collected}"
         )
         # Живой кросс-документный переход без записанного действия.
-        session.goto(f"{origin}/second.html", WaitStrategy.LOAD)
+        session.goto(f"{origin}/second.html")
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not any(
@@ -700,8 +1134,7 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
         reparsed = parse_scenario(raw.encode("utf-8"))
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         assert session.current_path() == "/second.html"
     finally:
         session.close()
@@ -749,15 +1182,86 @@ def test_chrome_native_alert_is_diag_fact_dismissed_and_no_step(
         session.close()
 
 
+def test_chrome_vertical_wheel_does_not_duplicate_nested_horizontal_scroller(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/nested-scroll.html")
+    try:
+        page = cast("Any", session._page)
+        page.evaluate(
+            """() => {
+                document.getElementById('inner').dispatchEvent(
+                    new WheelEvent('wheel', {bubbles: true, deltaY: 100}),
+                );
+                const outer = document.getElementById('outer');
+                outer.scrollTop = 100;
+                outer.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        facts = session.consume_record_facts()
+
+        assert page.evaluate("() => document.getElementById('outer').scrollTop") == 100
+        assert sum(fact.get("type") == "wheel" for fact in facts) == 1
+        assert [fact for fact in facts if fact.get("type") == "scroll"] == []
+    finally:
+        session.close()
+
+
+def test_chrome_field_state_classes_survive_record_and_replay(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/field-state.html")
+    try:
+        page = cast("Any", session._page)
+        page.click("#field")
+        page.click("#all-option")
+        facts = _drain_until(
+            session,
+            lambda collected: sum(
+                fact.get("type") == "click" for fact in collected
+            )
+            >= 2,
+        )
+        click_steps = [
+            step for step in collect_steps(facts) if step.type is StepType.CLICK
+        ]
+        assert len(click_steps) == 2
+        assert click_steps[0].targets[0] == Target(
+            TargetKind.CSS,
+            "div.v-field.v-field--appended.v-field--center-affix.v-theme--light",
+        )
+        page.evaluate(
+            """() => {
+                document.getElementById('field').className =
+                    'v-field v-field--appended v-field--center-affix v-theme--light';
+                document.getElementById('all-option')?.remove();
+                window.fieldClicks = 0;
+                window.selected = '';
+            }"""
+        )
+        scenario = build_scenario(
+            "/field-state.html",
+            Viewport(width=1280, height=800),
+            click_steps,
+        )
+
+        Replayer(
+            session, origin, step_delay_ms=0, step_timeout_ms=200
+        ).run_iteration(scenario, reuse_current_start=True)
+
+        assert page.evaluate("() => window.fieldClicks") == 1
+        assert page.evaluate("() => window.selected") == "all"
+    finally:
+        session.close()
+
+
 def test_chrome_pointer_actions_are_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:
-    """Pointer-линия живой записью: выбор опции нативного select, наведение на
-    зону и оконная прокрутка колёсиком собираются в шаги SELECT_OPTION/HOVER/
-    SCROLL; скролл внутри прокручиваемого контейнера факта scroll не даёт
-    (фильтр источника окна/документа). Сценарий строгим разбором валиден и
-    реплеится без правок: опция выбрана, метка наведения показана, окно
-    прокручено до записанной точки."""
+    """Запись и replay покрывают select, hover, оконный scroll и обе оси
+    прокрутки контейнера: обычный wheel по вертикали и Shift+wheel по горизонтали."""
 
     origin, _root = record_site
     session = _open_record_session(f"{origin}/pointer.html")
@@ -774,15 +1278,43 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         facts = _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
         assert _has_fact_of_type(facts, "select"), f"факт select потерян: {facts}"
 
-        # 2. Прокрутка внутри контейнера — не окна: факт scroll не даёт.
-        scrolls_before = sum(1 for f in facts if f.get("type") == "scroll")
-        page.evaluate("() => { document.getElementById('scroller').scrollTop = 80; }")
-        time.sleep(0.5)
-        facts.extend(session.consume_record_facts())
-        scrolls_after = sum(1 for f in facts if f.get("type") == "scroll")
-        assert scrolls_after == scrolls_before, (
-            f"контейнерный скролл дал оконный факт: {facts}"
+        # 2. Обычный wheel прокручивает контейнер по вертикали, Shift+wheel —
+        # по горизонтали. Последовательные wheel-события образуют одну серию.
+        rect = page.evaluate(
+            "() => { const r = document.getElementById('scroller')"
+            ".getBoundingClientRect();"
+            " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
+        assert isinstance(rect, list) and len(rect) == 2
+        page.mouse.move(float(rect[0]), float(rect[1]))
+        page.mouse.wheel(0, 80)
+        facts.extend(
+            _drain_until(
+                session,
+                lambda c: any(
+                    fact.get("type") == "wheel" and fact.get("test_id") == "scroll-area"
+                    for fact in c
+                ),
+            )
+        )
+        page.keyboard.down("Shift")
+        try:
+            page.mouse.wheel(0, 120)
+        finally:
+            page.keyboard.up("Shift")
+        facts.extend(
+            _drain_until(
+                session,
+                lambda c: any(
+                    fact.get("type") == "wheel"
+                    and fact.get("test_id") == "scroll-area"
+                    and fact.get("shift") is True
+                    for fact in c
+                ),
+            )
+        )
+        time.sleep(0.4)
+        facts.extend(session.consume_record_facts())
 
         # 3. Наведение на зону: обработчик страницы показывает метку.
         rect = page.evaluate(
@@ -800,24 +1332,69 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         # mouseover по пролетающему контенту css-путём D-1 перебил бы цель
         # серии наведения).
         page.mouse.wheel(0, 20)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not _has_fact_of_type(facts, "scroll"):
-            facts.extend(session.consume_record_facts())
-            time.sleep(0.1)
-        time.sleep(0.4)  # хвост серии прокрутки: последнее событие дошивает серию
+        facts.extend(
+            _drain_until(
+                session,
+                lambda c: any(
+                    fact.get("type") == "wheel" and fact.get("test_id") == "hover-zone"
+                    for fact in c
+                ),
+            )
+        )
+        time.sleep(0.6)
+        page.evaluate("() => window.scrollTo(0, 40)")
+        facts.extend(
+            _drain_until(
+                session,
+                lambda c: any(
+                    fact.get("type") == "scroll" and fact.get("test_id") is None
+                    for fact in c
+                ),
+            )
+        )
+        page.mouse.move(1200, 750)
+        rect = page.evaluate(
+            "() => { const r = document.getElementById('zone')"
+            ".getBoundingClientRect();"
+            " return [r.x + r.width / 2, r.y + r.height / 2]; }"
+        )
+        assert isinstance(rect, list) and len(rect) == 2
+        page.mouse.move(float(rect[0]), float(rect[1]))
+        time.sleep(0.2)
         facts.extend(session.consume_record_facts())
 
         types = [fact.get("type") for fact in facts]
         assert "hover" in types, f"факт hover потерян: {facts}"
-        assert types.count("scroll") >= 1, f"факт scroll потерян: {facts}"
+        assert types.count("wheel") >= 3, f"факты wheel потеряны: {facts}"
+        assert types.count("scroll") == 1, f"лишние нативные scroll после wheel: {facts}"
         assert types.count("doc_start") == 1  # только анонс стартового документа
         select_facts = [f for f in facts if f.get("type") == "select"]
         assert select_facts[0].get("value") == "msk"
         assert select_facts[0].get("test_id") == "city-select"
 
         steps = collect_steps(facts)
-        assert [step.type.value for step in steps] == ["select_option", "hover", "scroll"]
-        select_step, hover_step, scroll_step = steps
+        assert steps[0].type is StepType.SELECT_OPTION
+        select_step = steps[0]
+        hover_step = next(
+            step
+            for step in steps
+            if step.type is StepType.HOVER
+            and step.targets
+            and step.targets[0] == Target(TargetKind.TEST_ID, "hover-zone")
+        )
+        window_scroll_step = next(
+            step
+            for step in steps
+            if step.type is StepType.SCROLL
+            and isinstance(step.coords, Coords)
+            and not step.targets
+        )
+        wheel_events = [
+            event
+            for step in steps
+            if isinstance(step.coords, WheelCoords)
+            for event in step.coords.events
+        ]
         assert all(step.transition is Transition.NONE for step in steps)
         # Упорядоченный targets[]: select с aria-label несёт label второй целью.
         assert select_step.targets == (
@@ -833,11 +1410,15 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
             Target(TargetKind.TEXT, "Зона наведения"),
             Target(TargetKind.CSS, "body > div:nth-child(2)"),
         )
-        # Серия scroll свернулась к последней точке — фактической прокрутке окна.
+        assert len(wheel_events) == 3
+        assert wheel_events[0].delta_y == 80
+        assert wheel_events[0].shift is False
+        assert wheel_events[1].shift is True
+        assert wheel_events[2].delta_y == 20
         final_scroll_y = page.evaluate("() => window.scrollY")
-        assert isinstance(final_scroll_y, (int, float)) and int(final_scroll_y) == 20
-        assert scroll_step.coords == Coords(x=0, y=int(final_scroll_y))
-        assert scroll_step.targets == () and scroll_step.value is None
+        assert isinstance(final_scroll_y, (int, float)) and int(final_scroll_y) == 40
+        assert window_scroll_step.coords == Coords(x=0, y=40)
+        assert window_scroll_step.targets == () and window_scroll_step.value is None
 
         # Файл собирается сборщиком, каноничен и принимается строгим разбором.
         scenario = build_scenario(start_path, Viewport(width=1280, height=800), steps)
@@ -847,8 +1428,7 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
 
         # Реплей без правок: select выбирает опцию, hover показывает метку,
         # scroll ведёт окно в записанную точку.
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         selected = page.evaluate("() => document.getElementById('city').value")
         assert isinstance(selected, str) and selected == "msk"
         mark_display = page.evaluate(
@@ -856,7 +1436,60 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         )
         assert isinstance(mark_display, str) and mark_display == "block"
         replayed_y = page.evaluate("() => window.scrollY")
-        assert isinstance(replayed_y, (int, float)) and int(replayed_y) == 20
+        assert isinstance(replayed_y, (int, float)) and 35 <= replayed_y <= 40
+        replayed_container = page.evaluate(
+            "() => { const element = document.getElementById('scroller');"
+            " return [element.scrollLeft, element.scrollTop]; }"
+        )
+        assert replayed_container == [120, 80]
+    finally:
+        session.close()
+
+
+def test_chrome_shift_wheel_zoom_is_recorded_and_replayed(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/zoom.html")
+    try:
+        page = cast("Any", session._page)
+        rect = page.evaluate(
+            "() => { const r = document.getElementById('diagram')"
+            ".getBoundingClientRect();"
+            " return [r.x + r.width / 2, r.y + r.height / 2]; }"
+        )
+        assert isinstance(rect, list) and len(rect) == 2
+        page.mouse.move(float(rect[0]), float(rect[1]))
+        page.keyboard.down("Shift")
+        try:
+            page.mouse.wheel(0, -120)
+            page.mouse.wheel(0, -120)
+            page.mouse.wheel(0, 120)
+        finally:
+            page.keyboard.up("Shift")
+        facts = _drain_until(
+            session,
+            lambda c: sum(fact.get("type") == "wheel" for fact in c) >= 3,
+        )
+
+        steps = collect_steps(facts)
+        scroll_steps = [step for step in steps if step.type is StepType.SCROLL]
+        assert len(scroll_steps) == 1
+        coords = scroll_steps[0].coords
+        assert isinstance(coords, WheelCoords)
+        assert len(coords.events) == 3
+        assert all(event.shift for event in coords.events)
+        signs = [(event.delta_y or event.delta_x) < 0 for event in coords.events]
+        assert signs == [True, True, False]
+
+        scenario = build_scenario("/zoom.html", Viewport(width=1280, height=800), steps)
+        reparsed = parse_scenario(serialize_scenario(scenario))
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+
+        replayed_events = page.evaluate("() => window.zoomEvents")
+        assert isinstance(replayed_events, list) and len(replayed_events) == 3
+        assert all(event["shiftKey"] for event in replayed_events)
+        assert page.evaluate("() => document.getElementById('diagram').dataset.scale") == "1.25"
     finally:
         session.close()
 
@@ -998,8 +1631,7 @@ def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
 
         # Реплей без правок файла: возврат на start_path применяет мутации,
         # перебор целей строго по порядку находит элементы живыми кандидатами.
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         assert (
             page.evaluate("() => document.getElementById('mark-multi').style.display")
             == "block"
@@ -1071,8 +1703,7 @@ def test_chrome_container_aria_label_is_not_recorded_as_target(
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
         assert reparsed == scenario
 
-        gateway = RecordingGateway(session)
-        Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(reparsed)
+        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         assert (
             page.evaluate("() => document.getElementById('toggle-plain').dataset.clicks")
             == "1"

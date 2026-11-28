@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -27,7 +28,6 @@ from fbg.core.reporting.render import (
     render_skipped_hovers,
     render_stdout,
 )
-from fbg.models.enums import WaitStrategy
 from fbg.models.errors import ReportValidationError
 from fbg.models.report import (
     REPORT_VERSION,
@@ -122,6 +122,10 @@ def test_json_load_gives_all_contract_fields() -> None:
         "inter_iteration_overhead_ms",
         "harness_overhead_ms",
         "env_profile",
+        "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
     }
     assert payload["report_version"] == REPORT_VERSION
     assert payload["outcome"] == "completed"
@@ -130,7 +134,15 @@ def test_json_load_gives_all_contract_fields() -> None:
     assert payload["reason"] is None
     assert payload["aborted_iterations"] == 0
     (iteration,) = payload["iterations"]
-    assert set(iteration) == {"wall_ms", "return_start_ms", "steps"}
+    assert set(iteration) == {
+        "wall_ms",
+        "return_start_ms",
+        "steps",
+        "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
+    }
     assert iteration["wall_ms"] == 120.0
     assert iteration["return_start_ms"] == 45.0
     (step,) = iteration["steps"]
@@ -141,6 +153,9 @@ def test_json_load_gives_all_contract_fields() -> None:
         "action_dispatch_ms",
         "harness_overhead_ms",
         "duration_ms",
+        "recorded_duration_ms",
+        "duration_delta_ms",
+        "page_overrun_ms",
     }
     assert step["step_number"] == 1
     assert step["step_type"] == "click"
@@ -215,6 +230,55 @@ def test_round_trip_is_byte_identical(report: ReportV1) -> None:
     assert reparsed.inter_iteration_overhead_ms == report.inter_iteration_overhead_ms
     assert reparsed.harness_overhead_ms == report.harness_overhead_ms
     assert reparsed.env_profile == report.env_profile
+
+
+def test_duration_comparison_roundtrip_and_stdout() -> None:
+    step = replace(_STEP, recorded_duration_ms=12.0, duration_delta_ms=3.5, page_overrun_ms=1.0)
+    iteration = replace(
+        _ITERATION,
+        steps=(step,),
+        duration_ms=15.5,
+        recorded_duration_ms=12.0,
+        duration_delta_ms=3.5,
+        page_overrun_ms=1.0,
+    )
+    report = replace(
+        _report(),
+        iterations=(iteration,),
+        duration_ms=15.5,
+        recorded_duration_ms=12.0,
+        duration_delta_ms=3.5,
+        page_overrun_ms=1.0,
+    )
+
+    canonical = serialize_report(report)
+
+    assert serialize_report(parse_report(canonical)) == canonical
+    output = render_stdout(report)
+    assert "Исходная запись (action-to-ready): 12.0 мс" in output
+    assert "Разница с исходной записью: +3.5 мс" in output
+    assert "Превышение готовности страницы: 1.0 мс" in output
+
+
+def test_legacy_report_without_duration_comparison_is_accepted() -> None:
+    payload = json.loads(serialize_report(_report()))
+    for key in ("duration_ms", "recorded_duration_ms", "duration_delta_ms", "page_overrun_ms"):
+        payload.pop(key)
+    iteration = _at_list(payload, "iterations")[0]
+    assert isinstance(iteration, dict)
+    for key in ("duration_ms", "recorded_duration_ms", "duration_delta_ms", "page_overrun_ms"):
+        iteration.pop(key)
+    _first_step_of(payload).pop("recorded_duration_ms")
+    _first_step_of(payload).pop("duration_delta_ms")
+    _first_step_of(payload).pop("page_overrun_ms")
+
+    parsed = parse_report(json.dumps(payload))
+
+    assert parsed.duration_ms is None
+    assert parsed.recorded_duration_ms is None
+    assert parsed.duration_delta_ms is None
+    assert parsed.page_overrun_ms == 0.0
+    assert parsed.iterations[0].steps[0].recorded_duration_ms is None
 
 
 # ------------------------------------------------------------ строгие ключи
@@ -372,7 +436,7 @@ def _run(raw: str, root: Path, *, repeat: int) -> ReportV1:
 
     (root / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (root / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
-    replayer = Replayer(FakeGateway(root), f"file://{root}", WaitStrategy.LOAD, step_delay_ms=0)
+    replayer = Replayer(FakeGateway(root), f"file://{root}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=repeat, warmup=0, env_profile=ENV_PROFILE)
     return runner.run(parse_scenario(raw))
 

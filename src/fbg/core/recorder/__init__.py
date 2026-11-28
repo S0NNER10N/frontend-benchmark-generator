@@ -73,11 +73,12 @@ SPA-переход без действия-владельца шагом не в
 
 from __future__ import annotations
 
+import math
 import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from typing import Final, TypeGuard
 
 from fbg.models.scenario import (
     Coords,
@@ -89,6 +90,8 @@ from fbg.models.scenario import (
     TargetKind,
     Transition,
     Viewport,
+    WheelCoords,
+    WheelEvent,
 )
 
 #: Типы фактов потока записи (формат пачек биндинга — интерфейсная деталь
@@ -101,6 +104,7 @@ _FACT_KEY: Final[str] = "key"
 _FACT_SELECT: Final[str] = "select"
 _FACT_HOVER: Final[str] = "hover"
 _FACT_SCROLL: Final[str] = "scroll"
+_FACT_WHEEL: Final[str] = "wheel"
 _FACT_DRAG: Final[str] = "drag"
 _FACT_SPA: Final[str] = "spa"
 _FACT_EPOCH_END: Final[str] = "epoch_end"
@@ -119,6 +123,8 @@ _FACT_TAB: Final[str] = "tab"
 FACT_DIAGNOSTIC_DIALOG: Final[str] = _FACT_DIALOG
 FACT_DIAGNOSTIC_DOWNLOAD: Final[str] = _FACT_DOWNLOAD
 FACT_DIAGNOSTIC_TAB: Final[str] = _FACT_TAB
+FACT_READY: Final[str] = "ready"
+_FACT_READY: Final[str] = FACT_READY
 
 #: Факты действий пользователя — владельцев поглощения границы перехода
 #: (hover/scroll — состояния курсора и прокрутки, а не действия): любой из них
@@ -215,7 +221,7 @@ def _fresh_step(
     targets: tuple[Target, ...] = (),
     value: str | None = None,
     key: str | None = None,
-    coords: Coords | DragCoords | None = None,
+    coords: Coords | WheelCoords | DragCoords | None = None,
     transition: Transition = Transition.NONE,
 ) -> Step:
     """Шаг модели со свежим UUIDv4 — единая точка порождения идентификаторов
@@ -247,9 +253,11 @@ class _PendingStep:
     targets: tuple[Target, ...]
     key: str | None
     value: str | None = None
-    coords: Coords | DragCoords | None = None
+    coords: Coords | WheelCoords | DragCoords | None = None
     transition: Transition = Transition.NONE
     anchor: int = 0
+    started_t: int | None = None
+    ended_t: int | None = None
 
     def materialize(self) -> Step:
         """Собирает иммутабельный шаг модели со свежим UUIDv4."""
@@ -278,6 +286,8 @@ class _FocusPeriod:
     targets: tuple[Target, ...]
     value: str | None = None
     anchor: int = 0
+    started_t: int | None = None
+    ended_t: int | None = None
 
 
 @dataclass(frozen=True)
@@ -326,8 +336,8 @@ def _classify(
     ранний открытый шаг (клик, предшествовавший вводу в поле) закрывается тем
     же исходом. Период фокуса открывается field_focus и коалесцирует снимки
     значения в один шаг type; закрывается field_end, управляющей клавишей,
-    границей документов или концом потока. Серии hover/scroll (подряд идущие
-    одноимённые факты) сворачиваются к последнему факту серии; своё событие
+    границей документов или концом потока. Серии hover и нативной прокрутки
+    сворачиваются к последнему факту, wheel-серия хранит каждое событие; своё событие
     закрытия — чужое действие с исходом none: клик/select/drag несут метку t и
     материализуют серию лишь при выраженной остановке — дельта от метки t
     последнего её факта до чужого действия ≥ _HOVER_STOP_MS, иначе транзит
@@ -363,16 +373,20 @@ def _classify(
     #: Материализации с якорями (позиция факта, открывшего/обновившего
     #: состояние): сортировка по якорю перед возвратом восстанавливает
     #: хронологию действий при общем событии закрытия.
-    finished: list[tuple[int, Step]] = []
+    finished: list[tuple[int, Step, int | None, int | None]] = []
     pending: _PendingStep | None = None
     period: _FocusPeriod | None = None
     hover_targets: tuple[Target, ...] | None = None
-    scroll_point: Coords | None = None
+    scroll_coords: Coords | WheelCoords | None = None
+    scroll_targets: tuple[Target, ...] = ()
     hover_anchor = 0
     scroll_anchor = 0
     #: Метка t последнего факта открытой серии наведений (D-2(iii)): точка
     #: отсчёта паузы до закрывающего действия; None — метки нет (старые сегменты).
     hover_stopped_t: int | None = None
+    hover_started_t: int | None = None
+    scroll_started_t: int | None = None
+    scroll_stopped_t: int | None = None
     last_epoch: int | None = None
     orphan_spa = 0
     #: Был ли уже хоть один факт потока (позиция внутри потока).
@@ -391,7 +405,9 @@ def _classify(
             return
         if transition is not None:
             pending.transition = transition
-        finished.append((pending.anchor, pending.materialize()))
+        finished.append(
+            (pending.anchor, pending.materialize(), pending.started_t, pending.ended_t)
+        )
         pending = None
 
     def close_period(transition: Transition) -> None:
@@ -414,6 +430,8 @@ def _classify(
                         value=_utf8_clean(period.value),
                         transition=transition,
                     ),
+                    period.started_t,
+                    period.ended_t,
                 )
             )
         period = None
@@ -448,24 +466,34 @@ def _classify(
             (
                 hover_anchor,
                 _fresh_step(StepType.HOVER, targets=hover_targets, transition=transition),
+                hover_started_t,
+                stopped_t,
             )
         )
         hover_targets = None
         hover_stopped_t = None
 
     def close_scroll_series(transition: Transition) -> None:
-        """Материализует серию прокруток её последней точкой и закрывает её."""
+        """Материализует нативную прокрутку или серию wheel-событий."""
 
-        nonlocal scroll_point
-        if scroll_point is None:
+        nonlocal scroll_coords, scroll_targets
+        if scroll_coords is None:
             return
         finished.append(
             (
                 scroll_anchor,
-                _fresh_step(StepType.SCROLL, coords=scroll_point, transition=transition),
+                _fresh_step(
+                    StepType.SCROLL,
+                    targets=scroll_targets,
+                    coords=scroll_coords,
+                    transition=transition,
+                ),
+                scroll_started_t,
+                scroll_stopped_t,
             )
         )
-        scroll_point = None
+        scroll_coords = None
+        scroll_targets = ()
 
     def absorb_open_steps_full() -> bool:
         """Закрывает открытые шаги, период фокуса и серии полным переходом;
@@ -518,11 +546,16 @@ def _classify(
                                     value=_utf8_clean(path),
                                     transition=Transition.FULL,
                                 ),
+                                _fact_time_of(fact),
+                                _fact_time_of(fact),
                             )
                         )
                 # Парный приход той же смены: поглощение гасится однократно
                 # (дубль «epoch_end поглотил клик + doc_start» не возникает).
                 absorb_pending = False
+            seen_fact = True
+            continue
+        if fact_type == _FACT_READY:
             seen_fact = True
             continue
         if fact_type in _FACT_DIAGNOSTIC_TYPES:
@@ -574,6 +607,8 @@ def _classify(
                     targets=targets,
                     key=None,
                     anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
                 )
             # клик без единого кандидата цели пропускается: шага из него не
             # собрать, открытые серии и шаги им не тронуты
@@ -597,6 +632,8 @@ def _classify(
                     key=None,
                     value=_utf8_clean(raw_value),
                     anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
                 )
         elif fact_type == _FACT_DRAG:
             drag_coords = _drag_coords_of(fact)
@@ -614,6 +651,8 @@ def _classify(
                     key=None,
                     coords=drag_coords,
                     anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
                 )
         elif fact_type == _FACT_HOVER:
             hover_candidates = _interaction_targets(fact)
@@ -623,18 +662,41 @@ def _classify(
                 # пропускается молча, сери не мешая. Метка t серии — метка
                 # ПОСЛЕДНЕГО её факта (D-2(iii)): порог меряет паузу после
                 # последнего наведения до чужого действия.
+                if hover_targets is None:
+                    hover_started_t = _fact_time_of(fact)
                 hover_targets = hover_candidates
                 hover_anchor = index
                 hover_stopped_t = _fact_time_of(fact)
+        elif fact_type == _FACT_WHEEL:
+            wheel_event = _wheel_event_of(fact)
+            if wheel_event is not None:
+                targets = _interaction_targets(fact)
+                events: tuple[WheelEvent, ...] = ()
+                if isinstance(scroll_coords, WheelCoords):
+                    events = scroll_coords.events
+                else:
+                    close_scroll_series(Transition.NONE)
+                if scroll_coords is None:
+                    scroll_started_t = _fact_time_of(fact)
+                scroll_coords = WheelCoords(events=events + (wheel_event,))
+                scroll_targets = targets
+                scroll_anchor = index
+                scroll_stopped_t = _fact_time_of(fact)
         elif fact_type == _FACT_SCROLL:
             point_x = fact.get("x")
             point_y = fact.get("y")
             if type(point_x) is int and type(point_y) is int:
-                # Серия прокруток окна сворачивается к последней точке; битый
-                # факт (не пара целых) пропускается молча — страница округляет
-                # page-координаты до целых сама.
-                scroll_point = Coords(x=point_x, y=point_y)
+                targets = _interaction_targets(fact)
+                if scroll_coords is not None and (
+                    not isinstance(scroll_coords, Coords) or targets != scroll_targets
+                ):
+                    close_scroll_series(Transition.NONE)
+                if scroll_coords is None:
+                    scroll_started_t = _fact_time_of(fact)
+                scroll_coords = Coords(x=point_x, y=point_y)
+                scroll_targets = targets
                 scroll_anchor = index
+                scroll_stopped_t = _fact_time_of(fact)
         elif fact_type == _FACT_FIELD_FOCUS:
             # Повторное открытие поверх открытого периода отбрасывает старый:
             # штатно focusout всегда предшествует следующему focusin. Серии
@@ -643,7 +705,10 @@ def _classify(
             # лишило бы правило значимости наведения перед кликом шанса
             # сравнить цели (поток hover(X), field_focus, click(X) обиходен).
             period = _FocusPeriod(
-                targets=_targets_of(fact, _FIELD_TARGET_PRIORITY), anchor=index
+                targets=_targets_of(fact, _FIELD_TARGET_PRIORITY),
+                anchor=index,
+                started_t=_fact_time_of(fact),
+                ended_t=_fact_time_of(fact),
             )
         elif fact_type == _FACT_FIELD_INPUT:
             value = fact.get("value")
@@ -654,12 +719,21 @@ def _classify(
                     # управляющей клавиши) — факты field_focus могли не дожить;
                     # снимок самодостаточен и открывает период своим дескриптором.
                     period = _FocusPeriod(
-                        targets=_targets_of(fact, _FIELD_TARGET_PRIORITY), anchor=index
+                        targets=_targets_of(fact, _FIELD_TARGET_PRIORITY),
+                        anchor=index,
+                        started_t=_fact_time_of(fact),
+                        ended_t=_fact_time_of(fact),
                     )
                 else:
                     period.anchor = index  # снимок несёт позицию периода
                 period.value = value  # последний снимок до границы
+                fact_t = _fact_time_of(fact)
+                if fact_t is not None:
+                    period.ended_t = fact_t
         elif fact_type == _FACT_FIELD_END:
+            fact_t = _fact_time_of(fact)
+            if period is not None and fact_t is not None:
+                period.ended_t = fact_t
             close_period(Transition.NONE)
         elif fact_type == _FACT_KEY:
             key_value = fact.get("key")
@@ -676,6 +750,8 @@ def _classify(
                     targets=(),
                     key=_utf8_clean(key_value),
                     anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
                 )
             # прочие клавиши (буквы, стрелки) коалесинг не рвут и шагов не дают
         # Диагностические факты (диалог/скачивание/вкладка) сюда не доходят ни
@@ -689,8 +765,37 @@ def _classify(
     close_period(Transition.NONE)
     close_scroll_series(Transition.NONE)
     close_hover_series(Transition.NONE)
-    steps = tuple(step for _, step in sorted(finished, key=lambda item: item[0]))
-    return CollectionResult(steps, orphan_spa)
+    ready_times = [
+        value
+        for fact in facts
+        if fact.get("type") == _FACT_READY
+        if (value := _fact_time_of(fact)) is not None
+    ]
+    steps: list[Step] = []
+    for anchor, step, started_t, ended_t in sorted(finished, key=lambda item: item[0]):
+        if step.type is not StepType.NAVIGATE and step.transition is Transition.FULL:
+            boundary_t = next(
+                (
+                    value
+                    for fact in facts[anchor + 1 :]
+                    if fact.get("type") == _FACT_DOC_START
+                    if (value := _fact_time_of(fact)) is not None
+                ),
+                None,
+            )
+            if boundary_t is not None:
+                ended_t = max(ended_t or boundary_t, boundary_t)
+        ready_t = next(
+            (value for value in ready_times if ended_t is not None and value >= ended_t),
+            None,
+        )
+        duration_ms = (
+            float(max(0, ready_t - started_t))
+            if started_t is not None and ready_t is not None
+            else None
+        )
+        steps.append(replace(step, duration_ms=duration_ms))
+    return CollectionResult(tuple(steps), orphan_spa)
 
 
 def build_scenario(start_path: str, viewport: Viewport, steps: Sequence[Step]) -> Scenario:
@@ -704,7 +809,18 @@ def build_scenario(start_path: str, viewport: Viewport, steps: Sequence[Step]) -
             "start_path должен быть маршрутом без хоста начиная с '/', "
             f"получено: {start_path!r}"
         )
-    return Scenario(start_path=start_path, viewport=viewport, steps=tuple(steps))
+    collected = tuple(steps)
+    duration_ms = (
+        sum(step.duration_ms for step in collected if step.duration_ms is not None)
+        if all(step.duration_ms is not None for step in collected)
+        else None
+    )
+    return Scenario(
+        start_path=start_path,
+        viewport=viewport,
+        steps=collected,
+        duration_ms=duration_ms,
+    )
 
 
 def _epoch_of(fact: Mapping[str, object]) -> int | None:
@@ -715,8 +831,8 @@ def _epoch_of(fact: Mapping[str, object]) -> int | None:
 
 
 def _fact_time_of(fact: Mapping[str, object]) -> int | None:
-    """Метка времени события из факта (follow-up D-2(iii)): event.timeStamp
-    в миллисекундах, округлённый страницей; None — «страница не дала» (старые
+    """Абсолютная метка времени: timeOrigin + event.timeStamp, округлённая
+    страницей до миллисекунд; None — «страница не дала» (старые
     сегменты без t и битые значения) — трактуется прежним поведением
     материализации. bool подклассом int не считается (та же строгость, что у
     эпохи). Метка — транспортное поле факта: в targets[] не попадает,
@@ -724,6 +840,23 @@ def _fact_time_of(fact: Mapping[str, object]) -> int | None:
 
     value = fact.get("t")
     return value if type(value) is int else None
+
+
+def _wheel_event_of(fact: Mapping[str, object]) -> WheelEvent | None:
+    x = fact.get("x")
+    y = fact.get("y")
+    delta_x = fact.get("delta_x")
+    delta_y = fact.get("delta_y")
+    shift = fact.get("shift", False)
+    if type(x) is not int or type(y) is not int or type(shift) is not bool:
+        return None
+    if not _valid_wheel_delta(delta_x) or not _valid_wheel_delta(delta_y):
+        return None
+    return WheelEvent(x=x, y=y, delta_x=delta_x, delta_y=delta_y, shift=shift)
+
+
+def _valid_wheel_delta(value: object) -> TypeGuard[int | float]:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _drag_coords_of(fact: Mapping[str, object]) -> DragCoords | None:

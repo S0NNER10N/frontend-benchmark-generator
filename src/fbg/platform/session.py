@@ -3,8 +3,8 @@
 Playwright вызывается только здесь (AD-2). Стейт-машина: new → opened →
 login_confirmed; операции прогона до login_confirmed отклоняются самой сессией
 (SessionError — инфраструктурный отказ до старта замера, к AD-8 не относится).
-Биндинг-приёмники инъекции принадлежат сессии: факты переходов накапливает
-consume_transitions (AD-5), поток записи — consume_record_facts (AD-4). При
+Поток фактов записи накапливает consume_record_facts (AD-4). Загрузка и
+стабильная отрисовка страницы проверяются единым барьером PageReadiness. При
 смонтированном RECORD сессия подписана и на события страницы вне биндинга —
 нативные диалоги (dismiss), скачивания и новые страницы контекста (закрытие
 лишней вкладки): диагностические факты без URL и значений идут в тот же поток
@@ -36,13 +36,18 @@ from playwright.sync_api import Browser, BrowserContext, Playwright, sync_playwr
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from fbg.diaglog import diag_log
-from fbg.models.enums import WaitStrategy
-from fbg.models.scenario import Target, TargetKind, Viewport
+from fbg.models.scenario import Target, TargetKind, Viewport, WheelEvent
 from fbg.platform.injection import (
     DEFAULT_CSS_PATH_MAX_CHARS,
     DEFAULT_CSS_PATH_MAX_DEPTH,
     ActionInjection,
     InjectionMode,
+)
+from fbg.platform.readiness import (
+    PAGE_READY_TIMEOUT_MS,
+    PageReadiness,
+    Readiness,
+    ReadinessFailed,
 )
 
 #: Единый дефолт HTTPS-политики для конфигурации, пробы и браузерной сессии.
@@ -51,6 +56,12 @@ DEFAULT_IGNORE_HTTPS_ERRORS: Final[bool] = False
 _RECORD_BARRIER_MAX_ATTEMPTS: Final[int] = 5
 _RECORD_BARRIER_RETRY_DELAY_S: Final[float] = 0.05
 _NAVIGATION_CONTEXT_DESTROYED: Final[str] = "execution context was destroyed"
+_NAVIGATION_INTERRUPTED: Final[str] = "is interrupted by another navigation"
+_NAVIGATION_MAX_ATTEMPTS: Final[int] = 3
+_NAVIGATION_TIMEOUT_MS: Final[float] = float(PAGE_READY_TIMEOUT_MS)
+_VOLATILE_FIELD_CLASSES_RE: Final[re.Pattern[str]] = re.compile(
+    r"\.v-field--(?:active|dirty|focused)(?![\w-])"
+)
 
 
 def _resolve_debug_log(message: str) -> None:
@@ -142,6 +153,32 @@ _PROBE_SCROLL_ROUND_JS: Final[str] = """() => {
 #: (матрица follow-up V-1: «короткая пауза на отрисовку»).
 _PROBE_RENDER_PAUSE_S: Final[float] = 0.12
 
+_PAGE_STATE_JS: Final[str] = """() => {
+    const countRendered = selector => {
+        let count = 0;
+        for (const element of document.querySelectorAll(selector)) {
+            if (element.getClientRects().length > 0 &&
+                element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+                count += 1;
+            }
+        }
+        return count;
+    };
+    const main = document.querySelector('main');
+    return {
+        visibility: document.visibilityState,
+        ready_state: document.readyState,
+        progress_indicators: countRendered(
+            '[aria-busy="true"], [role="progressbar"], progress',
+        ),
+        tables: countRendered('table'),
+        rows: countRendered('tbody tr'),
+        links: countRendered('main a'),
+        alerts: countRendered('[role="alert"]'),
+        main_text_chars: main ? (main.textContent || '').trim().length : 0,
+    };
+}"""
+
 
 class SessionState(Enum):
     """Состояния стейт-машины сессии (AD-3)."""
@@ -168,6 +205,12 @@ class ElementFace(Protocol):
 
     def select_option(self, value: str, *, timeout: float) -> None:
         """Выбор опции по значению option."""
+        ...
+
+    def evaluate(
+        self, script: str, arg: object = None, *, timeout: float | None = None
+    ) -> object:
+        """Вычисление JS на найденном элементе с таймаутом ожидания."""
         ...
 
     def count(self) -> int:
@@ -204,12 +247,24 @@ class KeyboardFace(Protocol):
         """Нажатие клавиши по значению KeyboardEvent.key дословно (AD-6)."""
         ...
 
+    def down(self, key: str) -> None:
+        """Удержание модификатора для последующих событий мыши."""
+        ...
+
+    def up(self, key: str) -> None:
+        """Отпускание удерживаемого модификатора."""
+        ...
+
 
 class MouseFace(Protocol):
     """Минимальная грань мыши страницы: координатная механика переноса (R-6)."""
 
     def move(self, x: float, y: float) -> None:
         """Перемещение курсора в точку страницы (page-координаты, px)."""
+        ...
+
+    def wheel(self, delta_x: float, delta_y: float) -> None:
+        """Событие колёсика мыши с дельтами в пикселях."""
         ...
 
     def down(self) -> None:
@@ -234,8 +289,8 @@ class PortalContext(Protocol):
 class PortalPage(Protocol):
     """Минимальная грань страницы, необходимая сессии; подменяется фейками в тестах."""
 
-    def goto(self, url: str, *, wait_until: str) -> object:
-        """Переход по URL со строковой стратегией ожидания (значения WaitStrategy)."""
+    def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+        """Начало перехода по URL с wait_until=commit и таймаутом в мс."""
         ...
 
     def add_init_script(self, script: str) -> None:
@@ -254,11 +309,6 @@ class PortalPage(Protocol):
     @property
     def context(self) -> PortalContext:
         """Контекст страницы — подписка уровня контекста (новые страницы записи)."""
-        ...
-
-    def wait_for_load_state(self, state: str, timeout: float) -> None:
-        """Ожидание состояния загрузки текущего документа без навигации
-        (settle наблюдаемого перехода, AD-5); значения WaitStrategy дословно."""
         ...
 
     def locator(self, selector: str) -> ElementFace:
@@ -303,12 +353,12 @@ class NavigationGateway(Protocol):
     Таксономия отказов (AD-3 vs AD-8): до подтверждения входа любая операция
     отклоняется гейтом — SessionError (инфраструктурный отказ, проходит насквозь);
     срывы исполнения прогона — подклассы-кандидаты в RunAborted: NavigationFailed
-    (навигация/settle), TargetNotFound (цель не готова за таймаут), ActionFailed
+    (навигация/готовность), TargetNotFound (цель не готова за таймаут), ActionFailed
     (отказ исполнить действие).
     """
 
-    def goto(self, url: str, wait_until: WaitStrategy) -> None:
-        """Навигация в рамках прогона; до подтверждения входа отклоняется гейтом."""
+    def goto(self, url: str) -> None:
+        """Переход и ожидание полной готовности страницы."""
         ...
 
     def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
@@ -352,6 +402,22 @@ class NavigationGateway(Protocol):
         отказ исполнения — ActionFailed."""
         ...
 
+    def scroll_target_to(
+        self,
+        target: Target,
+        x: int,
+        y: int,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+    ) -> None:
+        """Прокрутка найденного элемента к его scrollLeft/scrollTop."""
+        ...
+
+    def wheel(self, events: Sequence[WheelEvent]) -> None:
+        """Серия событий колёсика в записанных viewport-координатах."""
+        ...
+
     def targets_present(self, targets: Sequence[Target]) -> bool:
         """Есть ли в DOM хоть одна из целей: мгновенная проверка count() без
         ожидания — пред-проверка зонда материализации (follow-up V-1); отказ
@@ -382,20 +448,8 @@ class NavigationGateway(Protocol):
         отказ исполнения — ActionFailed."""
         ...
 
-    def consume_transitions(self) -> int:
-        """Число наблюдаемых переходов, накопленных биндингом инъекции с прошлого
-        чтения; чтение обнуляет счётчик (AD-5 — единственный наблюдатель)."""
-        ...
-
-    def settle(self, strategy: WaitStrategy, timeout_ms: int) -> None:
-        """Установка wait-стратегии на текущем документе после наблюдаемого
-        перехода (AD-5); таймаут задаёт вызывающий core — одна точка дефолта (AD-10)."""
-        ...
-
-    def wait_network_idle(self, timeout_ms: int) -> bool:
-        """Ожидание сетевого покоя текущего документа без навигации (follow-up Q-1);
-        True — покой достигнут до капа, False — кап истёк («покоя нет» — нормальный
-        исход, не отказ); таймаут задаёт вызывающий core — одна точка дефолта (AD-10)."""
+    def wait_ready(self) -> None:
+        """Ожидание загрузки ресурсов и стабильной отрисовки текущей страницы."""
         ...
 
 
@@ -417,6 +471,7 @@ class BrowserSession:
         *,
         headless: bool = False,
         ignore_https_errors: bool = DEFAULT_IGNORE_HTTPS_ERRORS,
+        readiness: Readiness | None = None,
     ) -> None:
         self._portal_url = portal_url.rstrip("/")
         self._ignore_https_errors = ignore_https_errors
@@ -424,7 +479,7 @@ class BrowserSession:
         self._page: PortalPage | None = page
         self._injection: ActionInjection | None = None
         self._injection_mode = InjectionMode.OFF
-        self._observed_transitions = 0
+        self._readiness = readiness
         #: Факты записи (пачки событий биндинга, SPA-маркеры и диагностические
         #: факты диалога/скачивания/вкладки) в порядке прибытия; наполняется
         #: только при смонтированном RECORD, слив — consume_record_facts.
@@ -470,10 +525,8 @@ class BrowserSession:
         """Открывает видимое окно на portal_url; состояние → opened (AD-3, FR-14).
 
         Viewport сценария применяется один раз при создании контекста (R-8).
-        Режим инъекции устанавливается владельцем до монтирования (AD-4): дефолт
-        OFF, прогон открывает сессию в observe (AD-5), запись — в record. В
-        observe монтирование регистрирует биндинг-приёмник переходов сессии; в
-        record — приёмники событий записи и переходов (оба механики инъекции).
+        Прогон использует OFF и единый барьер готовности страницы; запись —
+        RECORD с приёмниками событий и SPA-переходов для классификации шагов.
         Пределы структурного css-пути записи (follow-up D-2(v)) передаются в
         инъекцию и действуют только в record. Повторное open() после неудачи
         инъекцию не перемонтирует — действует режим первого монтирования.
@@ -485,6 +538,8 @@ class BrowserSession:
         if page is None:
             page = self._launch_page(viewport)
             self._page = page
+            if self._readiness is None:
+                self._readiness = PageReadiness(page)
         if self._injection is None:
             injection = ActionInjection(
                 css_path_max_depth=css_path_max_depth,
@@ -513,7 +568,13 @@ class BrowserSession:
                 page.on("download", self._on_record_download)
                 page.context.on("page", self._on_record_page)
         try:
-            page.goto(self._portal_url, wait_until=WaitStrategy.LOAD.value)
+            page.goto(
+                self._portal_url,
+                wait_until="commit",
+                timeout=_NAVIGATION_TIMEOUT_MS,
+            )
+            if self._readiness is not None:
+                self._readiness.wait()
         except Exception as exc:
             raise SessionError(f"портал {self._portal_url} не открылся: {exc}") from exc
         self._state = SessionState.OPENED
@@ -527,23 +588,27 @@ class BrowserSession:
             )
         self._state = SessionState.LOGIN_CONFIRMED
 
-    def goto(self, url: str, wait_until: WaitStrategy) -> None:
-        """Навигация в рамках прогона (реализация NavigationGateway).
-
-        Гейт: до login_confirmed отклоняется без обращения к странице (AD-3).
-        Срыв загрузки страницы оборачивается в NavigationFailed — playwright-типы
-        не покидают platform (AD-2). Полный переход открывает новый документ:
-        факты, накопленные вне шагов прогона (ручной вход, стартовый роутинг
-        страницы), наблюдению пост-шагового ожидания не принадлежат — счётчик
-        начинается с нуля.
-        """
+    def goto(self, url: str) -> None:
+        """Начинает переход по commit и ждёт полной готовности итогового документа."""
 
         page = self._require_run_state()
-        try:
-            page.goto(url, wait_until=wait_until.value)
-        except Exception as exc:
-            raise NavigationFailed(f"переход на {url} не удался: {exc}") from exc
-        self._observed_transitions = 0
+        for attempt in range(_NAVIGATION_MAX_ATTEMPTS):
+            try:
+                page.goto(url, wait_until="commit", timeout=_NAVIGATION_TIMEOUT_MS)
+            except Exception as exc:
+                interrupted = _NAVIGATION_INTERRUPTED in str(exc).lower()
+                if not interrupted or attempt == _NAVIGATION_MAX_ATTEMPTS - 1:
+                    raise NavigationFailed(f"переход на {url} не удался: {exc}") from exc
+                try:
+                    self.wait_ready()
+                except NavigationFailed as wait_exc:
+                    raise NavigationFailed(
+                        f"переход на {url} не удался: {exc}; "
+                        f"ожидание параллельного перехода не удалось: {wait_exc}"
+                    ) from wait_exc
+            else:
+                self.wait_ready()
+                return
 
     def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
         """Клик по цели с автоожиданием готовности (реализация NavigationGateway);
@@ -606,6 +671,34 @@ class BrowserSession:
             page.evaluate("([x, y]) => window.scrollTo(x, y)", [x, y])
 
         self._page_action(_scroll, f"прокрутка к ({x}, {y}) не удалась")
+
+    def scroll_target_to(
+        self,
+        target: Target,
+        x: int,
+        y: int,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+    ) -> None:
+        """Прокрутка элемента к записанным горизонтальному и вертикальному смещениям."""
+
+        def _scroll(face: ElementFace) -> None:
+            face.evaluate(
+                "(element, [x, y]) => { element.scrollLeft = x; element.scrollTop = y; }",
+                [x, y],
+                timeout=float(timeout_ms),
+            )
+
+        self._element_action(target, timeout_ms, _scroll, hint=hint)
+
+    def wheel(self, events: Sequence[WheelEvent]) -> None:
+        """Воспроизведение записанных событий колёсика без целевого селектора."""
+
+        self._page_action(
+            lambda page: _dispatch_wheel(page, events),
+            "события колёсика мыши не удались",
+        )
 
     def targets_present(self, targets: Sequence[Target]) -> bool:
         """Проверка присутствия целей в DOM без ожидания (реализация
@@ -670,6 +763,15 @@ class BrowserSession:
         page = self._require_run_state()
         return [_target_diagnosis(page, target) for target in targets]
 
+    def diagnose_page(self) -> str:
+        """Счётчики DOM и состояние документа без текстового содержимого страницы."""
+
+        page = self._require_run_state()
+        state = page.evaluate(_PAGE_STATE_JS)
+        if not isinstance(state, dict):
+            raise SessionError("диагностика страницы вернула неверный формат")
+        return json.dumps(state, ensure_ascii=False, sort_keys=True)
+
     def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
         """Перенос координатной механикой мыши: move → down → move → up (R-6).
 
@@ -695,70 +797,28 @@ class BrowserSession:
             f"перенос ({from_x}, {from_y}) → ({to_x}, {to_y}) не удался",
         )
 
-    def consume_transitions(self) -> int:
-        """Наблюдаемые переходы, накопленные биндингом с прошлого чтения (реализация
-        NavigationGateway); чтение обнуляет счётчик (AD-5).
+    def wait_ready(self) -> None:
+        """Ждёт загрузки ресурсов и стабильной отрисовки текущей страницы."""
 
-        В observe перед чтением выполняется холостая evaluate — барьер доставки:
-        конвейер CDP успевает донести уже испущенные биндинг-вызовы до Python,
-        чтобы факт перехода, происшедшего в этом шаге, был учтён этим же шагом.
-        Это не опрос страницы (факты остаются накопленными биндингом, evaluate
-        ничего не читает и вызывается один раз на шаг, AD-5).
-        """
+        self._require_run_state()
+        if self._readiness is None:
+            return
+        try:
+            self._readiness.wait()
+        except ReadinessFailed as exc:
+            raise NavigationFailed(str(exc)) from exc
 
-        page = self._require_run_state()
-        if self._injection_mode is InjectionMode.OBSERVE:
-            try:
-                page.evaluate("() => 0")
-            except Exception as exc:
-                raise SessionError(
-                    f"синхронизация доставки биндинга не удалась: {exc}"
-                ) from exc
-        count = self._observed_transitions
-        self._observed_transitions = 0
-        return count
-
-    def settle(self, strategy: WaitStrategy, timeout_ms: int) -> None:
-        """Установка wait-стратегии на текущем документе после наблюдаемого
-        перехода (реализация NavigationGateway, AD-5).
-
-        wait_until-стратегии применяются без навигации; уже достигнутое состояние
-        разрешается немедленно. Срыв трактуется как NavigationFailed («страница
-        не достигла критерия») — replayer переводит его в RunAborted «шаг N»
-        (AD-8); таймаут задаёт вызывающий core — одна точка дефолта (AD-10).
-        """
+    def record_timestamp(self) -> int:
+        """Абсолютная метка timeOrigin + performance.now для action-to-ready замера."""
 
         page = self._require_run_state()
         try:
-            page.wait_for_load_state(strategy.value, timeout=float(timeout_ms))
+            value = page.evaluate("() => Math.round(performance.timeOrigin + performance.now())")
         except Exception as exc:
-            raise NavigationFailed(
-                f"страница не достигла '{strategy.value}' за {timeout_ms} мс: {exc}"
-            ) from exc
-
-    def wait_network_idle(self, timeout_ms: int) -> bool:
-        """Ожидание сетевого покоя текущего документа (реализация NavigationGateway,
-        follow-up Q-1): критерий 'networkidle' применяется без навигации — «500 мс
-        без активных сетевых операций»; XHR-довозка портала после load-события и
-        SPA-переходы затихают до старта следующего шага.
-
-        Покой достигнут до капа — True; истечение капа — не отказ: Playwright-
-        таймаут глотается, False («покоя нет») — нормальный исход, вызывающий core
-        завершает шаг обычным порядком. Глушится только срыв критерия за кап;
-        прочие отказы — SessionError насквозь (AD-3), playwright-типы не покидают
-        platform (AD-2). Таймаут задаёт вызывающий core — одна точка дефолта (AD-10).
-        """
-
-        page = self._require_run_state()
-        try:
-            page.wait_for_load_state(
-                WaitStrategy.NETWORK_IDLE.value, timeout=float(timeout_ms)
-            )
-        except PlaywrightTimeoutError:
-            return False  # покой не достигнут за кап — нормальный исход, не отказ
-        except Exception as exc:
-            raise SessionError(f"ожидание сетевого покоя не удалось: {exc}") from exc
-        return True
+            raise SessionError(f"не удалось прочитать часы страницы: {exc}") from exc
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise SessionError("часы страницы вернули нечисловое значение")
+        return int(value)
 
     def consume_record_facts(self) -> tuple[dict[str, object], ...]:
         """Факты записи, накопленные с прошлого чтения; чтение обнуляет
@@ -771,8 +831,8 @@ class BrowserSession:
         классификацию в шаги выполняет core.recorder — session только накапливает
         и сливает.
 
-        Как и в consume_transitions, перед чтением выполняется холостая
-        evaluate — барьер доставки: конвейер CDP доносит уже испущенные
+        Перед чтением выполняется холостая evaluate — барьер доставки:
+        конвейер CDP доносит уже испущенные
         биндинг-вызовы до Python, иначе слитый набор может не содержать действия,
         совершённого непосредственно перед командой (проверено на живом Chrome:
         без барьера доставка стоит до ближайшего обращения к странице). Навигация
@@ -817,13 +877,15 @@ class BrowserSession:
         return url
 
     def current_path(self) -> str:
-        """Путь (pathname) текущего документа без хоста — аксессор cli для
+        """Путь и query текущего документа без хоста — аксессор cli для
         start_path сценария на момент start; NavigationGateway не расширяет
-        (службам core путь не нужен), как browser_version (AD-9)."""
+        (службам core путь не нужен), как browser_version (AD-9). Query может
+        содержать обязательный контекст портала, поэтому сохраняется вместе с
+        pathname."""
 
         page = self._require_run_state()
         try:
-            path = page.evaluate("() => location.pathname")
+            path = page.evaluate("() => location.pathname + location.search")
         except Exception as exc:
             raise SessionError(f"текущий путь страницы не получен: {exc}") from exc
         if not isinstance(path, str):
@@ -906,11 +968,10 @@ class BrowserSession:
         а при смонтированном RECORD ещё и SPA-маркер в потоке записи — им
         core.recorder классифицирует предшествующий клик как spa (AD-4/AD-5).
 
-        Полезная нагрузка (значение счётчика страницы) намеренно игнорируется:
-        авторитет учёта — Python, чтение и обнуление — consume_transitions().
+        Значение счётчика страницы не используется: порядок фактов записи
+        определяется порядком доставки биндинга.
         """
 
-        self._observed_transitions += 1
         if self._injection_mode is InjectionMode.RECORD:
             self._record_facts.append({"type": "spa"})
 
@@ -918,7 +979,7 @@ class BrowserSession:
         """Биндинг-приёмник пачек событий записи (AD-4): строка JSON разбирается,
         события-append'ятся в общий поток фактов в порядке прибытия.
 
-        Копятся только при смонтированном RECORD (в off/observe приёмник не
+        Копятся только при смонтированном RECORD (в OFF приёмник не
         регистрируется вовсе). Playwright передаёт описатель источника вызова
         первым аргументом; скрипт отправляет ровно одну пачку — она последняя.
         Порченая пачка — SessionError как контракт прямого вызова (юнит-тест):
@@ -967,10 +1028,9 @@ class BrowserSession:
             )
             # Единственная точка адаптации playwright-страницы к узкой грани PortalPage:
             # mypy не выводит структурную совместимость (Literal-тип wait_until, kwargs-
-            # сигнатуры локаторов, тип возврата add_init_script, а также сигнатуры
-            # wait_for_load_state и expose_binding у playwright), но контракт соблюдается:
-            # наружу передаются только строковые значения WaitStrategy, позиционный
-            # timeout/script/имя биндинга и грани ElementFace/KeyboardFace/MouseFace.
+            # сигнатуры локаторов, add_init_script и expose_binding у playwright),
+            # но контракт соблюдается: наружу передаются строковые значения,
+            # позиционный timeout/script/имя биндинга и ElementFace/KeyboardFace/MouseFace.
             return cast(PortalPage, self._context.new_page())
         except Exception as exc:
             raise SessionError(
@@ -1094,13 +1154,30 @@ class BrowserSession:
         return page
 
 
+def _dispatch_wheel(page: PortalPage, events: Sequence[WheelEvent]) -> None:
+    shift_down = False
+    try:
+        for event in events:
+            if event.shift != shift_down:
+                if event.shift:
+                    page.keyboard.down("Shift")
+                else:
+                    page.keyboard.up("Shift")
+                shift_down = event.shift
+            page.mouse.move(float(event.x), float(event.y))
+            page.mouse.wheel(float(event.delta_x), float(event.delta_y))
+    finally:
+        if shift_down:
+            page.keyboard.up("Shift")
+
+
 def _locator_for(page: PortalPage, target: Target) -> ElementFace:
     """Маппинг вида цели на механизм поиска страницы (schema-v1.md); механика
     Playwright остаётся внутри platform (AD-2)."""
 
     kind = target.kind
     if kind is TargetKind.CSS:
-        return page.locator(target.value)
+        return page.locator(_VOLATILE_FIELD_CLASSES_RE.sub("", target.value))
     if kind is TargetKind.TEXT:
         return page.get_by_text(target.value)
     if kind is TargetKind.LABEL:

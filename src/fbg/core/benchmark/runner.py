@@ -16,7 +16,8 @@ models.report, AD-9): метку времени старта run(), причин
 дают главную метрику — настенное время N итераций (FR-17), per-iteration времена
 и анатомию итераций (AD-7); расхождение Σ per-iteration с настенным временем —
 межитерационные накладные; завершённые шаги сорванной замеряемой итерации не
-теряются — они пополняют overhead и агрегаты (AD-9).
+теряются — они пополняют iterations[], overhead и агрегаты (AD-9); сравнение
+незавершённой итерации с записью ограничено её завершёнными шагами.
 """
 
 from __future__ import annotations
@@ -50,7 +51,8 @@ class BenchmarkRunner:
     неизменяемым снапшотом (собран один раз после подтверждения входа, AD-9)
     и доезжает до отчёта тем же объектом. Опциональный наблюдатель прогресса
     (история 8) получает события старта/завершения каждой итерации и срыва —
-    вне окон замера; None — прежнее поведение без вызовов.
+    вне окон замера; None — прежнее поведение без вызовов. Первой итерации
+    разрешается использовать уже открытый точный start_path без перезагрузки.
     """
 
     def __init__(
@@ -77,15 +79,16 @@ class BenchmarkRunner:
         self._iterations: list[IterationTiming] = []
         self._harness_overhead_ms = 0.0
         self._partial_steps: tuple[StepTiming, ...] = ()
+        self._partial_wall_ms = 0.0
         self._wall_ms = 0.0
         self._abort_reason: str | None = None
         self._aborted_iterations = 0
 
     @property
     def iteration_ms(self) -> tuple[float, ...]:
-        """Длительности завершённых замеряемых итераций, мс; расходится с
-        настенным временем ровно на межитерационные накладные
-        (inter_iteration_overhead_ms).
+        """Длительности завершённых замеряемых итераций, мс. Вместе с
+        длительностью сорванной итерации отчёта расходятся с настенным временем
+        ровно на межитерационные накладные (inter_iteration_overhead_ms).
         """
 
         return tuple(self._iteration_ms)
@@ -109,11 +112,13 @@ class BenchmarkRunner:
 
     @property
     def inter_iteration_overhead_ms(self) -> float:
-        """Межитерационные накладные, мс: настенное время минус Σ per-iteration;
+        """Межитерационные накладные, мс: настенное время минус длительности
+        всех итераций отчёта, включая сорванную с завершёнными шагами;
         0.0 до прогона. Публикуется в отчёте вместе с overhead (AD-7).
         """
 
-        return self._wall_ms - sum(self._iteration_ms)
+        partial_wall_ms = self._partial_wall_ms if self._partial_steps else 0.0
+        return self._wall_ms - sum(self._iteration_ms) - partial_wall_ms
 
     @property
     def partial_steps(self) -> tuple[StepTiming, ...]:
@@ -150,6 +155,7 @@ class BenchmarkRunner:
         self._iterations.clear()
         self._harness_overhead_ms = 0.0
         self._partial_steps = ()
+        self._partial_wall_ms = 0.0
         started_at = datetime.now(UTC).isoformat()
         try:
             for index in range(self._warmup):
@@ -163,15 +169,15 @@ class BenchmarkRunner:
             self._aborted_iterations += 1
             if self._observer is not None:
                 self._observer.on_abort(reason)
-            return self._build_report(Outcome.FAILED, started_at, started)
+            return self._build_report(Outcome.FAILED, started_at, started, scenario)
         except KeyboardInterrupt:
             reason = CANCELLED_REASON
             self._abort_reason = reason
             self._aborted_iterations += 1
             if self._observer is not None:
                 self._observer.on_abort(reason)
-            return self._build_report(Outcome.CANCELLED, started_at, started)
-        return self._build_report(Outcome.COMPLETED, started_at, started)
+            return self._build_report(Outcome.CANCELLED, started_at, started, scenario)
+        return self._build_report(Outcome.COMPLETED, started_at, started, scenario)
 
     def _run_warmup(self, scenario: Scenario, index: int) -> None:
         """Одна прогревочная итерация: полное исполнение, результат отбрасывается
@@ -182,20 +188,25 @@ class BenchmarkRunner:
 
         self._notify_iteration_start(index, warmup=True)
         started = time.perf_counter()
-        self._replayer.run_iteration(scenario)
+        self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
         wall_ms = (time.perf_counter() - started) * 1000.0
         self._notify_iteration_end(index, wall_ms, warmup=True)
 
     def _run_measured(self, scenario: Scenario, index: int) -> None:
         """Одна замеряемая итерация: настенное время вокруг реплея, включая
-        загрузку start_path; анатомия и overhead шагов накапливаются. События
+        загрузку start_path, если она выполняется; анатомия и overhead шагов
+        накапливаются. События
         наблюдателя — до снятия времени и после него, вне окна замера (AD-7);
         значение wall_ms и записи метрики совпадают дословно.
         """
 
         self._notify_iteration_start(index, warmup=False)
         started = time.perf_counter()
-        timing = self._replayer.run_iteration(scenario)
+        try:
+            timing = self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
+        except (RunAborted, KeyboardInterrupt):
+            self._partial_wall_ms = (time.perf_counter() - started) * 1000.0
+            raise
         self._iterations.append(timing)
         self._harness_overhead_ms += timing.harness_overhead_ms
         wall_ms = (time.perf_counter() - started) * 1000.0
@@ -215,7 +226,11 @@ class BenchmarkRunner:
             self._observer.on_iteration_end(index, wall_ms, warmup)
 
     def _build_report(
-        self, outcome: Outcome, started_at: str, started: float | None
+        self,
+        outcome: Outcome,
+        started_at: str,
+        started: float | None,
+        scenario: Scenario,
     ) -> ReportV1:
         """Полный отчёт из накопленных данных для всех исходов (AD-9, AD-8):
         завершённые шаги сорванной итерации сохраняются; overhead и агрегаты
@@ -229,30 +244,76 @@ class BenchmarkRunner:
             self._harness_overhead_ms += sum(step.harness_overhead_ms for step in partial)
         self._partial_steps = partial
         self._wall_ms = _elapsed_ms(started)
-        iterations = tuple(
+        iterations = [
             IterationReport(
                 wall_ms=self._iteration_ms[index],
                 return_start_ms=timing.return_start_ms,
                 steps=tuple(_step_report(step) for step in timing.steps),
+                duration_ms=timing.steps_duration_ms,
+                recorded_duration_ms=scenario.duration_ms,
+                duration_delta_ms=(
+                    timing.steps_duration_ms - scenario.duration_ms
+                    if scenario.duration_ms is not None
+                    else None
+                ),
+                page_overrun_ms=sum(step.page_overrun_ms for step in timing.steps),
             )
             for index, timing in enumerate(self._iterations)
-        )
+        ]
+        if measured_phase_abort and partial:
+            partial_duration_ms = sum(step.duration_ms for step in partial)
+            partial_recorded_ms = (
+                sum(step.recorded_duration_ms or 0.0 for step in partial)
+                if all(step.recorded_duration_ms is not None for step in partial)
+                else None
+            )
+            iterations.append(
+                IterationReport(
+                    wall_ms=self._partial_wall_ms,
+                    return_start_ms=self._replayer.return_start_ms,
+                    steps=tuple(_step_report(step) for step in partial),
+                    duration_ms=partial_duration_ms,
+                    recorded_duration_ms=partial_recorded_ms,
+                    duration_delta_ms=(
+                        partial_duration_ms - partial_recorded_ms
+                        if partial_recorded_ms is not None
+                        else None
+                    ),
+                    page_overrun_ms=sum(step.page_overrun_ms for step in partial),
+                )
+            )
         observed: list[StepTiming] = [
             step for timing in self._iterations for step in timing.steps
         ]
         if measured_phase_abort:
             observed.extend(partial)
+        recorded_duration_ms = (
+            sum(iteration.recorded_duration_ms or 0.0 for iteration in iterations)
+            if iterations
+            and all(iteration.recorded_duration_ms is not None for iteration in iterations)
+            else scenario.duration_ms if not iterations else None
+        )
+        duration_delta_ms = (
+            sum(iteration.duration_delta_ms or 0.0 for iteration in iterations)
+            if iterations
+            and all(iteration.duration_delta_ms is not None for iteration in iterations)
+            else None
+        )
         return ReportV1(
             outcome=outcome,
             wall_time_ms=self._wall_ms,
             started_at=started_at,
             reason=self._abort_reason,
             aborted_iterations=self._aborted_iterations,
-            iterations=iterations,
+            iterations=tuple(iterations),
             step_aggregates=tuple(_step_aggregates(observed)),
             inter_iteration_overhead_ms=self.inter_iteration_overhead_ms,
             harness_overhead_ms=self._harness_overhead_ms,
             env_profile=self._env_profile,
+            duration_ms=sum(iteration.duration_ms or 0.0 for iteration in iterations),
+            recorded_duration_ms=recorded_duration_ms,
+            duration_delta_ms=duration_delta_ms,
+            page_overrun_ms=sum(step.page_overrun_ms for step in observed),
         )
 
 
@@ -267,6 +328,9 @@ def _step_report(step: StepTiming) -> StepReport:
         action_dispatch_ms=step.action_dispatch_ms,
         harness_overhead_ms=step.harness_overhead_ms,
         duration_ms=step.duration_ms,
+        recorded_duration_ms=step.recorded_duration_ms,
+        duration_delta_ms=step.duration_delta_ms,
+        page_overrun_ms=step.page_overrun_ms,
     )
 
 

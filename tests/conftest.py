@@ -8,10 +8,9 @@ from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from fbg.models.enums import WaitStrategy
-from fbg.models.scenario import Target
+from fbg.models.scenario import Target, WheelEvent
 from fbg.platform.injection import RECORD_BINDING_NAME, SPA_BINDING_NAME
-from fbg.platform.session import NavigationFailed, SessionError, TargetNotFound
+from fbg.platform.session import NavigationFailed, TargetNotFound
 
 
 class FakeLocator:
@@ -111,6 +110,11 @@ class FakeLocator:
         пропуска контейнерных label-целей при реплее (HITL IFT 2026-11-25).
         Скрипт и аргумент не разбираются: маркер задаёт описание локатора."""
 
+        if "element.scrollLeft" in script:
+            assert isinstance(arg, list) and len(arg) == 2
+            assert timeout is not None
+            self._perform("scroll", f"{arg[0]},{arg[1]}", timeout)
+            return None
         return self.description in self._page.container_label_descriptions
 
 
@@ -123,6 +127,12 @@ class FakeKeyboard:
     def press(self, key: str) -> None:
         self._page.keys_pressed.append(key)
 
+    def down(self, key: str) -> None:
+        self._page.key_events.append(("down", key))
+
+    def up(self, key: str) -> None:
+        self._page.key_events.append(("up", key))
+
 
 class FakeMouse:
     """Грань мыши: последовательность координатных событий записывается."""
@@ -132,6 +142,9 @@ class FakeMouse:
 
     def move(self, x: float, y: float) -> None:
         self._page.mouse_events.append(("move", x, y))
+
+    def wheel(self, delta_x: float, delta_y: float) -> None:
+        self._page.mouse_events.append(("wheel", delta_x, delta_y))
 
     def down(self) -> None:
         self._page.mouse_events.append(("down", 0.0, 0.0))
@@ -182,19 +195,14 @@ class FakePortalPage:
 
     def __init__(self) -> None:
         self.visited: list[tuple[str, str]] = []
+        self.goto_timeouts: list[float] = []
         self.init_scripts: list[str] = []
         self.fail_urls: tuple[str, ...] = ()
         self.actions: list[tuple[str, str, str, float]] = []
         self.keys_pressed: list[str] = []
+        self.key_events: list[tuple[str, str]] = []
         self.mouse_events: list[tuple[str, float, float]] = []
         self.evaluations: list[tuple[str, object]] = []
-        #: Вызовы wait_for_load_state (settle наблюдаемого перехода).
-        self.load_waits: list[tuple[str, float]] = []
-        #: Состояния загрузки, для которых ожидание кончается отказом браузера.
-        self.fail_load_wait_states: frozenset[str] = frozenset()
-        #: Состояния загрузки, для которых ожидание кончается таймаутом
-        #: Playwright (пин «TimeoutError → False» в session.wait_network_idle).
-        self.timeout_load_wait_states: frozenset[str] = frozenset()
         #: Имена зарегистрированных биндингов в порядке регистрации.
         self.bindings: list[str] = []
         self.binding_callbacks: dict[str, Callable[..., None]] = {}
@@ -203,11 +211,12 @@ class FakePortalPage:
         self.event_handlers: dict[str, list[Callable[..., object]]] = {}
         #: Контекст страницы — подписки уровня контекста (новые страницы записи).
         self.context = FakePortalContext()
-        #: Счётчик SPA-переходов страницы (как window.__fbgSpaCount в скрипте observe).
+        #: Счётчик SPA-переходов страницы (как window.__fbgSpaCount в скрипте record).
         self.spa_count: int = 0
-        #: Путь текущего документа (как location.pathname у живой страницы):
-        #: читается аксессором session.current_path().
+        #: Путь и query текущего документа (как location.pathname/search):
+        #: читаются аксессором session.current_path().
         self.location_path: str = "/index.html"
+        self.location_search: str = ""
         #: Текущая прокрутка страницы для скриптов чтения scrollX/scrollY.
         self.scroll_position: tuple[float, float] = (0.0, 0.0)
         #: Описания целей, для которых действие заканчивается таймаутом Playwright.
@@ -238,10 +247,11 @@ class FakePortalPage:
         #: FakeLocator.evaluate отвечает True для этих описаний.
         self.container_label_descriptions: frozenset[str] = frozenset()
 
-    def goto(self, url: str, *, wait_until: str) -> object:
+    def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
         if url in self.fail_urls:
             raise RuntimeError(f"имитация сбоя загрузки страницы: {url}")
         self.visited.append((url, wait_until))
+        self.goto_timeouts.append(timeout)
         return None
 
     def add_init_script(self, script: str) -> None:
@@ -288,18 +298,9 @@ class FakePortalPage:
             handler(new_page)
         return new_page
 
-    def wait_for_load_state(self, state: str, timeout: float) -> None:
-        if state in self.fail_load_wait_states:
-            raise RuntimeError(f"имитация недостижимости состояния загрузки: {state}")
-        if state in self.timeout_load_wait_states:
-            raise PlaywrightTimeoutError(
-                f"имитация таймаута состояния загрузки: {state}"
-            )
-        self.load_waits.append((state, timeout))
-
     def simulate_spa_transition(self) -> None:
         """Имитация наблюдаемого SPA-перехода: страница инкрементирует счётчик
-        и доставляет переход зарегистрированным биндингом (как скрипт observe)."""
+        и доставляет переход зарегистрированным биндингом (как скрипт record)."""
 
         self.spa_count += 1
         callback = self.binding_callbacks.get(SPA_BINDING_NAME)
@@ -340,6 +341,8 @@ class FakePortalPage:
     def evaluate(self, script: str, arg: object = None) -> object:
         if "window.scrollX" in script:
             return list(self.scroll_position)
+        if "location.pathname + location.search" in script:
+            return self.location_path + self.location_search
         if "location.pathname" in script:
             return self.location_path
         self.evaluations.append((script, arg))
@@ -349,20 +352,12 @@ class FakePortalPage:
 class FakeGateway:
     """Подмена узкого интерфейса сессии для тестов реплея (сигнатура NavigationGateway).
 
-    Проверяет, что navigate-адреса указывают на существующие локальные HTML-файлы
-    во временном каталоге (реплей против локального HTML в tmp); стратегия ожидания
-    записывается строковым значением. Действия над целями записываются; цели из
-    ``missing_targets`` отвергаются TargetNotFound (симуляция отсутствия элементов).
-    Наблюдение переходов (AD-5): ``pending_transitions`` раздаётся consume_transitions
-    порциями по одному чтению (чтение обнуляет), settle записывается, ``fail_settle``
-    имитирует недостижимость стратегии (управляемый таймаут). Ожидание сетевого
-    покоя (follow-up Q-1): wait_network_idle по умолчанию мгновенный успех, вызовы
-    и капы записываются; ``network_idle_reached=False`` — истечение капа (False —
-    нормальный исход), ``fail_network_idle`` — SessionError насквозь (AD-3).
-    Искусственные задержки
-    ``goto_delay_s``/``action_delay_s``/``settle_delay_s``/``network_idle_delay_s``
-    (реальный sleep в подменных
-    методах) дают управляемую атрибуцию интервалов AD-7; по умолчанию нули.
+    Проверяет navigate-адреса локальных HTML-файлов и записывает commit-переходы.
+    Действия над целями записываются; цели из ``missing_targets`` отвергаются
+    TargetNotFound. wait_ready учитывает вызовы и искусственную задержку;
+    ``fail_ready`` имитирует таймаут готовности. Задержки
+    ``goto_delay_s``/``action_delay_s``/``ready_delay_s`` дают управляемую
+    атрибуцию интервалов AD-7.
     Структурный якорь шага (follow-up V-3): элементные методы принимают keyword
     hint, каждая попытка кандидата журналируется в ``hint_calls`` (маркер цели,
     hint | None).
@@ -375,6 +370,7 @@ class FakeGateway:
         self.actions: list[tuple[str, str, str, int]] = []
         self.keys_pressed: list[str] = []
         self.scrolls: list[tuple[int, int]] = []
+        self.wheels: list[tuple[WheelEvent, ...]] = []
         self.drags: list[tuple[int, int, int, int]] = []
         self.missing_targets: frozenset[str] = frozenset()
         #: Цели, материализуемые зондом (follow-up V-1): до вызова
@@ -400,31 +396,14 @@ class FakeGateway:
         #: Вызовы diagnose_targets: списки маркеров в порядке вызовов (пин
         #: «аудит исполнен мгновенно ровно при исчерпании», follow-up V-2).
         self.diagnose_calls: list[list[str]] = []
-        #: Наблюдаемые переходы, ещё не потреблённые реплеем.
-        self.pending_transitions: int = 0
-        #: Числа переходов, отданные consume_transitions (по одному на чтение).
-        self.consumed: list[int] = []
-        #: Вызовы settle: (стратегия, таймаут, мс).
-        self.settles: list[tuple[WaitStrategy, int]] = []
-        #: Имитация недостижимости стратегии в settle.
-        self.fail_settle: bool = False
         #: Задержка каждого goto (загрузка страницы — ready_wait, AD-7).
         self.goto_delay_s: float = 0.0
         #: Задержка каждого гейт-вызова действия (включая перебор кандидатов —
         #: action_dispatch, AD-7).
         self.action_delay_s: float = 0.0
-        #: Задержка установки wait-стратегии в settle (ready_wait, AD-7).
-        self.settle_delay_s: float = 0.0
-        #: Вызовы wait_network_idle: значения капа в порядке вызовов (Q-1).
-        self.network_idles: list[int] = []
-        #: Возвращаемое значение wait_network_idle: False имитирует истечение
-        #: капа — «покоя нет» за отведённое окно (нормальный исход, не отказ).
-        self.network_idle_reached: bool = True
-        #: Имитация инфраструктурного отказа гейта при ожидании покоя (AD-3 —
-        #: SessionError проходит насквозь, шаг не завершается).
-        self.fail_network_idle: bool = False
-        #: Задержка ожидания покоя в wait_network_idle (ready_wait, Q-1/AD-7).
-        self.network_idle_delay_s: float = 0.0
+        self.ready_waits: int = 0
+        self.ready_delay_s: float = 0.0
+        self.fail_ready: bool = False
         #: Журнал hint-проброса (follow-up V-3): (маркер цели, структурный якорь
         #: шага | None) на каждый вызов элементного метода — включая попытки
         #: отсутствующих целей (каждая попытка перебора); None — шаг без
@@ -437,14 +416,14 @@ class FakeGateway:
         if seconds > 0:
             time.sleep(seconds)
 
-    def goto(self, url: str, wait_until: WaitStrategy) -> None:
+    def goto(self, url: str) -> None:
         self._pause(self.goto_delay_s)
         if url in self.fail_urls:
             raise NavigationFailed(f"нет локальной страницы: {url}")
         if url.startswith("file://"):
             target = Path(url.removeprefix("file://"))
             assert target.is_file(), f"реплей должен вести на существующий файл: {url}"
-        self.visited.append((url, wait_until.value))
+        self.visited.append((url, "commit"))
 
     def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
         self._target_action("click", target, "", timeout_ms, hint)
@@ -469,6 +448,21 @@ class FakeGateway:
     def scroll_to(self, x: int, y: int) -> None:
         self._pause(self.action_delay_s)
         self.scrolls.append((x, y))
+
+    def scroll_target_to(
+        self,
+        target: Target,
+        x: int,
+        y: int,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+    ) -> None:
+        self._target_action("scroll", target, f"{x},{y}", timeout_ms, hint)
+
+    def wheel(self, events: Sequence[WheelEvent]) -> None:
+        self._pause(self.action_delay_s)
+        self.wheels.append(tuple(events))
 
     def targets_present(self, targets: Sequence[Target]) -> bool:
         """Пред-проверка зонда (follow-up V-1): цель присутствует, если маркер
@@ -519,31 +513,11 @@ class FakeGateway:
         self._pause(self.action_delay_s)
         self.drags.append((from_x, from_y, to_x, to_y))
 
-    def consume_transitions(self) -> int:
-        count = self.pending_transitions
-        self.pending_transitions = 0
-        self.consumed.append(count)
-        return count
-
-    def settle(self, strategy: WaitStrategy, timeout_ms: int) -> None:
-        self._pause(self.settle_delay_s)
-        if self.fail_settle:
-            raise NavigationFailed(
-                f"страница не достигла '{strategy.value}' за {timeout_ms} мс"
-            )
-        self.settles.append((strategy, timeout_ms))
-
-    def wait_network_idle(self, timeout_ms: int) -> bool:
-        """Ожидание сетевого покоя (follow-up Q-1): мгновенный успех по умолчанию;
-        истечение капа — ``network_idle_reached=False`` (нормальный исход, шаг
-        обычным порядком); инфраструктурный отказ — ``fail_network_idle``
-        (SessionError насквозь, AD-3)."""
-
-        self._pause(self.network_idle_delay_s)
-        if self.fail_network_idle:
-            raise SessionError("имитация отказа гейта при ожидании сетевого покоя")
-        self.network_idles.append(timeout_ms)
-        return self.network_idle_reached
+    def wait_ready(self) -> None:
+        self.ready_waits += 1
+        self._pause(self.ready_delay_s)
+        if self.fail_ready:
+            raise NavigationFailed("страница не загрузилась и не отрисовалась")
 
     def _target_action(
         self,
