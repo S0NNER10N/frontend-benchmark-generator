@@ -17,12 +17,14 @@ from fbg.models.scenario import StepType
 class StepTiming:
     """Анатомия одного завершённого шага (AD-7): три интервала окна шага, мс.
 
-    ``ready_wait_ms`` — навигационное ожидание страницы: goto-вызовы (включая
-    возврат на start_path) и settle наблюдаемого перехода; ``action_dispatch_ms``
-    — вызовы гейта действия, включая перебор кандидатов и внутреннее
-    автоожидание; ``harness_overhead_ms`` — остаток окна шага (чтение переходов,
-    бухгалтерия инструмента). Инвариант суммы — структурный: overhead
+    ``ready_wait_ms`` — переходы и ожидание полной загрузки и стабильной
+    отрисовки после действий; ``action_dispatch_ms`` — вызовы гейта действия,
+    включая перебор кандидатов и внутреннее автоожидание;
+    ``harness_overhead_ms`` — остаток окна шага. Инвариант суммы — структурный: overhead
     определяется как остаток окна, поэтому ``duration_ms`` равен сумме интервалов.
+    ``recorded_duration_ms`` — исходная action-to-ready длительность шага;
+    ``duration_delta_ms`` — длительность replay минус исходную запись;
+    ``page_overrun_ms`` — превышение readiness ожидания над исходным baseline.
     """
 
     step_number: int
@@ -30,6 +32,9 @@ class StepTiming:
     ready_wait_ms: float
     action_dispatch_ms: float
     harness_overhead_ms: float
+    recorded_duration_ms: float | None = None
+    duration_delta_ms: float | None = None
+    page_overrun_ms: float = 0.0
 
     @property
     def duration_ms(self) -> float:
@@ -42,8 +47,9 @@ class StepTiming:
 class IterationTiming:
     """Анатомия одной итерации реплея (AD-7): возврат на start_path плюс шаги.
 
-    ``return_start_ms`` — загрузка возврата на start_path (готовность по
-    выбранной wait-стратегии); её время входит в per-iteration время раннера
+    ``return_start_ms`` — загрузка возврата на start_path либо ожидание
+    готовности уже открытого точного URL в первой итерации; время входит в
+    per-iteration время раннера
     (FR-13, R3). Бюджетная задержка между шагами внутрь окон шагов не входит —
     она лежит между окнами и расходится с Σ длительностей известной величиной.
     """

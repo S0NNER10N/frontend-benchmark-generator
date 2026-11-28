@@ -1,16 +1,9 @@
 """Механика перехвата действий: инжектируемый скрипт слушателей (AD-4, AD-5).
 
-Режимы: ``off`` — скрипт не устанавливает слушатели, ничего не буферизует и
-биндинг не вызывает (синтетический ввод реплея не порождает призрачных
-событий); ``observe`` — скрипт оборачивает history.pushState/replaceState и
-слушает popstate, доставляя каждый наблюдаемый SPA-переход биндингом (AD-5):
-счётчик инкрементируется в странице, факт перехода уходит приёмнику, которого
-регистрирует сессия. DOM-слушателей ввода нет; флаш буфера перед выгрузкой —
-механика записи (record), сюда не входит. Доставка — только через
-addScriptToEvaluateOnNewDocument + Runtime.addBinding. Режим record реализован
-в пули записи (epic-recorder): capture-слушатели действий (клик, фокус/увод
+В режиме OFF скрипт не устанавливает слушатели и ничего не буферизует. В RECORD
+capture-слушатели действий (клик, фокус/увод
 фокуса, ввод с снимком значения, клавиши, выбор опции нативного select,
-наведение с дедупликацией подряд идущих сигнатур, оконная прокрутка, пара
+наведение с дедупликацией подряд идущих сигнатур, прокрутка окна и элементов, пара
 dragstart/dragend HTML5-переноса) наполняют буфер страницы; значение
 пароля маскируется на странице, решение о шагах принимает core.recorder;
 дескриптор цели несёт кандидатов семантики (test-id; условная label — страница
@@ -29,10 +22,10 @@ D-2(v) — ключи TOML css_path_max_depth/css_path_max_chars, дефолты
 кап 4×200, первые в порядке DOM), каждая со счётчиком совпадений textMatches;
 часть сматчивается собственным узлом там, где полный text-конкатенат «имя+алиас»
 не матчится вовсе, а клик по дочернему элементу всплывает к обработчику строки.
-факты hover, click, select и drag несут метку времени события (t = округлённый event.timeStamp,
-мс) — материал порога транзитных наведений сборщика (follow-up D-2(iii));
+факты действий несут абсолютную метку времени (t = timeOrigin + event.timeStamp,
+мс) — порог транзитных наведений и action-to-ready длительности;
 немедленная пакетная доставка биндингом и флуш перед выгрузкой с маркером
-конца документа; SPA-механика observe включена в скрипт record (AD-5).
+конца документа; SPA-переходы записываются для классификации шагов (AD-5).
 """
 
 from __future__ import annotations
@@ -46,11 +39,10 @@ class InjectionMode(Enum):
     """Явный режим инъекции (AD-4); устанавливается только её владельцем."""
 
     RECORD = "record"
-    OBSERVE = "observe"
     OFF = "off"
 
 
-#: Имя биндинга доставки SPA-переходов: скрипты observe и record вызывают
+#: Имя биндинга доставки SPA-переходов: скрипт record вызывает
 #: окно-функцию с этим именем, монтирование регистрирует приёмник под тем же
 #: именем (AD-5).
 SPA_BINDING_NAME: Final[str] = "__fbgSpaTransition"
@@ -93,41 +85,12 @@ _OFF_SOURCE: Final[str] = (
     "не устанавливаются, буфер не создаётся, биндинг не вызывается. */ })();"
 )
 
-_OBSERVE_SOURCE: Final[str] = """(() => {
-  /* fbg injection: mode=observe (AD-4/AD-5). Наблюдается только история:
-     обёртки pushState/replaceState и слушатель popstate доставляют переходы
-     биндингом. DOM-слушателей ввода нет — синтетический ввод реплея не
-     порождает призрачных переходов; флаш буфера перед выгрузкой — механика
-     записи (record), здесь не нужна. */
-  if (window.__fbgObserveInstalled) return;
-  window.__fbgObserveInstalled = true;
-  const notify = () => {
-    window.__fbgSpaCount = (window.__fbgSpaCount || 0) + 1;
-    if (typeof window.__fbgSpaTransition === 'function') {
-      window.__fbgSpaTransition(window.__fbgSpaCount);
-    }
-  };
-  const wrap = (method) => {
-    const original = history[method];
-    if (typeof original === 'function') {
-      history[method] = function (...args) {
-        const result = original.apply(this, args);
-        notify();
-        return result;
-      };
-    }
-  };
-  wrap('pushState');
-  wrap('replaceState');
-  window.addEventListener('popstate', notify);
-})();"""
-
 _RECORD_SOURCE: Final[str] = """(() => {
   /* fbg injection: mode=record (AD-4/AD-5), механика записи пули epic-recorder.
      Capture-слушатели действий наполняют буфер страницы: клик, фокус/увод
      фокуса, ввод текста (снимок значения на каждый input), нажатия клавиш и
-     pointer-линия — выбор опции нативного <select>, наведение, оконная
-     прокрутка, пара dragstart/dragend HTML5-переноса;
+     pointer-линия — выбор опции нативного <select>, наведение, wheel-жесты,
+     нативная прокрутка окна и элементов, пара dragstart/dragend HTML5-переноса;
      пачки доставляются единственным биндингом немедленно — в capture-фазе,
      раньше любых обработчиков страницы: порядок относительно SPA-фактов
      сохраняется, действие непосредственно перед полной навигацией доходит до
@@ -148,13 +111,13 @@ _RECORD_SOURCE: Final[str] = """(() => {
      собственными атрибутами и css самого селекта (реплей locator.select_option
      осмыслен лишь на нём; кастомные выпадашки компонентных библиотек
      записываются своими кликами); mouseover дедуплицируется подряд идущими
-     сигнатурами; scroll —
-     только окна/документа (контейнерные скроллы вне v1: шаг схемы не имеет
-     целей, реплей умеет лишь scrollTo окна); drag — только HTML5 DnD, fact
+     сигнатурами; wheel — исходные дельты, viewport-точка и Shift каждого
+     события; scroll — конечные смещения окна или элемента вне wheel-жеста;
+     drag — только HTML5 DnD, fact
      пары dragstart/dragend (dragend без парного dragstart — файл, тащенный
      извне окна, — игнорируется молча; мышиные имитации переносов событий DnD
-     не порождают). Координаты scroll/drag — page-координаты (client + scroll),
-     округлённые до целых на странице. */
+     не порождают). Смещения scroll — scrollLeft/Top элемента или scrollX/Y окна;
+     координаты drag — client + scroll; значения округляются до целых. */
   if (window.__fbgRecordInstalled) return;
   if (window !== window.top) return;
   window.__fbgRecordInstalled = true;
@@ -164,10 +127,12 @@ _RECORD_SOURCE: Final[str] = """(() => {
     sessionStorage.setItem('__fbgDocEpoch', String(epoch));
   } catch (e) { /* file:// или запрет хранилищ: граница останется на маркере */ }
   const buffer = [];
+  const eventTime = (event) => Math.round(performance.timeOrigin + event.timeStamp);
+  const now = () => Math.round(performance.timeOrigin + performance.now());
   const flush = (final) => {
     const batch = buffer.slice();
     buffer.length = 0;
-    if (final) batch.push({ type: 'epoch_end', epoch: epoch });
+    if (final) batch.push({ type: 'epoch_end', epoch: epoch, t: now() });
     if (batch.length > 0 && typeof window.__fbgRecordEvents === 'function') {
       window.__fbgRecordEvents(JSON.stringify(batch));
     }
@@ -190,17 +155,22 @@ _RECORD_SOURCE: Final[str] = """(() => {
     return clean.length > 0 ? clean : null;
   };
   // Css-кандидат дескриптора: тег в нижнем регистре + валидные классы элемента.
-  // Регулярка с якорями страхует селектор от инъекции произвольными классами
-  // (осмотр SUT 2026-11-21: классы портала стабильны, BEM-подобные dh-*;
-  // нестабильные data-v-* живут атрибутами вне className, генерируемые id —
-  // вне классов); строка обрезается до 200 символов, как текст. Элемент без
-  // единого валидного класса css-кандидата не даёт.
+  // Регулярка с якорями страхует селектор от инъекции произвольными классами.
+  // Состояния поля Vuetify active/dirty/focused меняются при клике, поэтому
+  // записанный после клика класс нельзя использовать для поиска до клика.
+  // Строка обрезается до 200 символов, как текст. Элемент без единого валидного
+  // класса css-кандидата не даёт.
+  const VOLATILE_FIELD_CLASSES = new Set([
+    'v-field--active', 'v-field--dirty', 'v-field--focused',
+  ]);
   const cssOf = (element) => {
     if (!element || typeof element.tagName !== 'string') return null;
     const safe = [];
     if (element.classList) {
       for (const name of element.classList) {
-        if (/^[A-Za-z_][\\w-]*$/.test(name)) safe.push(name);
+        if (/^[A-Za-z_][\\w-]*$/.test(name) && !VOLATILE_FIELD_CLASSES.has(name)) {
+          safe.push(name);
+        }
       }
     }
     if (safe.length === 0) return null;
@@ -396,7 +366,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
       css_path: described.css_path,
       // Метка события (D-2(iii)): материал порога транзитных наведений
       // сборщика — серия закрывается этим действием по дельте до hover.
-      t: Math.round(event.timeStamp),
+      t: eventTime(event),
     });
     flush(false);
   }, true);
@@ -407,6 +377,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
     buffer.push({
       type: 'field_focus',
       epoch: epoch,
+      t: eventTime(event),
       test_id: described.test_id,
       label: described.label,
       placeholder: described.placeholder,
@@ -416,7 +387,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
   }, true);
   document.addEventListener('focusout', (event) => {
     if (!isTextField(event.target)) return;
-    buffer.push({ type: 'field_end', epoch: epoch });
+    buffer.push({ type: 'field_end', epoch: epoch, t: eventTime(event) });
     flush(false);
   }, true);
   document.addEventListener('input', (event) => {
@@ -431,6 +402,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
     buffer.push({
       type: 'field_input',
       epoch: epoch,
+      t: eventTime(event),
       value: value,
       test_id: described.test_id,
       label: described.label,
@@ -443,7 +415,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const key = event.key;
     if (typeof key !== 'string' || key === '') return;
     if (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') return;
-    buffer.push({ type: 'key', epoch: epoch, key: key });
+    buffer.push({ type: 'key', epoch: epoch, key: key, t: eventTime(event) });
     flush(false);
   }, true);
   document.addEventListener('change', (event) => {
@@ -462,7 +434,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
       label: element.getAttribute('aria-label') || boundLabel(element),
       css: cssOf(element),
       // Метка события (D-2(iii)): закрывает серию наведений по порогу сборщика.
-      t: Math.round(event.timeStamp),
+      t: eventTime(event),
     });
     flush(false);
   }, true);
@@ -496,20 +468,76 @@ _RECORD_SOURCE: Final[str] = """(() => {
       // Метка события (D-2(iii)): t последнего факта серии — точка отсчёта
       // паузы до закрывающего действия; метка — не дескриптор цели, сигнатура
       // дедупа её не несёт.
-      t: Math.round(event.timeStamp),
+      t: eventTime(event),
+    });
+    flush(false);
+  }, true);
+  const wheelScrollTimes = new Map();
+  const wheelScrollTargets = (element) => {
+    const targets = [document];
+    let node = element;
+    while (node && node.nodeType === 1) {
+      if (node === document.body || node === document.documentElement) break;
+      const style = window.getComputedStyle(node);
+      const scrollable = /(auto|scroll)/.test(style.overflowX + ' ' + style.overflowY) &&
+        (node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
+      if (scrollable) targets.push(node);
+      node = node.parentElement;
+    }
+    return targets;
+  };
+  document.addEventListener('wheel', (event) => {
+    const element = event.target;
+    if (!element || typeof element.closest !== 'function') return;
+    const described = describe(element);
+    for (const target of wheelScrollTargets(element)) {
+      wheelScrollTimes.set(target, event.timeStamp);
+    }
+    const deltaFactor = event.deltaMode === 1 ? 16 :
+      (event.deltaMode === 2 ? window.innerHeight : 1);
+    buffer.push({
+      type: 'wheel',
+      epoch: epoch,
+      t: eventTime(event),
+      test_id: described.test_id,
+      label: described.label,
+      css: described.css,
+      css_path: described.css_path,
+      x: Math.round(event.clientX),
+      y: Math.round(event.clientY),
+      delta_x: event.deltaX * deltaFactor,
+      delta_y: event.deltaY * deltaFactor,
+      shift: event.shiftKey === true,
     });
     flush(false);
   }, true);
   window.addEventListener('scroll', (event) => {
     const source = event.target;
-    // Только прокрутка окна/документа: контейнерные скроллы вне v1 — шаг
-    // схемы не имеет целей, реплей умеет лишь scrollTo окна.
-    if (source !== document && source !== window) return;
+    const isWindow = source === document || source === window;
+    const scrollTarget = isWindow ? document : source;
+    const wheelTime = wheelScrollTimes.get(scrollTarget);
+    if (wheelTime !== undefined) {
+      const age = event.timeStamp - wheelTime;
+      if (age >= 0 && age < 500) {
+        wheelScrollTimes.set(scrollTarget, event.timeStamp);
+        return;
+      }
+      wheelScrollTimes.delete(scrollTarget);
+    }
+    if (!isWindow && (!source || typeof source.scrollLeft !== 'number' ||
+        typeof source.scrollTop !== 'number')) return;
+    const described = isWindow ? null : describe(source);
+    if (described && !described.test_id && !described.css && !described.css_path) return;
     buffer.push({
       type: 'scroll',
       epoch: epoch,
-      x: Math.round(window.scrollX),
-      y: Math.round(window.scrollY),
+      t: eventTime(event),
+      test_id: described ? described.test_id : null,
+      label: described ? described.label : null,
+      css: described ? described.css : null,
+      css_path: described ? described.css_path : null,
+      x: Math.round(isWindow ? window.scrollX : source.scrollLeft),
+      y: Math.round(isWindow ? window.scrollY : source.scrollTop),
     });
     flush(false);
   }, true);
@@ -539,7 +567,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
         to_y: point.y,
         // Метка события (D-2(iii)): закрывает серию наведений по порогу
         // сборщика.
-        t: Math.round(event.timeStamp),
+        t: eventTime(event),
       });
       dragFrom = null;
       flush(false);
@@ -551,7 +579,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
   });
   if (typeof window.__fbgRecordEvents === 'function') {
     window.__fbgRecordEvents(JSON.stringify([{ type: 'doc_start', epoch: epoch,
-      path: location.pathname + location.search }]));
+      path: location.pathname + location.search, t: now() }]));
   }
   const notify = () => {
     window.__fbgSpaCount = (window.__fbgSpaCount || 0) + 1;
@@ -585,14 +613,12 @@ def source_for(
 
     Пределы структурного css-пути записи (follow-up D-2(v)) подставляются
     в источник RECORD заменой уникальных маркеров — ``str.format`` запрещён,
-    источник полон фигурных скобок; OBSERVE/OFF пределов не несут и возвращаются
+    источник полон фигурных скобок; OFF пределов не несёт и возвращается
     дословно.
     """
 
     if mode is InjectionMode.OFF:
         return _OFF_SOURCE
-    if mode is InjectionMode.OBSERVE:
-        return _OBSERVE_SOURCE
     if mode is InjectionMode.RECORD:
         source = _RECORD_SOURCE
         source = source.replace("__FBG_CSS_PATH_MAX_DEPTH__", str(css_path_max_depth))
@@ -604,14 +630,9 @@ def source_for(
 class ActionInjection:
     """Владелец режима инъекции (AD-4): mount разворачивает механику в странице.
 
-    Смена режима после монтирования запрещена. В observe монтирование, кроме
-    скрипта, регистрирует биндинг доставки переходов — приёмник обязан быть
-    передан владельцем сессии (AD-5); в record регистрируются оба биндинга —
-    событий записи и SPA-переходов (скрипт record содержит механику SPA), и
-    обязательны оба приёмника; вне observe/record приёмники игнорируются —
-    off ничего не регистрирует и не слушает. Пределы структурного css-пути
-    записи (follow-up D-2(v)) фиксируются при создании и действуют только
-    в record.
+    Смена режима после монтирования запрещена. RECORD регистрирует биндинги
+    событий и SPA-переходов; OFF ничего не регистрирует. Пределы структурного
+    css-пути фиксируются при создании и действуют только в RECORD.
     """
 
     def __init__(
@@ -640,16 +661,12 @@ class ActionInjection:
     ) -> None:
         """Доставляет механику текущего режима приёмнику (AD-4/AD-5).
 
-        Скрипт — до первого перехода страницы; биндинги приёмников — только в
-        observe и record (Runtime.addBinding), регистрация до той же навигации.
+        Скрипт — до первого перехода страницы; биндинги — только в RECORD
+        (Runtime.addBinding), регистрация до той же навигации.
         В record приёмники событий записи и переходов обязательны оба.
         """
 
-        if self._mode is InjectionMode.OBSERVE:
-            if on_transition is None:
-                raise RuntimeError("режим observe требует приёмника переходов (биндинг)")
-            mounter.expose_binding(SPA_BINDING_NAME, on_transition)
-        elif self._mode is InjectionMode.RECORD:
+        if self._mode is InjectionMode.RECORD:
             if on_events is None or on_transition is None:
                 raise RuntimeError(
                     "режим record требует приёмников событий и переходов (биндинги)"

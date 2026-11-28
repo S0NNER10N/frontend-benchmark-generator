@@ -1,31 +1,25 @@
-"""Наблюдение SPA-переходов: скрипт observe и монтаж биндинга (AD-4/AD-5).
+"""Проверка record-инъекции и единой готовности страницы на системном Chrome.
 
-Юнит-часть проверяет источник скрипта observe (обёртки history.pushState/
-replaceState, слушатель popstate, отсутствие DOM-слушателей ввода) и монтаж
-биндинга владельцем инъекции. Интеграционная часть исполняет SPA-сценарии на
-реальном системном Chrome (headless в тестах — запрет headless ограничивает
-прогон инструмента FR-14, не тесты) против локального HTTP-сайта: переход после
-непереходного шага активирует settle, синтетический ввод реплея счётчик переходов
-не двигает, off ничего не монтирует, недостижимая networkidle даёт управляемый
-таймаут и срыв шага.
+Юнит-часть покрывает источник и монтирование RECORD/OFF. Интеграционная часть
+проверяет SPA, ввод, задержанный запрос с последующей отрисовкой и постоянный
+polling против локального HTTP-сайта.
 """
 
 from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
 
 import pytest
 
-from fbg.core.benchmark.errors import RunAborted
 from fbg.core.benchmark.runner import BenchmarkRunner
-from fbg.core.replayer.replayer import DEFAULT_STEP_TIMEOUT_MS, Replayer
-from fbg.models.enums import WaitStrategy
+from fbg.core.replayer.replayer import Replayer
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import MASKED_VALUE, Target, TargetKind, parse_scenario
 from fbg.platform.injection import (
@@ -51,49 +45,14 @@ _ENV_PROFILE = EnvProfile(
     python_version="3.11.0",
 )
 
-# ------------------------------------------------------- источник скрипта observe
-
-
-def test_observe_source_wraps_history_and_delivers_by_binding() -> None:
-    source = source_for(InjectionMode.OBSERVE)
-    assert "pushState" in source
-    assert "replaceState" in source
-    assert "popstate" in source
-    # Доставка ровно одним биндингом; имя в скрипте совпадает с регистрируемым.
-    assert f"window.{SPA_BINDING_NAME}" in source
-    assert "__fbgSpaCount" in source  # счётчик переходов в странице
-
-
-def test_observe_source_listens_only_popstate() -> None:
-    """Скрипт слушает только историю: DOM-слушателей ввода нет — синтетический
-    ввод реплея не порождает призрачных переходов (AD-4/AD-5)."""
-
-    source = source_for(InjectionMode.OBSERVE)
-    listeners = [line.strip() for line in source.splitlines() if "addEventListener" in line]
-    assert len(listeners) == 1
-    assert "popstate" in listeners[0]
-
-
-def test_observe_source_installs_once_per_document() -> None:
-    """Один инжектируемый скрипт на документ (AD-4): повторная установка отфильтрована."""
-
-    assert "__fbgObserveInstalled" in source_for(InjectionMode.OBSERVE)
-
-
-def test_observe_source_guards_missing_binding() -> None:
-    """Вызов биндинга защищён проверкой: недоступная окно-функция не рвёт
-    обработчики портала сразу после настоящей history-операции."""
-
-    assert f"typeof window.{SPA_BINDING_NAME} === 'function'" in source_for(
-        InjectionMode.OBSERVE
-    )
+# ------------------------------------------------------- источники инъекции
 
 
 def test_injection_sources_are_self_executing() -> None:
     """CDP addScriptToEvaluateOnNewDocument вычисляет строку как скрипт: стрелочная
     функция без вызова не исполнится — источники обязаны быть IIFE."""
 
-    for mode in (InjectionMode.OFF, InjectionMode.OBSERVE, InjectionMode.RECORD):
+    for mode in (InjectionMode.OFF, InjectionMode.RECORD):
         source = source_for(mode)
         assert source.startswith("(() => {"), (
             f"режим {mode.value}: скрипт должен сам исполняться"
@@ -115,7 +74,7 @@ def test_record_source_delivers_by_single_binding_with_spa_mechanics() -> None:
     assert "JSON.stringify" in source  # пачки сериализуются в страницу
     assert "__fbgRecordInstalled" in source  # одна установка на документ (AD-4)
     assert f"typeof window.{RECORD_BINDING_NAME} === 'function'" in source
-    # SPA-механика observe внутри record-скрипта.
+    # SPA-классификация внутри record-скрипта.
     assert "pushState" in source and "replaceState" in source and "popstate" in source
     assert f"window.{SPA_BINDING_NAME}" in source
 
@@ -137,10 +96,10 @@ def test_record_source_flushes_before_unload_and_marks_document_start() -> None:
 def test_record_source_listens_actions_capture_only() -> None:
     """Перехват пули и pointer-линии — все в capture-фазе (раньше обработчиков
     страницы): клик, фокус/увод фокуса, ввод, клавиши, change нативного select,
-    наведение, оконная прокрутка и пара dragstart/dragend; слушатели scroll
-    висят на window (фильтр источника), пара drag зарегистрирована одним
-    блоком forEach. Прочие события (mousemove/wheel/mousedown/submit/keypress)
-    вне перехвата — лишних фактов страница не порождает."""
+    наведение, прокрутка окна или элемента и пара dragstart/dragend; слушатель
+    scroll висит на window в capture-фазе, пара drag зарегистрирована одним
+    блоком forEach. Wheel перехватывается с дельтами и Shift; прочие события
+    (mousemove/mousedown/submit/keypress) вне перехвата."""
 
     source = source_for(InjectionMode.RECORD)
     normalized = " ".join(source.split())
@@ -156,16 +115,16 @@ def test_record_source_listens_actions_capture_only() -> None:
         assert f"document.addEventListener({event}" in normalized, (
             f"нет capture-слушателя {event}"
         )
-    # Оконный scroll — тоже capture-фаза, но на window с фильтром источника.
+    # Scroll окна и элементов — capture-фаза на window.
     assert "window.addEventListener('scroll'" in normalized
     # Пара dragstart/dragend зарегистрирована одним блоком forEach.
     assert "['dragstart', 'dragend']" in normalized
     assert "addEventListener(name" in normalized
+    assert "document.addEventListener('wheel'" in normalized
     # capture-фаза закрывает каждый слушатель действий: 5 старых + change +
-    # mouseover + window-scroll + пара drag = 9; pagehide/visibilitychange/
-    # popstate — без неё.
-    assert normalized.count("}, true);") == 9
-    for forbidden in ("'mousemove'", "'wheel'", "'mousedown'", "'submit'", "'keypress'"):
+    # mouseover + wheel + window-scroll + пара drag = 10.
+    assert normalized.count("}, true);") == 10
+    for forbidden in ("'mousemove'", "'mousedown'", "'submit'", "'keypress'"):
         assert forbidden not in source, f"вне перехвата: слушатель {forbidden}"
 
 
@@ -173,8 +132,8 @@ def test_record_source_captures_pointer_facts_shapes() -> None:
     """Формы фактов pointer-линии: change фильтруется до нативного <select> и
     целится его собственными атрибутами (реплей locator.select_option осмыслен
     лишь на нём); наведение дедуплицируется подряд идущими сигнатурами;
-    прокрутка — только окна/документа (контейнерные скроллы вне v1) с целыми
-    page-координатами; перенос — один факт пары dragstart/dragend, dragend без
+    прокрутка окна или элемента сохраняет целые смещения и цели элемента;
+    перенос — один факт пары dragstart/dragend, dragend без
     парного dragstart игнорируется молча."""
 
     source = source_for(InjectionMode.RECORD)
@@ -196,11 +155,23 @@ def test_record_source_captures_pointer_facts_shapes() -> None:
         "JSON.stringify([ described.test_id, described.label, described.text,"
         " described.css, described.css_path, ])" in normalized
     )
-    # Scroll: только окно/документ; координаты — округлённые scrollX/scrollY.
-    assert "source !== document && source !== window" in normalized
+    # Wheel: каждый факт несёт viewport-точку, дельты, Shift и цели.
+    assert "type: 'wheel'," in normalized
+    assert "x: Math.round(event.clientX)," in normalized
+    assert "delta_x: event.deltaX * deltaFactor," in normalized
+    assert "delta_y: event.deltaY * deltaFactor," in normalized
+    assert "shift: event.shiftKey === true," in normalized
+    assert (
+        "for (const target of wheelScrollTargets(element)) {"
+        " wheelScrollTimes.set(target, event.timeStamp); }"
+    ) in normalized
+    assert "wheelScrollTimes.set(scrollTarget, event.timeStamp);" in normalized
+    # Scroll: окно или элемент; смещения и цели элемента сохраняются.
+    assert "const isWindow = source === document || source === window;" in normalized
     assert "type: 'scroll'," in normalized
-    assert "x: Math.round(window.scrollX)," in normalized
-    assert "y: Math.round(window.scrollY)," in normalized
+    assert "x: Math.round(isWindow ? window.scrollX : source.scrollLeft)," in normalized
+    assert "y: Math.round(isWindow ? window.scrollY : source.scrollTop)," in normalized
+    assert "css_path: described ? described.css_path : null," in normalized
     # Drag: одна точка на событие (client + scroll, целые); from/to в одном
     # факте пары; dragend без парного dragstart — молча.
     assert "type: 'drag'," in normalized
@@ -244,14 +215,14 @@ def test_record_source_carries_disambiguators_d1_d2() -> None:
     # учёт двоил бы предка с потомком (ревью follow-up D-1/D-2).
     assert ".trim().toLowerCase() === wanted" in normalized
     # Доставка в факты: подсчёт текста — ровно один потребитель (клик),
-    # css-путь — два (клик + наведение) плюс источник в describe.
+    # css-путь — клик, наведение и wheel плюс источник в describe.
     assert "text_matches: textMatches(described.text)," in normalized
     assert normalized.count("text_matches:") == 1
-    assert normalized.count("css_path: described.css_path,") == 2
+    assert normalized.count("css_path: described.css_path,") == 3
     assert normalized.count("css_path: cssPathOf(element),") == 1
-    assert normalized.count("css_path:") == 3
+    assert normalized.count("css_path:") == 5
     # Старые пины css-потребления не тронуты (тест ниже фиксирует их же).
-    assert normalized.count("css: described.css,") == 4
+    assert normalized.count("css: described.css,") == 5
     assert normalized.count("css: cssOf(element),") == 2
 
 
@@ -284,14 +255,14 @@ def test_record_source_substitutes_custom_css_path_limits() -> None:
 def test_injection_sources_leave_no_markers_behind() -> None:
     """Маркеры подстановки заменяются полностью во всех режимах генерации:
     страница никогда не исполняет строку __FBG_CSS_PATH_*__ (маска значения
-    пароля __FBG_MASKED__ — не маркер подстановки и остаётся); observe/off о
+    пароля __FBG_MASKED__ — не маркер подстановки и остаётся); OFF о
     механике css-пути ничего не знают."""
 
-    for mode in (InjectionMode.OFF, InjectionMode.OBSERVE, InjectionMode.RECORD):
+    for mode in (InjectionMode.OFF, InjectionMode.RECORD):
         source = source_for(mode)
         assert "__FBG_CSS_PATH_MAX_DEPTH__" not in source
         assert "__FBG_CSS_PATH_MAX_CHARS__" not in source
-    for mode in (InjectionMode.OFF, InjectionMode.OBSERVE):
+    for mode in (InjectionMode.OFF,):
         source = source_for(mode)
         assert "segments.length" not in source
         assert "cssPathOf" not in source
@@ -320,16 +291,16 @@ def test_record_mount_passes_custom_css_path_limits_to_script() -> None:
 def test_record_source_stamps_event_times_for_hover_stop_threshold() -> None:
     """Метки времени событий (follow-up D-2(iii)): факты hover и закрывающих
     серию действий — клик, выбор опции нативного select и пара drag — несут
-    t = округлённый event.timeStamp (мс); материал порога транзитных наведений
-    сборщика. Сигнатура дедупа наведений метку НЕ включает (метка — не
-    дескриптор цели); scroll и прочие факты меток не пишут."""
+    t = округлённый performance.timeOrigin + event.timeStamp (мс); материал
+    порога транзитных наведений и action-to-ready длительностей. Сигнатура
+    дедупа наведений метку НЕ включает (метка — не дескриптор цели)."""
 
     source = source_for(InjectionMode.RECORD)
     normalized = " ".join(source.split())
-    # Ровно четыре носителя метки: click, select, hover, drag; event.timeStamp
-    # нигде больше не читается (describe — только кандидаты цели, время —
-    # свойство события).
-    assert normalized.count("t: Math.round(event.timeStamp),") == 4
+    # Метки t записываются для всех действий по абсолютным часам timeOrigin;
+    # wheel использует event.timeStamp и для подавления нативного scroll.
+    assert normalized.count("t: eventTime(event)") == 10
+    assert "performance.timeOrigin + event.timeStamp" in normalized
     assert normalized.count("event.timeStamp") == 4
     # Сигнатура дедупа наведений — только дескрипторы цели, без метки.
     assert (
@@ -337,7 +308,7 @@ def test_record_source_stamps_event_times_for_hover_stop_threshold() -> None:
         " described.css, described.css_path, ])" in normalized
     )
     # Пороговая семантика округления до целых миллисекунд — как координаты.
-    assert "Math.round(event.timeStamp)" in normalized
+    assert "Math.round(performance.timeOrigin + event.timeStamp)" in normalized
 
 
 def test_record_source_streams_input_snapshots_and_masks_password() -> None:
@@ -402,9 +373,9 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     assert "/^[A-Za-z_][\\w-]*$/.test(name)" in normalized
     assert "safe.join('.')" in normalized
     assert ".slice(0, 200)" in normalized
-    # Дескриптор и select пишут css-кандидат в факт; четыре потребителя
-    # describe (клик, фокус, ввод, наведение) — через описанное поле.
-    assert normalized.count("css: described.css,") == 4
+    # Дескриптор и select пишут css-кандидат в факт; пять потребителей
+    # describe (клик, фокус, ввод, наведение, wheel) — через описанное поле.
+    assert normalized.count("css: described.css,") == 5
     assert normalized.count("css: cssOf(element),") == 2  # describe + select
     # Условность label: только при пустом тексте и только с управляющего узла
     # (контейнерные метки nav/диалогов не пишутся); closest сохранён.
@@ -463,26 +434,6 @@ def test_off_mount_ignores_events_receiver() -> None:
 # --------------------------------------------------- монтаж биндинга (владелец AD-4)
 
 
-def test_observe_mount_requires_receiver() -> None:
-    controller = ActionInjection()
-    controller.set_mode(InjectionMode.OBSERVE)
-    with pytest.raises(RuntimeError):
-        controller.mount(FakePortalPage())
-
-
-def test_observe_mount_registers_binding_and_script() -> None:
-    page = FakePortalPage()
-    received: list[object] = []
-    controller = ActionInjection()
-    controller.set_mode(InjectionMode.OBSERVE)
-    controller.mount(page, on_transition=lambda *payload: received.append(payload))
-    assert page.bindings == [SPA_BINDING_NAME]
-    assert page.init_scripts == [source_for(InjectionMode.OBSERVE)]
-    page.simulate_spa_transition()
-    assert received != []  # приёмник получил факт перехода
-    assert page.spa_count == 1
-
-
 def test_off_mount_ignores_receiver() -> None:
     page = FakePortalPage()
     ActionInjection().mount(page, on_transition=lambda *payload: None)
@@ -490,7 +441,7 @@ def test_off_mount_ignores_receiver() -> None:
     assert page.init_scripts == [source_for(InjectionMode.OFF)]
 
 
-# ------------------------------------------- интеграция с системным Chrome (observe)
+# ------------------------------------------- интеграция с системным Chrome (readiness)
 
 _SPA_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
@@ -557,6 +508,27 @@ _PLAIN_PAGE: Final[str] = """<!doctype html>
 </html>
 """
 
+_DELAYED_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <button id="load" data-testid="load">Загрузить</button>
+  <pre id="result" style="width:100px;">pending</pre>
+  <script>
+    document.getElementById('load').addEventListener('click', () => {
+      fetch('/delayed-data').then(response => response.text()).then(text => {
+        setTimeout(() => {
+          const result = document.getElementById('result');
+          result.textContent = text;
+          result.style.width = '240px';
+        }, 200);
+      });
+    });
+  </script>
+</body>
+</html>
+"""
+
 _POLL_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
@@ -579,79 +551,27 @@ class _SiteHandler(SimpleHTTPRequestHandler):
         clean = path.split("?", 1)[0].split("#", 1)[0]
         return str((self.root / clean.lstrip("/")).resolve())
 
+    def do_GET(self) -> None:
+        if self.path == "/delayed-data":
+            time.sleep(0.5)
+            body = b"rendered"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
     def log_message(self, format: str, *args: object) -> None:
         pass
-
-
-class RecordingGateway:
-    """Делегирующая обёртка реальной сессии: consume/settle записываются.
-
-    Сигнатура повторяет NavigationGateway (mypy сверяет структурно); остальное
-    делегируется сессии — replayer работает с обёрткой как с гейтом.
-    """
-
-    def __init__(self, session: BrowserSession) -> None:
-        self._session = session
-        self.consumed: list[int] = []
-        self.settles: list[tuple[WaitStrategy, int]] = []
-        self.network_idles: list[int] = []
-
-    def goto(self, url: str, wait_until: WaitStrategy) -> None:
-        self._session.goto(url, wait_until)
-
-    def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
-        self._session.click(target, timeout_ms, hint=hint)
-
-    def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
-        self._session.hover(target, timeout_ms, hint=hint)
-
-    def enter_text(
-        self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
-    ) -> None:
-        self._session.enter_text(target, value, timeout_ms, hint=hint)
-
-    def select_option(
-        self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
-    ) -> None:
-        self._session.select_option(target, value, timeout_ms, hint=hint)
-
-    def press_key(self, key: str) -> None:
-        self._session.press_key(key)
-
-    def scroll_to(self, x: int, y: int) -> None:
-        self._session.scroll_to(x, y)
-
-    def targets_present(self, targets: Sequence[Target]) -> bool:
-        return self._session.targets_present(targets)
-
-    def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
-        return self._session.probe_materialize(targets, max_ms)
-
-    def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
-        return self._session.diagnose_targets(targets)
-
-    def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
-        self._session.drag(from_x, from_y, to_x, to_y)
-
-    def consume_transitions(self) -> int:
-        count = self._session.consume_transitions()
-        self.consumed.append(count)
-        return count
-
-    def settle(self, strategy: WaitStrategy, timeout_ms: int) -> None:
-        self.settles.append((strategy, timeout_ms))
-        self._session.settle(strategy, timeout_ms)
-
-    def wait_network_idle(self, timeout_ms: int) -> bool:
-        self.network_idles.append(timeout_ms)
-        return self._session.wait_network_idle(timeout_ms)
 
 
 def test_chrome_off_mode_installs_no_listener_or_binding(tmp_path: Path) -> None:
     """Off до прогона (матрица I/O): слушателей нет, биндинг не регистрировался,
     синтетический клик, вызвавший pushState, счётчика не создаёт.
 
-    Тест самодостаточен и стоит до модульной фикстуры observe_site: в потоке
+    Тест самодостаточен и стоит до модульной фикстуры browser_site: в потоке
     может жить один sync-API playwright — вторая сессия открывается только после
     полного освобождения драйвера предыдущей.
     """
@@ -681,17 +601,16 @@ def test_chrome_off_mode_installs_no_listener_or_binding(tmp_path: Path) -> None
 
 
 @pytest.fixture(scope="module")
-def observe_site(
+def browser_site(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[tuple[str, BrowserSession]]:
-    """Headless системный Chrome в режиме observe против локального HTTP-сайта;
-    без Chrome — skip. Сессия одна на модуль: каждый сценарий начинает с goto
-    start_path, документ (и счётчик страницы) пересоздаётся."""
+    """Headless системный Chrome против локального HTTP-сайта; без Chrome — skip."""
 
-    root = tmp_path_factory.mktemp("observe-site")
+    root = tmp_path_factory.mktemp("browser-site")
     (root / "spa.html").write_text(_SPA_PAGE, encoding="utf-8")
     (root / "spa-pop.html").write_text(_SPA_POP_PAGE, encoding="utf-8")
     (root / "plain.html").write_text(_PLAIN_PAGE, encoding="utf-8")
+    (root / "delayed.html").write_text(_DELAYED_PAGE, encoding="utf-8")
     (root / "poll.html").write_text(_POLL_PAGE, encoding="utf-8")
     _SiteHandler.root = root
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SiteHandler)
@@ -700,7 +619,7 @@ def observe_site(
     session = BrowserSession(f"{origin}/spa.html", headless=True)
     try:
         try:
-            session.open(injection_mode=InjectionMode.OBSERVE)
+            session.open()
         except SessionError as exc:
             # finally закроет сессию и сервер перед skip (урок ревью истории 2).
             pytest.skip(f"системный Chrome недоступен: {exc}")
@@ -736,11 +655,10 @@ def _evaluate(session: BrowserSession, expression: str) -> object:
     return page.evaluate(expression)
 
 
-def test_chrome_spa_transition_activates_settle_and_next_step_runs(
-    observe_site: tuple[str, BrowserSession],
+def test_chrome_spa_rendering_finishes_before_next_step(
+    browser_site: tuple[str, BrowserSession],
 ) -> None:
-    origin, session = observe_site
-    gateway = RecordingGateway(session)
+    origin, session = browser_site
     raw = _raw(
         "/spa.html",
         [
@@ -750,30 +668,15 @@ def test_chrome_spa_transition_activates_settle_and_next_step_runs(
     )
     scenario = parse_scenario(raw)
 
-    Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(scenario)
+    Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
-    # Оба клика дали по одному наблюдаемому переходу; после каждого — settle
-    # выбранной стратегии с общим таймаутом шага.
-    assert gateway.consumed == [1, 1]
-    assert gateway.settles == [
-        (WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS),
-        (WaitStrategy.LOAD, DEFAULT_STEP_TIMEOUT_MS),
-    ]
-    # Счётчик страницы видел ровно настоящие history-переходы (pushState × 2):
-    # синтетический ввод реплея призрачных переходов не добавил.
-    assert _evaluate(session, "() => window.__fbgSpaCount ?? 0") == 2
-    # Второй шаг исполнился по установившейся странице: кнопка закрытия, появившаяся
-    # после SPA-перехода, кликнулась и вернула главную.
     assert _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
-    # Реплей потребил все факты: хвостов в сессии не осталось.
-    assert session._observed_transitions == 0
 
 
-def test_chrome_synthetic_input_does_not_mark_transitions(
-    observe_site: tuple[str, BrowserSession],
+def test_chrome_synthetic_input_runs_with_readiness_waits(
+    browser_site: tuple[str, BrowserSession],
 ) -> None:
-    origin, session = observe_site
-    gateway = RecordingGateway(session)
+    origin, session = browser_site
     raw = _raw(
         "/plain.html",
         [
@@ -783,25 +686,16 @@ def test_chrome_synthetic_input_does_not_mark_transitions(
         ],
     )
 
-    Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(parse_scenario(raw))
+    Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
 
-    # Переходов нет — никакого ожидания после шагов (матрица I/O).
-    assert gateway.consumed == [0, 0, 0]
-    assert gateway.settles == []
-    # Счётчик страницы пуст: скрипт слушает только историю, не события ввода.
-    assert _evaluate(session, "() => window.__fbgSpaCount ?? 0") == 0
     assert _evaluate(session, "() => document.getElementById('field').value") == "текст"
 
 
-def test_chrome_popstate_delivery_is_consumed_by_later_step(
-    observe_site: tuple[str, BrowserSession],
+def test_chrome_popstate_rendering_finishes_before_scenario_ends(
+    browser_site: tuple[str, BrowserSession],
 ) -> None:
-    """popstate от history.back() — асинхронный: факт может дойти после чтения
-    шага 2 и тогда потребляется следующим шагом (наблюдение определяет момент);
-    все факты в итоге потреблены, хвостов нет."""
 
-    origin, session = observe_site
-    gateway = RecordingGateway(session)
+    origin, session = browser_site
     raw = _raw(
         "/spa-pop.html",
         [
@@ -811,47 +705,40 @@ def test_chrome_popstate_delivery_is_consumed_by_later_step(
         ],
     )
 
-    Replayer(gateway, origin, WaitStrategy.LOAD, step_delay_ms=0).run_iteration(parse_scenario(raw))
+    Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
 
-    assert gateway.consumed[0] == 1  # pushState доходит синхронно — этим же шагом
-    assert len(gateway.consumed) == 3
-    assert sum(gateway.consumed) == 2  # оба факта: pushState и popstate
-    # Страница увидела оба перехода; popstate вернул главную.
-    assert _evaluate(session, "() => window.__fbgSpaCount ?? 0") == 2
     assert _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
-    assert session._observed_transitions == 0
 
 
-def test_chrome_networkidle_on_polling_page_times_out_and_aborts_step(
-    observe_site: tuple[str, BrowserSession],
+def test_chrome_continuous_polling_does_not_block_stable_page(
+    browser_site: tuple[str, BrowserSession],
 ) -> None:
-    """Стратегия не достижима (матрица I/O): networkidle на вечно polling-странице
-    даёт управляемый таймаут navigate-шага — RunAborted «шаг N», раннер даёт отчёт
-    failed (AD-8). Замер на navigate, а не на settle: networkidle-состояние
-    документа после goto уже «достигнуто», и повторный wait_for_load_state
-    разрешается немедленно, не дожидаясь затишья; managed-timeout settle при этом
-    покрыт юнитами (FakeGateway.fail_settle → RunAborted «шаг 1»)."""
-
-    origin, session = observe_site
-    gateway = RecordingGateway(session)
-    raw = _raw(
-        "/plain.html",
-        [_step("navigate", value="/poll.html")],
-    )
+    origin, session = browser_site
+    raw = _raw("/plain.html", [_step("navigate", value="/poll.html")])
     scenario = parse_scenario(raw)
 
-    with pytest.raises(RunAborted) as err:
-        Replayer(gateway, origin, WaitStrategy.NETWORK_IDLE, step_delay_ms=0).run_iteration(scenario)
-    assert "шаг 1" in str(err.value)
-    assert "/poll.html" in str(err.value)
-    # navigate сорвался до пост-шагового чтения переходов.
-    assert gateway.consumed == []
-
-    fresh = RecordingGateway(session)
     report = BenchmarkRunner(
-        Replayer(fresh, origin, WaitStrategy.NETWORK_IDLE, step_delay_ms=0),
+        Replayer(session, origin, step_delay_ms=0),
         repeat=1,
         warmup=0,
         env_profile=_ENV_PROFILE,
     ).run(scenario)
-    assert report.outcome is Outcome.FAILED
+
+    assert report.outcome is Outcome.COMPLETED
+    assert session.current_path() == "/poll.html"
+
+
+def test_chrome_waits_for_delayed_request_and_render_without_history(
+    browser_site: tuple[str, BrowserSession],
+) -> None:
+    origin, session = browser_site
+    raw = _raw(
+        "/delayed.html",
+        [_step("click", targets=[{"kind": "test-id", "value": "load"}])],
+    )
+
+    result = Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
+
+    assert result.steps[0].ready_wait_ms >= 650.0
+    assert _evaluate(session, "() => document.getElementById('result').textContent") == "rendered"
+    assert _evaluate(session, "() => document.getElementById('result').style.width") == "240px"

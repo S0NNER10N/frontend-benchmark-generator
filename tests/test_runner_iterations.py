@@ -23,8 +23,7 @@ from fbg.core.benchmark.anatomy import ProgressObserver, StepTiming
 from fbg.core.benchmark.errors import CANCELLED_REASON
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import Replayer
-from fbg.models.enums import WaitStrategy
-from fbg.models.report import EnvProfile, Outcome
+from fbg.models.report import EnvProfile, Outcome, parse_report, serialize_report
 from fbg.models.scenario import Target, parse_scenario
 from fbg.platform.session import TargetNotFound
 
@@ -105,7 +104,7 @@ def _runner(
     observer: ProgressObserver | None = None,
 ) -> BenchmarkRunner:
     replayer = Replayer(
-        gateway, f"file://{root}", WaitStrategy.LOAD, step_delay_ms=0, observer=observer
+        gateway, f"file://{root}", step_delay_ms=0, observer=observer
     )
     return BenchmarkRunner(
         replayer, repeat=repeat, warmup=warmup, env_profile=_ENV_PROFILE, observer=observer
@@ -197,7 +196,7 @@ def test_inter_iteration_overhead_identity_on_aborted_run(tmp_path: Path) -> Non
     assert report.outcome is Outcome.FAILED
     assert report.wall_time_ms > 0
     assert len(runner.iteration_ms) == 1
-    expected = report.wall_time_ms - sum(runner.iteration_ms)
+    expected = report.wall_time_ms - sum(iteration.wall_ms for iteration in report.iterations)
     assert runner.inter_iteration_overhead_ms == expected
     assert runner.inter_iteration_overhead_ms >= 0.0
 
@@ -292,18 +291,64 @@ def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: 
     assert runner.harness_overhead_ms == (
         completed.harness_overhead_ms + partial.harness_overhead_ms
     )
-    expected = report.wall_time_ms - sum(runner.iteration_ms)
+    expected = report.wall_time_ms - sum(iteration.wall_ms for iteration in report.iterations)
     assert runner.inter_iteration_overhead_ms == expected
     # Отчёт срыва замеряемой фазы: причина — дословное сообщение RunAborted,
     # сорванная итерация посчитана, шаги сорванной итерации в агрегатах (AD-9).
     assert report.aborted_iterations == 1
     assert report.reason == runner.abort_reason
     assert "шаг 2" in (report.reason or "")
-    assert len(report.iterations) == 1
+    assert len(report.iterations) == 2
+    assert [step.step_number for step in report.iterations[-1].steps] == [1]
+    assert report.iterations[-1].duration_ms == partial.duration_ms
+    assert report.iterations[-1].wall_ms >= partial.duration_ms
     assert [(agg.step_number, agg.step_type, agg.observations) for agg in report.step_aggregates] == [
         (1, "keypress", 2),  # шаг 1 исполнен в завершённой и в сорванной итерациях
         (2, "click", 1),  # шаг 2 сорван: одно наблюдение от завершённой итерации
     ]
+
+
+def test_aborted_measured_iteration_round_trips_completed_step_metrics(
+    tmp_path: Path,
+) -> None:
+    _site(tmp_path)
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step("keypress", key="Tab", duration_ms=25.0),
+                _step(
+                    "click",
+                    targets=[{"kind": "css", "value": "#missing"}],
+                    duration_ms=40.0,
+                ),
+                _step("keypress", key="Enter", duration_ms=30.0),
+            ]
+        )
+    )
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"css:#missing"})
+    runner = _runner(gateway, tmp_path, repeat=1, warmup=0)
+
+    report = runner.run(scenario)
+    restored = parse_report(serialize_report(report))
+
+    assert restored == report
+    assert restored.outcome is Outcome.FAILED
+    assert len(restored.iterations) == 1
+    iteration = restored.iterations[0]
+    assert [step.step_number for step in iteration.steps] == [1]
+    step = iteration.steps[0]
+    assert step.recorded_duration_ms == 25.0
+    assert step.duration_delta_ms == step.duration_ms - 25.0
+    assert iteration.recorded_duration_ms == 25.0
+    assert iteration.duration_ms is not None
+    assert iteration.duration_delta_ms == iteration.duration_ms - 25.0
+    assert restored.duration_ms == iteration.duration_ms
+    assert restored.recorded_duration_ms == 25.0
+    assert restored.duration_delta_ms == iteration.duration_delta_ms
+    assert restored.duration_delta_ms != step.duration_ms - 95.0
+    assert iteration.duration_ms is not None
+    assert iteration.wall_ms >= iteration.duration_ms
 
 
 # ------------------------------------------------- причина частичного отчёта (AD-8)
@@ -461,41 +506,29 @@ def test_keyboard_interrupt_in_measured_iteration_gives_cancelled_partial(
     # шаг сорванной итерации вошёл в агрегат шага 1 (два наблюдения, AD-9).
     assert report.reason == CANCELLED_REASON
     assert report.aborted_iterations == 1
-    assert len(report.iterations) == 1
+    assert len(report.iterations) == 2
+    assert [step.step_number for step in report.iterations[-1].steps] == [1]
     assert [(agg.step_number, agg.observations) for agg in report.step_aggregates] == [
         (1, 2),  # клик: завершённая итерация + завершённый шаг прерванной
         (2, 1),  # keypress: только завершённая итерация
     ]
 
 
-class InterruptingSettleGateway(FakeGateway):
-    """settle поднимает KeyboardInterrupt — Ctrl+C во время ожидания страницы.
-
-    pending_transitions = 1: после шага наблюдается переход, реплей вызывает
-    settle — прерывание приходит из ожидания (goto/settle), не из действия.
-    """
-
-    def __init__(self, root: Path) -> None:
-        super().__init__(root)
-        self.pending_transitions = 1
-
-    def settle(self, strategy: WaitStrategy, timeout_ms: int) -> None:
+class InterruptingReadinessGateway(FakeGateway):
+    def wait_ready(self) -> None:
         raise KeyboardInterrupt
 
 
-def test_keyboard_interrupt_from_settle_gives_cancelled_reason(tmp_path: Path) -> None:
-    """Ctrl+C из settle (ожидание после наблюдаемого перехода) → cancelled,
-    причина — фиксированная константа CANCELLED_REASON (AD-8, матрица I/O)."""
-
+def test_keyboard_interrupt_from_readiness_gives_cancelled_reason(tmp_path: Path) -> None:
     _site(tmp_path)
     scenario = parse_scenario(_raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])]))
-    runner = _runner(InterruptingSettleGateway(tmp_path), tmp_path, repeat=1, warmup=0)
+    runner = _runner(InterruptingReadinessGateway(tmp_path), tmp_path, repeat=1, warmup=0)
 
     report = runner.run(scenario)
 
     assert report.outcome is Outcome.CANCELLED
     assert runner.abort_reason == CANCELLED_REASON
-    # Отчёт Ctrl+C из settle: причина-константа доезжает в поле reason (AD-8/AD-9).
+    # Отчёт Ctrl+C из readiness: причина-константа доезжает в поле reason (AD-8/AD-9).
     assert report.reason == CANCELLED_REASON
     assert report.aborted_iterations == 1
 

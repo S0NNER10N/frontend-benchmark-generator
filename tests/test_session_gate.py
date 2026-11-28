@@ -10,8 +10,7 @@ from unittest.mock import Mock
 import pytest
 from playwright.sync_api import Browser
 
-from fbg.models.enums import WaitStrategy
-from fbg.models.scenario import Target, TargetKind, Viewport
+from fbg.models.scenario import Target, TargetKind, Viewport, WheelEvent
 from fbg.platform.injection import (
     RECORD_BINDING_NAME,
     SPA_BINDING_NAME,
@@ -19,6 +18,7 @@ from fbg.platform.injection import (
     InjectionMode,
     source_for,
 )
+from fbg.platform.readiness import PAGE_READY_TIMEOUT_MS, ReadinessFailed
 from fbg.platform.session import (
     ActionFailed,
     BrowserSession,
@@ -44,21 +44,14 @@ def _confirmed_session(page: FakePortalPage) -> BrowserSession:
     return session
 
 
-def _confirmed_observe_session(page: FakePortalPage) -> BrowserSession:
-    session = BrowserSession(PORTAL_URL, page=page)
-    session.open(injection_mode=InjectionMode.OBSERVE)
-    session.confirm_login()
-    return session
-
-
 def test_gate_blocks_navigation_before_login() -> None:
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
     session.open()
     with pytest.raises(SessionError):
-        session.goto("http://localhost:9090/main", WaitStrategy.LOAD)
+        session.goto("http://localhost:9090/main")
     # Браузерных действий прогона нет: сессия совершила только открытие портала.
-    assert page.visited == [("http://localhost:9090", "load")]
+    assert page.visited == [("http://localhost:9090", "commit")]
 
 
 def test_confirm_login_requires_opened_state() -> None:
@@ -78,11 +71,12 @@ def test_full_flow_allows_navigation_after_confirmation() -> None:
     page = FakePortalPage()
     session = _confirmed_session(page)
     assert session.state is SessionState.LOGIN_CONFIRMED
-    session.goto("http://localhost:9090/main", WaitStrategy.NETWORK_IDLE)
+    session.goto("http://localhost:9090/main")
     assert page.visited == [
-        ("http://localhost:9090", "load"),
-        ("http://localhost:9090/main", "networkidle"),
+        ("http://localhost:9090", "commit"),
+        ("http://localhost:9090/main", "commit"),
     ]
+    assert page.goto_timeouts == [60_000.0, 60_000.0]
 
 
 def test_portal_url_trailing_slash_normalized() -> None:
@@ -98,14 +92,6 @@ def test_open_mounts_injection_in_off_mode() -> None:
     session.open()
     assert page.init_scripts == [source_for(InjectionMode.OFF)]
     assert page.bindings == []  # off: биндинг не регистрируется (AD-4)
-
-
-def test_open_in_observe_mode_registers_binding() -> None:
-    page = FakePortalPage()
-    session = BrowserSession(PORTAL_URL, page=page)
-    session.open(injection_mode=InjectionMode.OBSERVE)
-    assert page.bindings == [SPA_BINDING_NAME]
-    assert page.init_scripts == [source_for(InjectionMode.OBSERVE)]
 
 
 def test_retry_after_failed_open_mounts_script_once() -> None:
@@ -207,21 +193,13 @@ def test_record_barrier_retry_is_specific_bounded_and_preserves_facts(
 
 
 def test_record_facts_accumulate_only_in_record_mode() -> None:
-    """Off ничего не слушает: биндинг записи не зарегистрирован, накопитель пуст;
-    observe тоже не наполняет поток записи."""
+    """Off ничего не слушает: биндинг записи не зарегистрирован, накопитель пуст."""
 
     page = FakePortalPage()
     session = _confirmed_session(page)
     page.simulate_record_batch("[]")  # биндинга нет — вызов никуда не уходит
     assert page.bindings == []
     assert session.consume_record_facts() == ()
-    observe_page = FakePortalPage()
-    observe_session = _confirmed_observe_session(observe_page)
-    observe_page.simulate_record_batch(json.dumps([{"type": "click"}]))  # нет приёмника
-    assert observe_session.consume_record_facts() == ()
-    # При этом наблюдение переходов в observe работает как прежде (AD-5).
-    observe_page.simulate_spa_transition()
-    assert observe_session.consume_transitions() == 1
 
 
 def test_malformed_record_batch_is_session_error() -> None:
@@ -252,13 +230,14 @@ def test_record_operations_blocked_before_login() -> None:
     assert page.evaluations == []
 
 
-def test_current_path_returns_page_pathname() -> None:
-    """Аксессор cli: путь текущего документа без хоста (start_path момента start)."""
+def test_current_path_returns_page_pathname_and_query() -> None:
+    """Аксессор cli сохраняет query: она может нести обязательный контекст портала."""
 
     page = FakePortalPage()
     page.location_path = "/crm/dashboard"
+    page.location_search = "?_sfa-orgctx=Apexmed"
     session = _confirmed_session(page)
-    assert session.current_path() == "/crm/dashboard"
+    assert session.current_path() == "/crm/dashboard?_sfa-orgctx=Apexmed"
 
 
 def test_navigation_failure_wrapped_into_domain_error() -> None:
@@ -266,14 +245,94 @@ def test_navigation_failure_wrapped_into_domain_error() -> None:
     page.fail_urls = ("http://localhost:9090/broken",)
     session = _confirmed_session(page)
     with pytest.raises(NavigationFailed):
-        session.goto("http://localhost:9090/broken", WaitStrategy.LOAD)
+        session.goto("http://localhost:9090/broken")
+
+
+def test_navigation_interrupted_by_another_navigation_waits_and_retries() -> None:
+    class InterruptedNavigationPage(FakePortalPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.interruptions = 0
+
+        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+            if url.endswith("/main") and self.interruptions < 2:
+                self.interruptions += 1
+                raise RuntimeError(
+                    f'Navigation to "{url}" is interrupted by another navigation '
+                    'to "http://localhost:9090/session"'
+                )
+            return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+    page = InterruptedNavigationPage()
+    readiness = _FakeReadiness()
+    session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
+    session.open()
+    session.confirm_login()
+
+    session.goto("http://localhost:9090/main")
+
+    assert page.interruptions == 2
+    assert page.visited[-1] == ("http://localhost:9090/main", "commit")
+    assert readiness.calls == [60_000] * 4
+
+
+def test_navigation_interruption_retries_are_bounded() -> None:
+    class AlwaysInterruptedNavigationPage(FakePortalPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+
+        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+            if url.endswith("/main"):
+                self.attempts += 1
+                raise RuntimeError(
+                    f'Navigation to "{url}" is interrupted by another navigation'
+                )
+            return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+    page = AlwaysInterruptedNavigationPage()
+    readiness = _FakeReadiness()
+    session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
+    session.open()
+    session.confirm_login()
+
+    with pytest.raises(NavigationFailed, match="interrupted by another navigation"):
+        session.goto("http://localhost:9090/main")
+
+    assert page.attempts == 3
+    assert readiness.calls == [60_000] * 3
+
+
+def test_unrelated_navigation_failure_is_not_retried() -> None:
+    class BrokenNavigationPage(FakePortalPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+
+        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+            if url.endswith("/main"):
+                self.attempts += 1
+                raise RuntimeError("connection refused")
+            return super().goto(url, wait_until=wait_until, timeout=timeout)
+
+    page = BrokenNavigationPage()
+    readiness = _FakeReadiness()
+    session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
+    session.open()
+    session.confirm_login()
+
+    with pytest.raises(NavigationFailed, match="connection refused"):
+        session.goto("http://localhost:9090/main")
+
+    assert page.attempts == 1
+    assert readiness.calls == [60_000]
 
 
 def test_close_makes_run_operations_unavailable() -> None:
     session = _confirmed_session(FakePortalPage())
     session.close()
     with pytest.raises(SessionError):
-        session.goto("http://localhost:9090/main", WaitStrategy.LOAD)
+        session.goto("http://localhost:9090/main")
 
 
 def test_close_is_idempotent() -> None:
@@ -302,13 +361,13 @@ def test_action_operations_blocked_before_login() -> None:
     with pytest.raises(SessionError):
         session.scroll_to(0, 100)
     with pytest.raises(SessionError):
+        session.scroll_target_to(_BTN, 100, 50, 5000)
+    with pytest.raises(SessionError):
+        session.wheel([])
+    with pytest.raises(SessionError):
         session.drag(10, 20, 30, 40)
     with pytest.raises(SessionError):
-        session.consume_transitions()
-    with pytest.raises(SessionError):
-        session.settle(WaitStrategy.LOAD, 5000)
-    with pytest.raises(SessionError):
-        session.wait_network_idle(500)
+        session.wait_ready()
     # Браузерных действий прогона нет: только открытие портала.
     assert page.actions == []
     assert page.keys_pressed == []
@@ -331,6 +390,52 @@ def test_kind_maps_to_locator_mechanism() -> None:
     for target, _description in cases:
         session.click(target, 5000)
     assert [action[1] for action in page.actions] == [description for _, description in cases]
+
+
+def test_vuetify_field_state_classes_are_ignored_during_replay() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    target = Target(
+        TargetKind.CSS,
+        "div.v-field.v-field--active.v-field--dirty.v-field--focused.v-theme--light",
+    )
+
+    session.click(target, 5000)
+
+    assert page.actions == [
+        ("click", "css:div.v-field.v-theme--light", "", 5000.0)
+    ]
+
+
+def test_wheel_replays_pointer_deltas_and_releases_shift() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    events = [
+        WheelEvent(x=10, y=20, delta_x=0, delta_y=80, shift=False),
+        WheelEvent(x=11, y=21, delta_x=0, delta_y=-120, shift=True),
+        WheelEvent(x=12, y=22, delta_x=0, delta_y=120, shift=True),
+    ]
+
+    session.wheel(events)
+
+    assert page.mouse_events == [
+        ("move", 10.0, 20.0),
+        ("wheel", 0.0, 80.0),
+        ("move", 11.0, 21.0),
+        ("wheel", 0.0, -120.0),
+        ("move", 12.0, 22.0),
+        ("wheel", 0.0, 120.0),
+    ]
+    assert page.key_events == [("down", "Shift"), ("up", "Shift")]
+
+
+def test_targeted_scroll_records_element_offsets_and_timeout() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+
+    session.scroll_target_to(Target(TargetKind.TEST_ID, "table"), 120, 80, 5000)
+
+    assert page.actions == [("scroll", "test-id:table", "120,80", 5000.0)]
 
 
 def test_enter_text_and_select_option_record_values() -> None:
@@ -475,100 +580,48 @@ def test_gate_error_is_plain_session_error_not_action_failed() -> None:
     assert not isinstance(err.value, ActionFailed)
 
 
-def test_consume_transitions_reads_binding_facts_and_resets() -> None:
-    """Факты переходов накапливаются биндингом; чтение возвращает и обнуляет (AD-5)."""
+class _FakeReadiness:
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+        self.fail = False
 
+    def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None:
+        self.calls.append(timeout_ms)
+        if self.fail:
+            raise ReadinessFailed("page did not render")
+
+
+def test_readiness_runs_at_open_navigation_and_after_actions() -> None:
     page = FakePortalPage()
-    session = _confirmed_observe_session(page)
-    page.simulate_spa_transition()
-    page.simulate_spa_transition()
-    assert session.consume_transitions() == 2
-    assert session.consume_transitions() == 0
+    readiness = _FakeReadiness()
+    session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
+
+    session.open()
+    session.confirm_login()
+    session.goto("http://localhost:9090/main")
+    session.wait_ready()
+
+    assert readiness.calls == [60_000, 60_000, 60_000]
 
 
-def test_consume_in_off_mode_returns_zero_without_drain() -> None:
-    """Off ничего не слушает: фактов нет, барьер доставки не выполняется."""
+def test_readiness_failure_is_navigation_failed() -> None:
+    readiness = _FakeReadiness()
+    session = BrowserSession(PORTAL_URL, page=FakePortalPage(), readiness=readiness)
+    session.open()
+    session.confirm_login()
+    readiness.fail = True
 
-    page = FakePortalPage()
-    session = _confirmed_session(page)
-    assert page.bindings == []
-    assert session.consume_transitions() == 0
-    assert page.evaluations == []
-
-
-def test_settle_waits_for_strategy_on_current_document() -> None:
-    page = FakePortalPage()
-    session = _confirmed_observe_session(page)
-    session.settle(WaitStrategy.NETWORK_IDLE, 1500)
-    assert page.load_waits == [("networkidle", 1500.0)]
+    with pytest.raises(NavigationFailed, match="page did not render"):
+        session.wait_ready()
 
 
-def test_settle_failure_wrapped_into_navigation_failed() -> None:
-    """Страница не достигла критерия за таймаут — NavigationFailed (кандидат
-    в срыв шага AD-8); replayer переводит его в RunAborted «шаг N»."""
+def test_open_readiness_failure_is_session_error() -> None:
+    readiness = _FakeReadiness()
+    readiness.fail = True
+    session = BrowserSession(PORTAL_URL, page=FakePortalPage(), readiness=readiness)
 
-    page = FakePortalPage()
-    page.fail_load_wait_states = frozenset({"networkidle"})
-    session = _confirmed_observe_session(page)
-    with pytest.raises(NavigationFailed):
-        session.settle(WaitStrategy.NETWORK_IDLE, 1000)
-
-
-def test_wait_network_idle_waits_networkidle_on_current_document() -> None:
-    """Ожидание сетевого покоя (follow-up Q-1): критерий 'networkidle' применён
-    к текущему документу без навигации; True — покой достигнут до капа."""
-
-    page = FakePortalPage()
-    session = _confirmed_observe_session(page)
-    assert session.wait_network_idle(1500) is True
-    assert page.load_waits == [("networkidle", 1500.0)]
-
-
-def test_wait_network_idle_timeout_returns_false_not_failure() -> None:
-    """Истечение капа — не отказ (follow-up Q-1): Playwright-таймаут глотается,
-    False («покоя нет») — нормальный исход; NavigationFailed не поднимается."""
-
-    page = FakePortalPage()
-    page.timeout_load_wait_states = frozenset({"networkidle"})
-    session = _confirmed_observe_session(page)
-    assert session.wait_network_idle(900) is False
-    assert page.load_waits == []
-
-
-def test_wait_network_idle_other_failure_is_session_error() -> None:
-    """Прочий отказ ожидания покоя (вне TimeoutError) — SessionError насквозь
-    (AD-3): не глотается и не маскируется под NavigationFailed."""
-
-    page = FakePortalPage()
-    page.fail_load_wait_states = frozenset({"networkidle"})
-    session = _confirmed_observe_session(page)
-    with pytest.raises(SessionError):
-        session.wait_network_idle(1000)
-
-
-def test_binding_delivers_through_registered_receiver() -> None:
-    """Сценарий observe от скрипта до приёмника: вызов страницы попадает в счётчик."""
-
-    page = FakePortalPage()
-    session = _confirmed_observe_session(page)
-    page.simulate_spa_transition()
-    assert session.consume_transitions() == 1
-    # Барьер доставки observe выполняется один раз на чтение (холостая evaluate).
-    assert ("() => 0", None) in page.evaluations
-
-
-def test_goto_resets_stale_transition_facts() -> None:
-    """Полный переход открывает новый документ: факты, накопленные вне шагов
-    прогона (ручной вход, стартовый роутинг страницы), не переживают navigate —
-    пост-шаговое наблюдение начинается с нуля, чужой переход не даёт ложного
-    settle после первого непереходного шага (AD-5)."""
-
-    page = FakePortalPage()
-    session = _confirmed_observe_session(page)
-    page.simulate_spa_transition()
-    page.simulate_spa_transition()
-    session.goto("http://localhost:9090/main", WaitStrategy.LOAD)
-    assert session.consume_transitions() == 0
+    with pytest.raises(SessionError, match="page did not render"):
+        session.open()
 
 
 # ----------------------------------- аксессоры профиля окружения отчёта (AD-9)
@@ -629,10 +682,6 @@ def test_record_mode_subscribes_diag_event_listeners() -> None:
     BrowserSession(PORTAL_URL, page=plain_page).open()
     assert plain_page.event_handlers == {}
     assert plain_page.context.event_handlers == {}
-    observe_page = FakePortalPage()
-    BrowserSession(PORTAL_URL, page=observe_page).open(injection_mode=InjectionMode.OBSERVE)
-    assert observe_page.event_handlers == {}
-    assert observe_page.context.event_handlers == {}
 
 
 def test_dialog_event_records_fact_and_dismisses() -> None:

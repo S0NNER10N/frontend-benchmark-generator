@@ -1,22 +1,8 @@
-"""Конфигурация распознаётся однократно в cli и передаётся вниз типизированно (AD-10).
+"""Чтение и строгая валидация TOML-конфигурации (AD-10).
 
-Имена ключей зафиксированы историей «Полный TOML-конфиг» и follow-up D-1/D-2:
-``portal_url`` (обязателен), ``ignore_https_errors``, ``wait_strategy``, ``repeat``,
-``warmup``, ``report_path``, ``step_delay_budget_ms``, ``step_timeout_ms``,
-``portal_profile``, ``css_path_max_depth``, ``css_path_max_chars``,
-``step_idle_wait_ms`` (follow-up Q-1), ``materialize_probe_max_ms``
-(follow-up V-1) — все
-на верхнем уровне TOML, snake_case. Каждая семантическая ручка имеет ровно
-одну точку чтения и один дефолт (AD-10): точки чтения — здесь; дефолты —
-здесь, кроме реэкспортируемых ниже без дублирования значений. HTTPS-политика
-принадлежит platform.session; ``step_timeout_ms``, ``step_idle_wait_ms`` и
-``materialize_probe_max_ms`` — replayer (``DEFAULT_STEP_TIMEOUT_MS`` /
-``DEFAULT_STEP_IDLE_WAIT_MS`` / ``DEFAULT_MATERIALIZE_PROBE_MAX_MS``); пределы
-css-пути follow-up D-2(v) — platform.injection (``DEFAULT_CSS_PATH_MAX_DEPTH`` /
-``DEFAULT_CSS_PATH_MAX_CHARS``). Перечислимые значения живут в ``models`` (готовый
-``WaitStrategy``). Неизвестный ключ или невалидное значение дают
-``ConfigError`` до старта браузера. Чтение — stdlib ``tomllib``, сторонних
-TOML-парсеров нет.
+Каждый поддерживаемый ключ читается и валидируется здесь один раз; неизвестные
+ключи отклоняются до запуска браузера. Режим ожидания страницы не настраивается:
+везде используется единая готовность загрузки и отрисовки.
 """
 
 from __future__ import annotations
@@ -27,26 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-# Реэкспорты дефолтов-владельцев (одна точка значения, AD-10), явная форма «as»
-# — требование mypy --strict: таймаут шага принадлежит replayer (follow-up
-# D-1/D-2 — ключ step_timeout_ms); кап сетевого покоя принадлежит replayer
-# (follow-up Q-1 — ключ step_idle_wait_ms); кап зонда материализации
-# принадлежит replayer (follow-up V-1 — ключ materialize_probe_max_ms);
-# HTTPS-политика принадлежит platform.session — владельцу браузерного контекста;
-# пределы структурного css-пути записи (follow-up D-2(v)) принадлежат
-# platform.injection — владельцу механики пути.
+# Явные реэкспорты дефолтов владельцев требуются mypy --strict.
 from fbg.core.replayer.replayer import (
     DEFAULT_MATERIALIZE_PROBE_MAX_MS as DEFAULT_MATERIALIZE_PROBE_MAX_MS,
 )
-from fbg.core.replayer.replayer import DEFAULT_STEP_IDLE_WAIT_MS as DEFAULT_STEP_IDLE_WAIT_MS
 from fbg.core.replayer.replayer import DEFAULT_STEP_TIMEOUT_MS as DEFAULT_STEP_TIMEOUT_MS
-from fbg.models.enums import WaitStrategy
 from fbg.platform.injection import DEFAULT_CSS_PATH_MAX_CHARS as DEFAULT_CSS_PATH_MAX_CHARS
 from fbg.platform.injection import DEFAULT_CSS_PATH_MAX_DEPTH as DEFAULT_CSS_PATH_MAX_DEPTH
 from fbg.platform.session import DEFAULT_IGNORE_HTTPS_ERRORS as DEFAULT_IGNORE_HTTPS_ERRORS
 
-#: Дефолт wait-стратегии до эксперимента OQ-1; единственная точка дефолта (AD-10).
-DEFAULT_WAIT_STRATEGY: Final[WaitStrategy] = WaitStrategy.LOAD
 #: Число замеряемых итераций по умолчанию.
 DEFAULT_REPEAT: Final[int] = 1
 #: Прогревочные итерации по умолчанию выключены (FR-16).
@@ -65,7 +40,6 @@ _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
     {
         "portal_url",
         "ignore_https_errors",
-        "wait_strategy",
         "repeat",
         "warmup",
         "report_path",
@@ -74,7 +48,6 @@ _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
         "portal_profile",
         "css_path_max_depth",
         "css_path_max_chars",
-        "step_idle_wait_ms",
         "materialize_probe_max_ms",
     }
 )
@@ -88,18 +61,11 @@ class ConfigError(Exception):
 class Config:
     """Типизированный снапшот конфигурации, распознанный один раз (AD-10).
 
-    ``warmup``, ``step_delay_budget_ms``, ``step_timeout_ms``,
-    ``step_idle_wait_ms`` и ``materialize_probe_max_ms`` резолвятся и
-    хранятся уже сейчас; исполнение — у потребителей вниз: прогрев и задержка
-    между шагами — раннер и реплейер эпика benchmark-run, таймаут ожиданий, кап
-    сетевого покоя (follow-up Q-1) и кап зонда материализации (follow-up V-1) —
-    реплейер, пределы css-пути — инъекция записи (follow-up D-2(v); потребляет
-    только record).
+    Все значения нормализованы и типизированы до передачи службам.
     """
 
     portal_url: str
     ignore_https_errors: bool
-    wait_strategy: WaitStrategy
     repeat: int
     warmup: int
     report_path: Path
@@ -108,16 +74,11 @@ class Config:
     portal_profile: str
     css_path_max_depth: int
     css_path_max_chars: int
-    step_idle_wait_ms: int
     materialize_probe_max_ms: int
 
 
 def load_config(path: Path) -> Config:
-    """Читает TOML-конфиг целиком: обязательный ``portal_url`` плюс ключи эпика.
-
-    Строка стратегии резолвится в член ``WaitStrategy`` единожды — здесь; вниз
-    уходит enum, а не dict (AD-10).
-    """
+    """Читает TOML целиком и возвращает типизированный снимок конфигурации."""
 
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -135,7 +96,6 @@ def load_config(path: Path) -> Config:
         ignore_https_errors=_read_bool(
             raw, "ignore_https_errors", DEFAULT_IGNORE_HTTPS_ERRORS
         ),
-        wait_strategy=_read_wait_strategy(raw),
         repeat=_read_int(raw, "repeat", DEFAULT_REPEAT, minimum=1),
         warmup=_read_int(raw, "warmup", DEFAULT_WARMUP, minimum=0),
         report_path=_read_report_path(raw),
@@ -151,10 +111,6 @@ def load_config(path: Path) -> Config:
         ),
         css_path_max_chars=_read_int(
             raw, "css_path_max_chars", DEFAULT_CSS_PATH_MAX_CHARS, minimum=1
-        ),
-        # Кап сетевого покоя (follow-up Q-1): 0 — ожидание выключено.
-        step_idle_wait_ms=_read_int(
-            raw, "step_idle_wait_ms", DEFAULT_STEP_IDLE_WAIT_MS, minimum=0
         ),
         # Кап зонда материализации (follow-up V-1): 0 — зонд выключен.
         materialize_probe_max_ms=_read_int(
@@ -187,23 +143,6 @@ def _read_portal_url(raw: Mapping[str, object]) -> str:
     if not host:  # 'https://' без хоста — невалидный адрес, а не пустой путь
         raise ConfigError("'portal_url' должен содержать адрес хоста после схемы")
     return cleaned.rstrip("/")
-
-
-def _read_wait_strategy(raw: Mapping[str, object]) -> WaitStrategy:
-    if "wait_strategy" not in raw:
-        return DEFAULT_WAIT_STRATEGY
-    value = raw["wait_strategy"]
-    if not isinstance(value, str):
-        raise ConfigError(
-            f"ключ 'wait_strategy' должен быть строкой, получено: {value!r}"
-        )
-    try:
-        return WaitStrategy(value)
-    except ValueError:
-        allowed = ", ".join(strategy.value for strategy in WaitStrategy)
-        raise ConfigError(
-            f"ключ 'wait_strategy': неизвестная стратегия {value!r}; допустимо: {allowed}"
-        ) from None
 
 
 def _read_bool(raw: Mapping[str, object], key: str, default: bool) -> bool:

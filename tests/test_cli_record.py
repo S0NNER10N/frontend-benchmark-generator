@@ -151,6 +151,8 @@ class FakeRecordSession:
         self.facts_queue: list[tuple[dict[str, object], ...]] = []
         self.current_path_value = "/index.html"
         self.consumed_calls = 0
+        self.ready_calls = 0
+        self.timestamp_ms = 0
         self.closed = False
 
     def open(
@@ -170,6 +172,13 @@ class FakeRecordSession:
 
     def confirm_login(self) -> None:
         return None
+
+    def wait_ready(self) -> None:
+        self.ready_calls += 1
+
+    def record_timestamp(self) -> int:
+        self.timestamp_ms += 1000
+        return self.timestamp_ms
 
     def consume_record_facts(self) -> tuple[dict[str, object], ...]:
         self.consumed_calls += 1
@@ -246,8 +255,9 @@ def test_happy_path_saves_click_before_navigation(
     assert isinstance(mode, InjectionMode) and mode is InjectionMode.RECORD
     assert session.opened_with["viewport"] == Viewport(width=1280, height=800)
     assert session.closed is True  # окно закрыто в finally
-    # Двойной слив: очистка до старта и слив при stop.
+    # Двойной слив: очистка до старта и слив при stop; каждому предшествует readiness.
     assert session.consumed_calls == 2
+    assert session.ready_calls == 3  # start, action-to-ready замер, stop
     saved = tmp_path / "recorded.json"
     assert saved.is_file()
     scenario = parse_scenario(saved.read_bytes())
@@ -262,6 +272,20 @@ def test_happy_path_saves_click_before_navigation(
     ]
     assert scenario.start_path == "/index.html"  # pathname момента start
     assert "Сценарий сохранён" in out
+
+
+def test_record_saves_action_to_ready_duration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    facts = (_click_fact(t=100), {**_epoch_end_fact(), "t": 150})
+    _install_fakes(monkeypatch, [(), facts])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "save", "quit"])
+
+    assert _run_record(monkeypatch, tmp_path, "recorded.json") == 0
+    scenario = parse_scenario((tmp_path / "recorded.json").read_bytes())
+
+    assert scenario.steps[0].duration_ms == 900.0
+    assert scenario.duration_ms == 900.0
 
 
 def test_saved_file_is_pure_schema_canon(
@@ -419,8 +443,8 @@ def test_double_start_is_ignored_without_duplicate_drains(
     out = capsys.readouterr().out
     assert code == 0
     assert "повторный start проигнорирован" in out
-    # Очистка до первого start + слив при stop; второй start не добавил слив.
-    assert captured["session"].consumed_calls == 2
+    # Повторный start не делает дополнительной очистки; третий вызов — опрос monitor.
+    assert captured["session"].consumed_calls == 3
 
 
 def test_stop_without_start_is_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -444,7 +468,7 @@ def test_save_while_recording_waits_for_stop(
     assert code == 0
     assert "сначала остановите её командой stop" in out
     assert (tmp_path / "recorded.json").is_file()
-    assert captured["session"].consumed_calls == 2  # очистка start и слив stop; save не сливает
+    assert captured["session"].consumed_calls == 3  # save не сливает; третий — опрос monitor
 
 
 def test_ignore_https_errors_flows_to_record_probe_and_session(

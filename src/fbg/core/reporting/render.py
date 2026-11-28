@@ -29,7 +29,8 @@ def write_report(report: ReportV1, path: Path) -> Path:
 def render_stdout(report: ReportV1) -> str:
     """Человекочитаемый вывод прогона; отдельный рендер, не часть сериализации (AD-9).
 
-    Строки: исход; причина (когда есть); настенное время; счёт итераций с числом
+    Строки: исход; причина (когда есть); настенное время; сравнение с исходной
+    записью (если оно есть); счёт итераций с числом
     сорванных; топ медленных шагов по медиане (медиана/p95/наблюдения) — когда
     наблюдения есть; профиль окружения (адрес портала, браузер, режим).
     """
@@ -38,6 +39,14 @@ def render_stdout(report: ReportV1) -> str:
     if report.reason is not None:
         lines.append(f"Причина: {report.reason}")
     lines.append(f"Настенное время: {report.wall_time_ms:.1f} мс")
+    if report.recorded_duration_ms is not None:
+        lines.append(f"Исходная запись (action-to-ready): {report.recorded_duration_ms:.1f} мс")
+        if report.duration_ms is not None:
+            lines.append(f"Длительность действий replay: {report.duration_ms:.1f} мс")
+        if report.duration_delta_ms is not None:
+            lines.append(f"Разница с исходной записью: {report.duration_delta_ms:+.1f} мс")
+        if report.page_overrun_ms > 0:
+            lines.append(f"Превышение готовности страницы: {report.page_overrun_ms:.1f} мс")
     lines.append(f"Итерации: {len(report.iterations)}, сорвано {report.aborted_iterations}")
     if report.step_aggregates:
         lines.append("Топ медленных шагов по медиане:")

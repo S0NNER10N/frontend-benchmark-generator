@@ -107,9 +107,31 @@ def _hover_fact(**overrides: object) -> dict[str, object]:
 
 
 def _scroll_fact(x: int = 0, y: int = 0, **overrides: object) -> dict[str, object]:
-    """Факт оконной прокрутки: точка {x, y} = scrollX/scrollY документа."""
+    """Факт прокрутки: смещения окна либо элемента с необязательными целями."""
 
     return _fact({"type": "scroll", "epoch": 1, "x": x, "y": y}, **overrides)
+
+
+def _wheel_fact(
+    x: int = 100,
+    y: int = 120,
+    delta_x: int | float = 0,
+    delta_y: int | float = 80,
+    shift: bool = False,
+    **overrides: object,
+) -> dict[str, object]:
+    return _fact(
+        {
+            "type": "wheel",
+            "epoch": 1,
+            "x": x,
+            "y": y,
+            "delta_x": delta_x,
+            "delta_y": delta_y,
+            "shift": shift,
+        },
+        **overrides,
+    )
 
 
 def _drag_fact(**overrides: object) -> dict[str, object]:

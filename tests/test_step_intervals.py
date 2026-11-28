@@ -1,6 +1,6 @@
 """Атрибуция интервалов AD-7 на задержках фейкового гейта; бюджет задержки; наблюдатель.
 
-Правило среза (Design Notes): goto и settle — ready_wait, вызовы гейта действия
+Правило среза (Design Notes): goto и readiness — ready_wait, вызовы гейта действия
 (включая перебор кандидатов) — action_dispatch, остаток окна шага —
 harness_overhead; инвариант суммы структурный. Задержка между шагами потребляет
 бюджет: k−1 снов по step_delay_ms/1000 между шагами — ни до первого, ни после
@@ -18,7 +18,6 @@ import pytest
 
 from fbg.core.benchmark.anatomy import ProgressObserver, StepTiming
 from fbg.core.replayer.replayer import Replayer
-from fbg.models.enums import WaitStrategy
 from fbg.models.scenario import parse_scenario
 
 from .conftest import FakeGateway
@@ -77,7 +76,7 @@ def _replayer(
     observer: ProgressObserver | None = None,
 ) -> Replayer:
     return Replayer(
-        gateway, f"file://{root}", WaitStrategy.LOAD, step_delay_ms=step_delay_ms, observer=observer
+        gateway, f"file://{root}", step_delay_ms=step_delay_ms, observer=observer
     )
 
 
@@ -119,7 +118,7 @@ def test_navigate_absorbs_loading_into_ready_wait(tmp_path: Path) -> None:
 
 def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
     """click/keypress с задержкой гейта: action_dispatch поглощает вызов,
-    ready_wait = 0.0 — переходов не наблюдалось (матрица I/O)."""
+    readiness без искусственной задержки остаётся пренебрежимо малым."""
 
     _site(tmp_path)
     gateway = FakeGateway(tmp_path)
@@ -131,10 +130,10 @@ def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
     result = _replayer(gateway, tmp_path).run_iteration(scenario)
 
     click, key = result.steps
-    assert click.ready_wait_ms == 0.0
+    assert click.ready_wait_ms < 1.0
     assert click.action_dispatch_ms >= 39.0
     assert click.harness_overhead_ms < click.action_dispatch_ms
-    assert key.ready_wait_ms == 0.0
+    assert key.ready_wait_ms < 1.0
     assert key.action_dispatch_ms >= 39.0
     for step in result.steps:
         _assert_step_invariant(step)
@@ -142,7 +141,7 @@ def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
 
 def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
     """Перебор кандидатов остаётся в action_dispatch (правило среза AD-7):
-    каждая попытка спит 30 мс, две попытки дают ≈ 60 мс dispatch при нулевом ready."""
+    каждая попытка спит 30 мс, две попытки дают ≈ 60 мс dispatch без задержки ready."""
 
     _site(tmp_path)
     gateway = FakeGateway(tmp_path)
@@ -166,28 +165,25 @@ def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
 
     step = result.steps[0]
     assert step.action_dispatch_ms >= 55.0
-    assert step.ready_wait_ms == 0.0
+    assert step.ready_wait_ms < 1.0
     _assert_step_invariant(step)
 
 
-def test_settle_after_observed_transition_lands_in_ready_wait(tmp_path: Path) -> None:
-    """Наблюдаемый переход добавляет settle в ready_wait поверх dispatch клика."""
-
+def test_readiness_after_action_lands_in_ready_wait(tmp_path: Path) -> None:
     _site(tmp_path)
     gateway = FakeGateway(tmp_path)
-    gateway.pending_transitions = 1
-    gateway.settle_delay_s = 0.03
+    gateway.ready_delay_s = 0.03
     scenario = parse_scenario(_raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])]))
 
     result = _replayer(gateway, tmp_path).run_iteration(scenario)
 
     step = result.steps[0]
-    assert step.ready_wait_ms >= 25.0  # settle поглощён ready_wait
+    assert step.ready_wait_ms >= 25.0  # readiness поглощён ready_wait
     assert 0.0 < step.action_dispatch_ms < step.ready_wait_ms  # гейт-вызов тоже был
     assert step.duration_ms == (
         step.ready_wait_ms + step.action_dispatch_ms + step.harness_overhead_ms
     )
-    assert gateway.consumed == [1]
+    assert gateway.ready_waits == 1
 
 
 def test_structural_invariant_across_all_step_types(tmp_path: Path) -> None:

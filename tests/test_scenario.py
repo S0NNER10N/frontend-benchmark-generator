@@ -19,6 +19,8 @@ from fbg.models.scenario import (
     Target,
     TargetKind,
     Viewport,
+    WheelCoords,
+    WheelEvent,
     parse_scenario,
     resolve_url,
     serialize_scenario,
@@ -78,6 +80,38 @@ def test_parse_two_navigates() -> None:
     assert all(step.type is StepType.NAVIGATE for step in scenario.steps)
     assert scenario.start_path == "/main"
     assert scenario.viewport == Viewport(width=1280, height=800)
+
+
+def test_start_path_query_survives_parse_serialize_and_url_resolution() -> None:
+    start_path = "/main?_sfa-orgctx=Apexmed"
+
+    scenario = parse_scenario(json.dumps(_raw(start_path=start_path)))
+
+    assert scenario.start_path == start_path
+    assert parse_scenario(serialize_scenario(scenario)).start_path == start_path
+    assert resolve_url(scenario.start_path, "https://portal.example") == (
+        "https://portal.example/main?_sfa-orgctx=Apexmed"
+    )
+
+
+def test_optional_durations_survive_roundtrip() -> None:
+    raw = _raw([_step_raw(duration_ms=125.5)], duration_ms=125.5)
+
+    scenario = parse_scenario(json.dumps(raw))
+    payload = json.loads(serialize_scenario(scenario))
+
+    assert scenario.duration_ms == 125.5
+    assert scenario.steps[0].duration_ms == 125.5
+    assert payload["duration_ms"] == 125.5
+    assert payload["steps"][0]["duration_ms"] == 125.5
+
+
+@pytest.mark.parametrize("bad", [-1, True, "10", None, float("nan")])
+def test_invalid_duration_rejected(bad: object) -> None:
+    with pytest.raises(ScenarioValidationError):
+        parse_scenario(json.dumps(_raw(duration_ms=bad)))
+    with pytest.raises(ScenarioValidationError):
+        parse_scenario(json.dumps(_raw([_step_raw(duration_ms=bad)])))
 
 
 def test_broken_json_reports_position() -> None:
@@ -161,6 +195,60 @@ def test_all_eight_types_parse_with_typed_fields() -> None:
     assert drag.coords == DragCoords(from_x=10, from_y=20, to_x=30, to_y=40)
 
 
+def test_wheel_scroll_roundtrip_preserves_events() -> None:
+    events = [
+        {"x": 100, "y": 120, "delta_x": 0, "delta_y": -120, "shift": True},
+        {"x": 101, "y": 121, "delta_x": 1.5, "delta_y": 80, "shift": False},
+    ]
+    step = _typed_step_raw(
+        "scroll",
+        targets=[{"kind": "test-id", "value": "diagram"}],
+        coords={"events": events},
+    )
+
+    scenario = parse_scenario(json.dumps(_raw([step])))
+    payload = json.loads(serialize_scenario(scenario))["steps"][0]
+
+    assert scenario.steps[0].coords == WheelCoords(
+        events=(
+            WheelEvent(x=100, y=120, delta_x=0, delta_y=-120, shift=True),
+            WheelEvent(x=101, y=121, delta_x=1.5, delta_y=80, shift=False),
+        )
+    )
+    assert payload["coords"] == {"events": events}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"events": []},
+        {"events": [{}]},
+        {"events": [{"x": 1, "y": 2, "delta_x": 0, "delta_y": 1}]},
+        {"events": [{"x": 1, "y": 2, "delta_x": 0, "delta_y": 1, "shift": 1}]},
+        {"events": [{"x": 1, "y": 2, "delta_x": True, "delta_y": 1, "shift": False}]},
+    ],
+)
+def test_wheel_scroll_rejects_invalid_events(bad: object) -> None:
+    with pytest.raises(ScenarioValidationError):
+        parse_scenario(json.dumps(_raw([_typed_step_raw("scroll", coords=bad)])))
+
+
+def test_targeted_scroll_roundtrip_preserves_targets_and_offsets() -> None:
+    step = _typed_step_raw(
+        "scroll",
+        targets=[{"kind": "test-id", "value": "table"}],
+        coords={"x": 120, "y": 80},
+    )
+
+    scenario = parse_scenario(json.dumps(_raw([step])))
+    payload = json.loads(serialize_scenario(scenario))["steps"][0]
+
+    assert scenario.steps[0].targets == (Target(TargetKind.TEST_ID, "table"),)
+    assert scenario.steps[0].coords == Coords(x=120, y=80)
+    assert payload["targets"] == [{"kind": "test-id", "value": "table"}]
+    assert payload["coords"] == {"x": 120, "y": 80}
+
+
 @pytest.mark.parametrize(
     ("step_type", "field"),
     [
@@ -200,7 +288,6 @@ def test_missing_required_field_per_type_rejected(step_type: str, field: str) ->
         ("keypress", "targets"),
         ("keypress", "value"),
         ("keypress", "coords"),
-        ("scroll", "targets"),
         ("scroll", "value"),
         ("scroll", "key"),
         ("drag_and_drop", "targets"),

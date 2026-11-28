@@ -1,25 +1,16 @@
 """Интерпретатор схемы v1: реплей всех типов шагов (AD-5, AD-6) и анатомия замера (AD-7).
 
 Работает только через узкий интерфейс сессии platform.session.NavigationGateway
-(AD-3); Playwright-типов здесь нет (AD-2). navigate исполняется page.goto с
-wait-стратегией; непереходный шаг завершается готовностью цели — автоожиданием
-действия Playwright с таймаутом шага step_timeout_ms (параметр конструктора;
-дефолт — DEFAULT_STEP_TIMEOUT_MS, конфигурируется ключом TOML step_timeout_ms —
-единый рычаг ожиданий кандидатов и settle, follow-up D-1/D-2; одна точка
-дефолта AD-10, R7, FR-22). После каждого непереходного шага replayer читает
-наблюдаемые переходы (факты, накопленные единственным наблюдателем — биндингом
-инъекции в observe, AD-5) и при их наличии активирует wait-стратегию на текущем
-документе (settle); срыв установки — срыв шага (RunAborted, AD-8). Пост-переходная
-фаза после успешного settle дополнительно дожидается затихания сети (follow-up
-Q-1): критерий 'networkidle' текущего документа с капом step_idle_wait_ms —
-XHR-довозка портала после load-события утихает до старта следующего шага;
-истечение капа — не срыв (best-effort), 0 — ожидание выключено. Классификация
-transition шага — подсказка записи, сигналом ожидания служит только наблюдение.
+(AD-3); Playwright-типов здесь нет (AD-2). navigate исполняет переход с единым
+ожиданием полной загрузки и отрисовки страницы. После каждого другого шага то же
+ожидание выполняется явно; у подряд идущих scroll-шагов оно общее после серии.
+Готовность цели
+действия ограничена step_timeout_ms; полная готовность страницы — отдельными 60 с.
 Цели перебираются строго в порядке targets[]: первый доступный кандидат
 побеждает, «семантические раньше структурных» обеспечивается порядком при записи
 (Design Notes истории). Полный срыв таксономии отказов исполнения переводится в
 RunAborted с «шаг N (тип)» (AD-8, R8): исчерпание целей (TargetNotFound), срыв
-навигации и settle (NavigationFailed) и отказ страницы исполнить операцию
+навигации и готовности (NavigationFailed) и отказ страницы исполнить операцию
 (ActionFailed — элементную или page-уровневую). Исключение — типизированный
 StrictAmbiguity («strict mode violation», подкласс ActionFailed): на нём
 перебор продолжается со следующего кандидата, а исчерпание даёт RunAborted
@@ -36,9 +27,13 @@ ActionFailed операции наведения не срывают прого�
 поле дословно — это значение-подстановка схемы v1, секретов в сценарии нет по
 построению (NFR-6).
 
+Первая итерация runner может использовать уже открытый точный start_url без
+повторной загрузки (reuse_current_start); последующие итерации всегда выполняют
+возврат на start_path.
+
 Тайминги — обвязка, поведение реплея (обращения к гейту, порядок, отказы) не
 меняют. Окно каждого шага раскладывается на интервалы AD-7 правилом среза:
-goto и settle — ready_wait, вызовы гейта действия (включая перебор кандидатов)
+goto и ожидание отрисовки — ready_wait, вызовы гейта действия (включая перебор кандидатов)
 — action_dispatch, остаток окна — harness_overhead; инвариант суммы структурный.
 Между шагами вставляется задержка в пределах бюджета step_delay_ms: сон перед
 каждым шагом кроме первого, ни до первого (start_path только что загрузился),
@@ -58,7 +53,6 @@ from typing import Final
 # замера (анатомия AD-7 и наблюдатель FR-19) объявляет тот же пакет — anatomy.
 from fbg.core.benchmark.anatomy import IterationTiming, ProgressObserver, StepTiming
 from fbg.core.benchmark.errors import RunAborted
-from fbg.models.enums import WaitStrategy
 from fbg.models.scenario import (
     Coords,
     DragCoords,
@@ -67,6 +61,7 @@ from fbg.models.scenario import (
     StepType,
     Target,
     TargetKind,
+    WheelCoords,
     resolve_url,
 )
 from fbg.platform.session import (
@@ -78,21 +73,12 @@ from fbg.platform.session import (
     _resolve_debug_log,
 )
 
-#: Таймаут готовности одного кандидата цели и установки wait-стратегии, мс
+#: Таймаут готовности одного кандидата цели действия, мс
 #: (FR-22); дефолт параметра step_timeout_ms конструктора — единый рычаг
 #: ожиданий шага (AD-10). Конфигурируется ключом TOML step_timeout_ms
 #: (follow-up D-1/D-2 — достаточность для тяжёлых страниц портала);
 #: калибровка на реальном портале — позже (Design Notes).
 DEFAULT_STEP_TIMEOUT_MS: Final = 5000
-
-#: Кап ожидания сетевого покоя после наблюдаемого перехода, мс (follow-up Q-1):
-#: после settle реплей дожидается затихания сети ('networkidle' текущего
-#: документа) с этим капом — XHR-довозка портала не уводит следующий шаг в
-#: недогруженный DOM; истечение капа — не срыв (best-effort), 0 — ожидание
-#: выключено, поведение дословно прежнее. Дефолт включён решением владельца
-#: (2026-11-23); конфигурируется ключом TOML step_idle_wait_ms; единая точка
-#: дефолта (AD-10).
-DEFAULT_STEP_IDLE_WAIT_MS: Final = 2000
 
 #: Кап длительности зонда материализации, мс (follow-up V-1, тикет 16): когда у
 #: целевого шага (click/hover/select_option) ВСЕ text/css цели отсутствуют в DOM
@@ -131,9 +117,9 @@ class Replayer:
     наблюдатель и межшаговая задержка — опции конструктора, поведение реплея
     они не меняют. Наведение (hover) исполняется best-effort (follow-up
     D-2(vii)): отказ наведения не срывает итерацию — номер шага попадает
-    в skipped_hover_steps. После наблюдаемого перехода реплей дополнительно
-    дожидается затихания сети с капом step_idle_wait_ms (follow-up Q-1,
-    best-effort). Когда у целевого шага click/hover/select_option все text/css
+    в skipped_hover_steps. Перед следующим шагом реплей ждёт полной готовности;
+    подряд идущие scroll-шаги разделяют одно ожидание после всей серии.
+    Когда у целевого шага click/hover/select_option все text/css
     цели отсутствуют в DOM на старте, перед перебором исполняется ограниченный
     зонд материализации гейта (follow-up V-1): прокрутка внутренних прокручиваемых
     контейнеров страницы с проверкой появления целей; активации копятся в
@@ -144,26 +130,19 @@ class Replayer:
         self,
         navigation: NavigationGateway,
         origin: str,
-        wait_strategy: WaitStrategy,
         *,
         step_delay_ms: int,
         step_timeout_ms: int = DEFAULT_STEP_TIMEOUT_MS,
-        step_idle_wait_ms: int = DEFAULT_STEP_IDLE_WAIT_MS,
         materialize_probe_max_ms: int = DEFAULT_MATERIALIZE_PROBE_MAX_MS,
         observer: ProgressObserver | None = None,
     ) -> None:
         self._navigation = navigation
         self._origin = origin.rstrip("/")
-        self._wait_strategy = wait_strategy
         self._step_delay_ms = step_delay_ms
-        #: Таймаут готовности одного кандидата цели и установки wait-стратегии
-        #: (R7, FR-22): единый рычаг всех ожиданий шага; значение приходит из
+        #: Таймаут готовности одного кандидата цели действия
+        #: (R7, FR-22): значение приходит из
         #: конфигурации cli (ключ step_timeout_ms, follow-up D-1/D-2).
         self._step_timeout_ms = step_timeout_ms
-        #: Кап ожидания сетевого покоя после наблюдаемого перехода (follow-up
-        #: Q-1): 0 — ожидание выключено, поведение дословно прежнее; значение
-        #: приходит из конфигурации cli (ключ step_idle_wait_ms).
-        self._step_idle_wait_ms = step_idle_wait_ms
         #: Кап длительности зонда материализации (follow-up V-1): 0 — зонд
         #: выключен, поведение дословно прежнее; значение приходит из
         #: конфигурации cli (ключ materialize_probe_max_ms).
@@ -171,6 +150,7 @@ class Replayer:
         self._observer = observer
         #: Завершённые шаги текущей итерации; переживает срыв итерации (AD-9).
         self._completed_steps: list[StepTiming] = []
+        self._return_start_ms = 0.0
         #: Номера hover-шагов, пропущенных best-effort (follow-up D-2(vii)):
         #: исчерпание кандидатов или прямой отказ наведения не срывают прогон.
         #: Копится за весь run без сбросов между итерациями — при repeat > 1
@@ -190,6 +170,12 @@ class Replayer:
         """
 
         return tuple(self._completed_steps)
+
+    @property
+    def return_start_ms(self) -> float:
+        """Завершённый возврат на start_path последней начатой итерации, мс."""
+
+        return self._return_start_ms
 
     @property
     def skipped_hover_steps(self) -> tuple[int, ...]:
@@ -218,33 +204,64 @@ class Replayer:
 
         return tuple(self._materialize_probe_steps)
 
-    def run_iteration(self, scenario: Scenario) -> IterationTiming:
+    def run_iteration(
+        self, scenario: Scenario, *, reuse_current_start: bool = False
+    ) -> IterationTiming:
         """Одна итерация реплея: возврат на start_path и исполнение всех шагов подряд.
 
         Возвращает анатомию итерации (AD-7). Возврат на start_path открывает
-        итерацию, его загрузка (ready_wait выбранной стратегии) входит во время
-        итерации (FR-13, R7); непереходный шаг, вызвавший наблюдаемый переход,
-        дополнительно дожидается установки wait-стратегии (AD-5), затем —
-        затихания сети с капом step_idle_wait_ms (follow-up Q-1, best-effort) —
-        следующий шаг стартует по установившейся и утихшей странице; без
-        наблюдаемого перехода следующий шаг стартует немедленно. Задержка между
+        итерацию, его загрузка и готовность входят во время
+        итерации (FR-13, R7). В первой итерации прогона runner разрешает
+        reuse_current_start: если ручной вход уже оставил браузер на точном
+        start_url, повторная загрузка пропускается; последующие итерации всегда
+        возвращаются на start_path. Уже открытая стартовая страница и результат
+        каждого действия проходят единое ожидание загрузки и стабильной отрисовки.
+        Задержка между
         шагами потребляет бюджет step_delay_ms: сон перед каждым шагом кроме
         первого (при бюджете > 0); наблюдатель получает тик после каждого
         завершённого шага (FR-19).
         """
 
         self._completed_steps = []  # сброс на старте итерации
+        self._return_start_ms = 0.0
         start_url = resolve_url(scenario.start_path, self._origin)
         started = time.perf_counter()
+        current_url = _document_note(self._navigation) if reuse_current_start else ""
         try:
-            self._navigation.goto(start_url, self._wait_strategy)
+            if current_url != start_url:
+                self._navigation.goto(start_url)
+            else:
+                self._navigation.wait_ready()
         except NavigationFailed as exc:
             raise RunAborted(f"возврат на start_path {start_url} не удался: {exc}") from exc
         return_start_ms = (time.perf_counter() - started) * 1000.0
+        self._return_start_ms = return_start_ms
         for number, step in enumerate(scenario.steps, start=1):
-            if number > 1 and self._step_delay_ms > 0:
+            previous = scenario.steps[number - 2] if number > 1 else None
+            continuous_scroll = (
+                previous is not None
+                and previous.type is StepType.SCROLL
+                and step.type is StepType.SCROLL
+            )
+            if number > 1 and self._step_delay_ms > 0 and not continuous_scroll:
                 time.sleep(self._step_delay_ms / 1000.0)
-            timing = self._execute(step, number)
+            next_step = scenario.steps[number] if number < len(scenario.steps) else None
+            wait_after = not (
+                next_step is not None
+                and step.type is StepType.SCROLL
+                and next_step.type is StepType.SCROLL
+            )
+            readiness_baseline = (
+                _scroll_group_duration_ms(scenario.steps, number)
+                if wait_after and step.type is StepType.SCROLL
+                else step.duration_ms if wait_after else None
+            )
+            timing = self._execute(
+                step,
+                number,
+                wait_after=wait_after,
+                readiness_baseline_ms=readiness_baseline,
+            )
             self._completed_steps.append(timing)
             if self._observer is not None:
                 self._observer.on_step(timing)
@@ -255,13 +272,20 @@ class Replayer:
         self._completed_steps = []  # успешная итерация частичных шагов не оставляет
         return iteration
 
-    def _execute(self, step: Step, number: int) -> StepTiming:
+    def _execute(
+        self,
+        step: Step,
+        number: int,
+        *,
+        wait_after: bool = True,
+        readiness_baseline_ms: float | None = None,
+    ) -> StepTiming:
         """Диспетчер по типу шага (таксономия AD-6) с разложением окна шага (AD-7).
 
         Окно — perf_counter вокруг исполнения; внутри окна подзамеры: вызовы
-        гейта (включая перебор кандидатов) — action_dispatch, settle
-        наблюдаемого перехода — ready_wait, остаток окна (чтение переходов,
-        бухгалтерия) — harness_overhead; остаток неотрицателен, инвариант
+        гейта (включая перебор кандидатов) — action_dispatch, ожидание полной
+        готовности страницы — ready_wait, остаток окна — harness_overhead;
+        остаток неотрицателен, инвариант
         суммы — структурный.
 
         Отказ страницы исполнить операцию прогона (ActionFailed — элементная или
@@ -345,8 +369,26 @@ class Replayer:
                 key = _require_key(step, number)
                 action_s += _measure_s(lambda: gateway.press_key(key))
             elif step.type is StepType.SCROLL:
-                coords = _require_point(step, number)
-                action_s += _measure_s(lambda: gateway.scroll_to(coords.x, coords.y))
+                coords = _require_scroll_coords(step, number)
+                if isinstance(coords, WheelCoords):
+                    action_s += _measure_s(lambda: gateway.wheel(coords.events))
+                elif step.targets:
+                    action_s += _measure_s(
+                        lambda: self._execute_targeted(
+                            step,
+                            number,
+                            lambda t, hint: _dispatch_candidate(
+                                gateway.scroll_target_to,
+                                t,
+                                coords.x,
+                                coords.y,
+                                timeout,
+                                hint=hint,
+                            ),
+                        )
+                    )
+                else:
+                    action_s += _measure_s(lambda: gateway.scroll_to(coords.x, coords.y))
             elif step.type is StepType.DRAG_AND_DROP:
                 drag = _require_drag_coords(step, number)
                 action_s += _measure_s(
@@ -358,20 +400,31 @@ class Replayer:
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): {exc}{_targets_note(step)}"
             ) from exc
-        if step.type is not StepType.NAVIGATE:
-            ready_s += self._settle_after_observed_transition(number)
+        if step.type is not StepType.NAVIGATE and wait_after:
+            ready_s += self._wait_after_action(number)
         window_s = time.perf_counter() - window_started
+        duration_ms = window_s * 1000.0
+        ready_ms = ready_s * 1000.0
         return StepTiming(
             step_number=number,
             step_type=step.type,
-            ready_wait_ms=ready_s * 1000.0,
+            ready_wait_ms=ready_ms,
             action_dispatch_ms=action_s * 1000.0,
             harness_overhead_ms=(window_s - ready_s - action_s) * 1000.0,
+            recorded_duration_ms=step.duration_ms,
+            duration_delta_ms=(
+                duration_ms - step.duration_ms if step.duration_ms is not None else None
+            ),
+            page_overrun_ms=(
+                max(0.0, ready_ms - readiness_baseline_ms)
+                if readiness_baseline_ms is not None
+                else 0.0
+            ),
         )
 
     def _execute_navigate(self, step: Step, number: int) -> float:
-        """navigate-шаг: goto с wait-стратегией; навигационное ожидание страницы
-        целиком — ready_wait (правило среза AD-7). Возвращает длительность goto
+        """navigate-шаг: переход и полная готовность страницы целиком —
+        ready_wait (правило среза AD-7). Возвращает длительность goto
         в секундах.
         """
 
@@ -380,44 +433,21 @@ class Replayer:
         url = resolve_url(step.value, self._origin)
         started = time.perf_counter()
         try:
-            self._navigation.goto(url, self._wait_strategy)
+            self._navigation.goto(url)
         except NavigationFailed as exc:
             raise RunAborted(f"шаг {number} (navigate {url}): {exc}") from exc
         return time.perf_counter() - started
 
-    def _settle_after_observed_transition(self, number: int) -> float:
-        """Пост-шаговое ожидание по наблюдению (R7, AD-5).
+    def _wait_after_action(self, number: int) -> float:
+        """Ждёт полной отрисовки после любого действия, включая работу без history."""
 
-        Факты переходов накоплены единственным наблюдателем — биндингом инъекции
-        (AD-5); классификация transition шага на решение не влияет. Нет
-        наблюдаемых переходов — следующий шаг не задерживается (возврат 0.0).
-        Наблюдались — активируется выбранная wait-стратегия на текущем документе;
-        таймаут — общий со шагами step_timeout_ms (единый рычаг ожиданий,
-        follow-up D-1/D-2). Срыв установки (страница не достигла критерия за
-        таймаут) — срыв шага (AD-8); SessionError гейта проходит насквозь.
-        После установившейся страницы реплей дополнительно дожидается затихания
-        сети с капом step_idle_wait_ms (follow-up Q-1): покой раньше капа —
-        следующий шаг стартует немедленно, истечение капа — не срыв (False
-        гейта — «покоя нет», шаг завершается обычным порядком), кап 0 —
-        ожидание выключено дословно. Возвращает суммарную длительность установки
-        и покоя в секундах — попадает в ready_wait шага (правило среза AD-7);
-        чтение переходов остаётся в остатке окна (harness_overhead).
-        """
-
-        if self._navigation.consume_transitions() <= 0:
-            return 0.0
         started = time.perf_counter()
         try:
-            self._navigation.settle(self._wait_strategy, self._step_timeout_ms)
+            self._navigation.wait_ready()
         except NavigationFailed as exc:
             raise RunAborted(
-                f"шаг {number}: страница не установилась после перехода: {exc}"
+                f"шаг {number}: страница не загрузилась и не отрисовалась: {exc}"
             ) from exc
-        if self._step_idle_wait_ms > 0:
-            # Покой не достигнут за кап — False гейта, не отказ: шаг завершается
-            # обычным порядком (best-effort, follow-up Q-1); SessionError гейта
-            # проходит насквозь немаскированным (AD-3).
-            self._navigation.wait_network_idle(self._step_idle_wait_ms)
         return time.perf_counter() - started
 
     def _execute_targeted(
@@ -447,7 +477,7 @@ class Replayer:
         поздний кандидат. Исчерпание списка — срыв шага с перечнем проверенных
         кандидатов (AD-8, FR-22), к которому добавляется мгновенный хвост-аудит
         целей (follow-up V-2): счётчик совпадений и видимость каждого кандидата
-        делают класс отказа диагностируемым из отчёта; следом — документ, в
+        делают класс отказа диагностируемым из отчёта; следом — состояние страницы и документ, в
         котором аудит исполнен (регрессия HITL ИФТ 2026-11-25: после полного
         перехода цели отсутствовали, а документ оставался неизвестным). Прочий ActionFailed
         (отказ исполнения вне таймаута готовности) перебор не продолжает и под
@@ -482,10 +512,12 @@ class Replayer:
                 )
                 tried.append(f"{target.kind.value}={target.value!r}")
         if tried:
+            diagnostics = _exhaustion_diagnostics(self._navigation, step.targets)
+            _resolve_debug_log(f"шаг {number}: цели исчерпаны{diagnostics}")
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): цель не найдена; "
                 f"проверены кандидаты: {', '.join(tried)}"
-                f"{_exhaustion_diagnostics(self._navigation, step.targets)}"
+                f"{diagnostics}"
             )
         raise RunAborted(f"шаг {number} ({step.type.value}): цель не найдена (кандидаты не заданы)")
 
@@ -554,10 +586,10 @@ def _targets_note(step: Step) -> str:
     локаторов живых порталов (strict mode violation — дубликаты текста и общие
     классы) в причине виден полный упорядоченный targets[] шага — те же пары
     kind=value, что печатает перебор при исчерпании. Шаги без целей (keypress,
-    scroll, drag, navigate) дополнения не получают.
+    оконный scroll, drag, navigate) дополнения не получают.
     """
 
-    if not step.targets:
+    if not step.targets or isinstance(step.coords, WheelCoords):
         return ""
     listed = ", ".join(f"{target.kind.value}={target.value!r}" for target in step.targets)
     return f"; кандидаты шага: {listed}"
@@ -582,12 +614,23 @@ def _document_note(gateway: NavigationGateway) -> str:
     return url if isinstance(url, str) and url else ""
 
 
+def _page_state_note(gateway: NavigationGateway) -> str:
+    reader = getattr(gateway, "diagnose_page", None)
+    if not callable(reader):
+        return ""
+    try:
+        state: object = reader()
+    except Exception:
+        return ""
+    return state if isinstance(state, str) and state else ""
+
+
 def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target]) -> str:
     """Хвост-аудит исчерпания кандидатов (follow-up V-2): мгновенная диагностика
     каждой цели гейта — счётчик совпадений и видимость без единого ожидания,
     добавленная к reason ПОСЛЕ перечня кандидатов (прецедент суффикса
     _targets_note 2.8). Класс отказа становится видимым из отчёта: «нет в DOM» /
-    «есть, но невидим» / «неоднозначен»; следом — документ, в котором аудит
+    «есть, но невидим» / «неоднозначен»; следом — состояние страницы и документ, в котором аудит
     исполнен (_document_note, утино: у живой сессии URL есть, у подмен нет —
     прежние пины дословны). Отказ диагностики целиком (гейт
     недоступен) или расхождение числа вердиктов — хвост опускается: прежний
@@ -607,8 +650,13 @@ def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target
         f"{target.kind.value}={target.value!r}: {verdict}"
         for target, verdict in zip(targets, verdicts, strict=True)
     )
+    page_state = _page_state_note(gateway)
     document = _document_note(gateway)
-    return f"; диагностика: {listed}" + (f"; документ: {document}" if document else "")
+    return (
+        f"; диагностика: {listed}"
+        + (f"; состояние страницы: {page_state}" if page_state else "")
+        + (f"; документ: {document}" if document else "")
+    )
 
 
 def _measure_s(call: Callable[[], None]) -> float:
@@ -631,9 +679,20 @@ def _require_key(step: Step, number: int) -> str:
     return step.key
 
 
-def _require_point(step: Step, number: int) -> Coords:
-    if not isinstance(step.coords, Coords):  # защита типов после строгой валидации
-        raise RunAborted(f"шаг {number}: scroll без coords {{x, y}}")
+def _scroll_group_duration_ms(steps: Sequence[Step], count: int) -> float | None:
+    duration_ms = 0.0
+    for step in reversed(steps[:count]):
+        if step.type is not StepType.SCROLL:
+            break
+        if step.duration_ms is None:
+            return None
+        duration_ms += step.duration_ms
+    return duration_ms
+
+
+def _require_scroll_coords(step: Step, number: int) -> Coords | WheelCoords:
+    if not isinstance(step.coords, (Coords, WheelCoords)):
+        raise RunAborted(f"шаг {number}: scroll без coords {{x, y}} или {{events}}")
     return step.coords
 
 
