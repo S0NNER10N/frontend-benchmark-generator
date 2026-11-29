@@ -53,7 +53,14 @@ from fbg.core.reporting.render import (
 from fbg.diaglog import close_diag_log, diag_log, open_diag_log
 from fbg.models.errors import ContractValidationError
 from fbg.models.report import EnvProfile, Outcome
-from fbg.models.scenario import Step, TargetKind, Viewport, parse_scenario, serialize_scenario
+from fbg.models.scenario import (
+    Step,
+    Target,
+    TargetKind,
+    Viewport,
+    parse_scenario,
+    serialize_scenario,
+)
 from fbg.platform.injection import InjectionMode
 from fbg.platform.session import DEFAULT_IGNORE_HTTPS_ERRORS, BrowserSession, SessionError
 
@@ -74,6 +81,8 @@ _RECORD_POLL_INTERVAL_S: Final[float] = 0.02
 _READY_TRIGGER_FACTS: Final[frozenset[str]] = frozenset(
     {
         "click",
+        "dblclick",
+        "dialog_result",
         "field_focus",
         "field_input",
         "field_end",
@@ -105,8 +114,8 @@ def _record_journal_lines(
     Нативный диалог (с методом alert/confirm/prompt из факта), скачивание и
     вторая вкладка наблюдаются при записи как факты без URL и значений (NFR-6);
     SPA-переходы без записанного действия-владельца счётчиком даёт сборщик
-    (orphan_spa из collect_result). Всё это шагов не создаёт — сводка живёт
-    только в журнале записи при stop.
+    (orphan_spa из collect_result). Открытие диалога журналируется, а его исход
+    уже представлен шагом dialog; скачивание и вкладка шагов не создают.
     """
 
     dialogs: list[str] = []
@@ -128,7 +137,7 @@ def _record_journal_lines(
     if dialogs:
         lines.append(
             f"Журнал записи: нативных диалогов {len(dialogs)} "
-            f"({', '.join(dialogs)}) — закрыты dismiss, шагов не создают."
+            f"({', '.join(dialogs)}) — ответы пользователя записаны шагами dialog."
         )
     if downloads:
         lines.append(f"Журнал записи: скачиваний файлов {downloads} — шагов не создают.")
@@ -190,7 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "run",
         help="открыть портал, дождаться подтверждения входа, прогнать сценарий",
     )
-    run.add_argument("scenario", type=Path, help="JSON-файл сценария схемы v1")
+    run.add_argument("scenario", type=Path, help="JSON-файл сценария схемы v1–v6")
     run.add_argument(
         "--repeat",
         type=_positive_int,
@@ -218,7 +227,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "record",
         help="записать сценарий живыми действиями в открытом окне портала",
     )
-    record.add_argument("output", type=Path, help="путь сохранения JSON-сценария схемы v1")
+    record.add_argument("output", type=Path, help="путь сохранения JSON-сценария схемы v6")
     record.add_argument(
         "--config",
         type=Path,
@@ -461,6 +470,7 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
     _echo(f"Команды записи: {_RECORD_COMMANDS}.")
     start_path: str | None = None
     steps: list[Step] = []
+    editor_targets: dict[str, tuple[Target, ...]] = {}
     recording = False
     unsaved = False  # есть шаги, не попавшие в файл после последнего save
     segment_index = 0
@@ -517,15 +527,15 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                 pending_facts.clear()
                 result = collect_result(facts, stream_from_open=False)
                 steps.extend(result.steps)
+                editor_targets.update(result.editor_targets)
                 if result.steps:
                     unsaved = True
                 _echo(
                     f"Запись остановлена: добавлено шагов {len(result.steps)}, "
                     f"всего {len(steps)}."
                 )
-                # Журнал записи: диагностические события (диалог/скачивание/
-                # вкладка) и SPA без действия-владельца (orphan_spa от сборщика)
-                # шагов не создают — видны только здесь, в stdout цикла.
+                # Журнал записи: открытие диалога, скачивание/вкладка и SPA без
+                # действия-владельца; исход диалога уже записан шагом dialog.
                 for line in _record_journal_lines(facts, result.orphan_spa):
                     _echo(line)
                 single_text = _single_text_targets_note(result.steps)
@@ -552,7 +562,12 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                 if start_path is None:  # недостижимо: шаги появляются только после start
                     _echo("Нет пути начала записи: файл не создан.")
                     continue
-                scenario = build_scenario(start_path, _RECORD_VIEWPORT, steps)
+                scenario = build_scenario(
+                    start_path,
+                    _RECORD_VIEWPORT,
+                    steps,
+                    editor_targets=editor_targets,
+                )
                 output.write_text(serialize_scenario(scenario), encoding="utf-8")
                 unsaved = False
                 _echo(f"Сценарий сохранён: {output} (шагов: {len(steps)}).")

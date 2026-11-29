@@ -5,10 +5,10 @@ login_confirmed; операции прогона до login_confirmed откло
 (SessionError — инфраструктурный отказ до старта замера, к AD-8 не относится).
 Поток фактов записи накапливает consume_record_facts (AD-4). Загрузка и
 стабильная отрисовка страницы проверяются единым барьером PageReadiness. При
-смонтированном RECORD сессия подписана и на события страницы вне биндинга —
-нативные диалоги (dismiss), скачивания и новые страницы контекста (закрытие
-лишней вкладки): диагностические факты без URL и значений идут в тот же поток
-записи (OQ-3, R8).
+смонтированном RECORD сессия оставляет нативные диалоги пользователю и читает
+CDP-исход accept/dismiss; скачивания и новые страницы остаются диагностикой.
+При replay ответ вооружается заранее; неожиданный диалог срывает прогон без
+accept/dismiss и закрывает страницу, чтобы Playwright не завис.
 Таксономия отказов исполнения прогона (подклассы SessionError): NavigationFailed —
 срыв навигации на странице, TargetNotFound — не найденная за отведённое время цель
 действия, ActionFailed — отказ страницы/браузера исполнить операцию прогона
@@ -36,7 +36,14 @@ from playwright.sync_api import Browser, BrowserContext, Playwright, sync_playwr
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from fbg.diaglog import diag_log
-from fbg.models.scenario import Target, TargetKind, Viewport, WheelEvent
+from fbg.models.scenario import (
+    Target,
+    TargetKind,
+    ValueChange,
+    Viewport,
+    WheelEvent,
+    select_history_value,
+)
 from fbg.platform.injection import (
     DEFAULT_CSS_PATH_MAX_CHARS,
     DEFAULT_CSS_PATH_MAX_DEPTH,
@@ -55,13 +62,15 @@ DEFAULT_IGNORE_HTTPS_ERRORS: Final[bool] = False
 
 _RECORD_BARRIER_MAX_ATTEMPTS: Final[int] = 5
 _RECORD_BARRIER_RETRY_DELAY_S: Final[float] = 0.05
+_DIALOG_POLL_INTERVAL_S: Final[float] = 0.01
 _NAVIGATION_CONTEXT_DESTROYED: Final[str] = "execution context was destroyed"
 _NAVIGATION_INTERRUPTED: Final[str] = "is interrupted by another navigation"
 _NAVIGATION_MAX_ATTEMPTS: Final[int] = 3
 _NAVIGATION_TIMEOUT_MS: Final[float] = float(PAGE_READY_TIMEOUT_MS)
 _VOLATILE_FIELD_CLASSES_RE: Final[re.Pattern[str]] = re.compile(
-    r"\.v-field--(?:active|dirty|focused)(?![\w-])"
+    r"\.(?:v-field--(?:active|dirty|focused)|cell_(?:selected|active))(?![\w-])"
 )
+_NO_RETRY_RESULT: Final[object] = object()
 
 
 def _resolve_debug_log(message: str) -> None:
@@ -195,6 +204,10 @@ class ElementFace(Protocol):
         """Клик по элементу; ожидание готовности элемента Playwright (R7)."""
         ...
 
+    def dblclick(self, *, timeout: float) -> None:
+        """Физический двойной клик по элементу с автоожиданием."""
+        ...
+
     def hover(self, *, timeout: float) -> None:
         """Наведение курсора; ожидание готовности элемента Playwright."""
         ...
@@ -211,6 +224,10 @@ class ElementFace(Protocol):
         self, script: str, arg: object = None, *, timeout: float | None = None
     ) -> object:
         """Вычисление JS на найденном элементе с таймаутом ожидания."""
+        ...
+
+    def locator(self, selector: str) -> ElementFace:
+        """Относительный локатор для связанного видимого control."""
         ...
 
     def count(self) -> int:
@@ -276,6 +293,16 @@ class MouseFace(Protocol):
         ...
 
 
+class CdpFace(Protocol):
+    """Узкая CDP-грань записи исходов нативных диалогов Chromium."""
+
+    def on(self, event: str, f: Callable[..., None]) -> None:
+        ...
+
+    def send(self, method: str, params: dict[str, object] | None = None) -> object:
+        ...
+
+
 class PortalContext(Protocol):
     """Минимальная грань контекста страницы (playwright BrowserContext):
     подписка на события уровня контекста — новые страницы, открытые кем угодно
@@ -283,6 +310,10 @@ class PortalContext(Protocol):
 
     def on(self, event: str, f: Callable[..., None]) -> None:
         """Подписка на событие контекста ('page'); объект передаётся обработчику."""
+        ...
+
+    def new_cdp_session(self, page: PortalPage) -> CdpFace:
+        """CDP-канал страницы для Page.javascriptDialogClosed."""
         ...
 
 
@@ -361,13 +392,26 @@ class NavigationGateway(Protocol):
         """Переход и ожидание полной готовности страницы."""
         ...
 
-    def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
+    def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+    ) -> None:
         """Клик по первому доступному кандидату; до подтверждения входа отклоняется гейтом.
 
         hint (follow-up V-3) — записанная позиционная css-цепочка шага
         («тег[:nth-child(k)] > …»): подсказка структурного уточнения при кратных
         видимых клонах кандидата; None — у шага цепочного css-кандидата нет.
         """
+        ...
+
+    def double_click(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> None:
+        """Двойной клик по цели с обычными fallback и готовностью элемента."""
         ...
 
     def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
@@ -377,11 +421,23 @@ class NavigationGateway(Protocol):
         ...
 
     def enter_text(
-        self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
-    ) -> None:
-        """Коалесцированный ввод value в цель (замаскированный маркер вводится дословно).
-        hint — структурный якорь шага (follow-up V-3), как у click.
-        """
+        self,
+        target: Target,
+        value: str,
+        timeout_ms: int,
+        *,
+        before_value: str | None = None,
+        editor_history: Sequence[ValueChange] | None = None,
+        editor_cursor: int | None = None,
+        hint: str | None = None,
+    ) -> int | None:
+        """Ввод value/before_value или обратного перехода истории редактора."""
+        ...
+
+    def read_value(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> str | None:
+        """Текущее значение редактора через уже разрешённую цель."""
         ...
 
     def select_option(
@@ -452,6 +508,14 @@ class NavigationGateway(Protocol):
         """Ожидание загрузки ресурсов и стабильной отрисовки текущей страницы."""
         ...
 
+    def arm_dialog(self, accept: bool, value: str | None) -> None:
+        """Вооружает единственный ответ до действия-триггера диалога."""
+        ...
+
+    def consume_dialog_response(self, timeout_ms: int) -> None:
+        """Ждёт фактический диалог в пределах step timeout."""
+        ...
+
 
 class BrowserSession:
     """Живая видимая сессия Chromium вокруг системного Google Chrome.
@@ -484,6 +548,10 @@ class BrowserSession:
         #: факты диалога/скачивания/вкладки) в порядке прибытия; наполняется
         #: только при смонтированном RECORD, слив — consume_record_facts.
         self._record_facts: list[dict[str, object]] = []
+        self._record_cdp: CdpFace | None = None
+        self._dialog_response: tuple[bool, str | None] | None = None
+        self._dialog_consumed = False
+        self._dialog_error: str | None = None
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -553,18 +621,12 @@ class BrowserSession:
             )
             self._injection = injection
             self._injection_mode = injection_mode
+            page.on("dialog", self._on_dialog)
             if injection_mode is InjectionMode.RECORD:
-                # Диагностические слушатели записи (OQ-3, R8): страница,
-                # заблокированная модальным диалогом, не исполняет JS и биндинг
-                # инъекции такие события не доставит — детекция возможна только
-                # Python-стороной. Факты без URL и значений идут в общий поток
-                # записи; диалог закрывается dismiss (прежнее авто-поведение
-                # окна без записи), лишняя вкладка закрывается немедленно
-                # (инвариант одной живой сессии, AD-3), скачивание не
-                # блокируется и не отменяется. Подписка на новые страницы —
-                # уровнем контекста: popup самой страницы их не накрывает
-                # (вкладку может открыть пользователь headed-окна).
-                page.on("dialog", self._on_record_dialog)
+                cdp = page.context.new_cdp_session(page)
+                cdp.send("Page.enable")
+                cdp.on("Page.javascriptDialogClosed", self._on_record_dialog_closed)
+                self._record_cdp = cdp
                 page.on("download", self._on_record_download)
                 page.context.on("page", self._on_record_page)
         try:
@@ -596,6 +658,8 @@ class BrowserSession:
             try:
                 page.goto(url, wait_until="commit", timeout=_NAVIGATION_TIMEOUT_MS)
             except Exception as exc:
+                if self._dialog_error is not None:
+                    raise ActionFailed(self._dialog_error) from exc
                 interrupted = _NAVIGATION_INTERRUPTED in str(exc).lower()
                 if not interrupted or attempt == _NAVIGATION_MAX_ATTEMPTS - 1:
                     raise NavigationFailed(f"переход на {url} не удался: {exc}") from exc
@@ -610,15 +674,35 @@ class BrowserSession:
                 self.wait_ready()
                 return
 
-    def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
-        """Клик по цели с автоожиданием готовности (реализация NavigationGateway);
-        hint — структурный якорь шага для уточнения кратных видимых клонов (V-3)."""
+    def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+    ) -> None:
+        """Клик по цели; choice ограничивает вариант записанным popup-контейнером."""
 
         self._element_action(
             target,
             timeout_ms,
-            lambda face: face.click(timeout=float(timeout_ms)),
+            lambda face, action_timeout: face.click(timeout=action_timeout),
             hint=hint,
+            choice_option=choice,
+        )
+
+    def double_click(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> None:
+        """Двойной клик по ячейке, даже если её псевдоэлемент закрывает textarea."""
+
+        self._element_action(
+            target,
+            timeout_ms,
+            lambda face, action_timeout: face.dblclick(timeout=action_timeout),
+            hint=hint,
+            editable_cell=True,
         )
 
     def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
@@ -627,22 +711,67 @@ class BrowserSession:
         self._element_action(
             target,
             timeout_ms,
-            lambda face: face.hover(timeout=float(timeout_ms)),
+            lambda face, action_timeout: face.hover(timeout=action_timeout),
             hint=hint,
         )
 
     def enter_text(
-        self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
-    ) -> None:
-        """Коалесцированный ввод в цель; MASKED_VALUE вводится дословно (NFR-6);
-        hint — якорь шага (V-3)."""
+        self,
+        target: Target,
+        value: str,
+        timeout_ms: int,
+        *,
+        before_value: str | None = None,
+        editor_history: Sequence[ValueChange] | None = None,
+        editor_cursor: int | None = None,
+        hint: str | None = None,
+    ) -> int | None:
+        """Ввод значения с сохранением позиции обратной истории редактора."""
 
-        self._element_action(
+        def _fill(face: ElementFace, action_timeout: float) -> int | None:
+            cell = _covered_editable_cell(face)
+            if cell is not face:
+                cell.dblclick(timeout=action_timeout)
+            selected = value
+            next_cursor: int | None = None
+            if editor_history is not None or before_value is not None:
+                current = face.evaluate(
+                    """(element) => {
+                        if (element instanceof HTMLInputElement ||
+                            element instanceof HTMLTextAreaElement ||
+                            element instanceof HTMLSelectElement) return element.value;
+                        return element.isContentEditable ? element.innerText : null;
+                    }""",
+                    timeout=action_timeout,
+                )
+                if editor_history is not None:
+                    selected, next_cursor = select_history_value(
+                        editor_history,
+                        current if isinstance(current, str) else None,
+                        editor_cursor,
+                    )
+                elif current == value and before_value is not None:
+                    selected = before_value
+            face.fill(selected, timeout=action_timeout)
+            return next_cursor
+
+        result = self._element_action(target, timeout_ms, _fill, hint=hint)
+        return cast("int | None", result)
+
+    def read_value(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> str | None:
+        """Читает значение resolved-контрола или подпись выбранной radio-группы."""
+
+        result = self._element_action(
             target,
             timeout_ms,
-            lambda face: face.fill(value, timeout=float(timeout_ms)),
+            lambda face, action_timeout: face.evaluate(
+                _CHOICE_VALUE_JS, timeout=action_timeout
+            ),
             hint=hint,
         )
+        return result if isinstance(result, str) else None
 
     def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
@@ -652,7 +781,7 @@ class BrowserSession:
         self._element_action(
             target,
             timeout_ms,
-            lambda face: face.select_option(value, timeout=float(timeout_ms)),
+            lambda face, action_timeout: face.select_option(value, timeout=action_timeout),
             hint=hint,
         )
 
@@ -683,11 +812,11 @@ class BrowserSession:
     ) -> None:
         """Прокрутка элемента к записанным горизонтальному и вертикальному смещениям."""
 
-        def _scroll(face: ElementFace) -> None:
+        def _scroll(face: ElementFace, action_timeout: float) -> None:
             face.evaluate(
                 "(element, [x, y]) => { element.scrollLeft = x; element.scrollTop = y; }",
                 [x, y],
-                timeout=float(timeout_ms),
+                timeout=action_timeout,
             )
 
         self._element_action(target, timeout_ms, _scroll, hint=hint)
@@ -797,16 +926,60 @@ class BrowserSession:
             f"перенос ({from_x}, {from_y}) → ({to_x}, {to_y}) не удался",
         )
 
+    def arm_dialog(self, accept: bool, value: str | None) -> None:
+        """Вооружает ответ до trigger; неожиданные диалоги не разрешает."""
+
+        self._require_run_state()
+        self._raise_dialog_error()
+        if self._dialog_response is not None:
+            raise ActionFailed("ответ нативному диалогу уже вооружён")
+        self._dialog_response = (accept, value)
+        self._dialog_consumed = False
+
+    def consume_dialog_response(self, timeout_ms: int) -> None:
+        """Ждёт асинхронный диалог до configured step timeout."""
+
+        page = self._require_run_state()
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        try:
+            self._raise_dialog_error()
+            if self._dialog_response is None:
+                raise ActionFailed("ответ нативному диалогу не был вооружён")
+            while not self._dialog_consumed:
+                self._raise_dialog_error()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ActionFailed(
+                        f"ожидаемый нативный диалог не открылся за {timeout_ms} мс"
+                    )
+                try:
+                    page.evaluate("() => 0")
+                except Exception as exc:
+                    if self._dialog_error is not None:
+                        raise ActionFailed(self._dialog_error) from exc
+                    raise ActionFailed(f"ожидание нативного диалога не удалось: {exc}") from exc
+                self._raise_dialog_error()
+                if not self._dialog_consumed:
+                    time.sleep(min(_DIALOG_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+            self._dialog_error = None
+        finally:
+            self._dialog_response = None
+            self._dialog_consumed = False
+
     def wait_ready(self) -> None:
         """Ждёт загрузки ресурсов и стабильной отрисовки текущей страницы."""
 
         self._require_run_state()
+        self._raise_dialog_error()
         if self._readiness is None:
             return
         try:
             self._readiness.wait()
         except ReadinessFailed as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
             raise NavigationFailed(str(exc)) from exc
+        self._raise_dialog_error()
 
     def record_timestamp(self) -> int:
         """Абсолютная метка timeOrigin + performance.now для action-to-ready замера."""
@@ -906,29 +1079,87 @@ class BrowserSession:
             self._playwright = None
         self._context = None
         self._page = None
+        self._record_cdp = None
+        self._dialog_response = None
+        self._dialog_consumed = False
+
+    def _on_dialog(self, *payload: object) -> None:
+        if self._injection_mode is InjectionMode.RECORD:
+            self._on_record_dialog(*payload)
+        else:
+            self._on_replay_dialog(*payload)
 
     def _on_record_dialog(self, *payload: object) -> None:
-        """Слушатель нативных диалогов при записи (page.on('dialog'), OQ-3, R8).
-
-        Пока модальный диалог открыт, JS страницы не исполняется и биндинг
-        инъекции событие не доставит — детекция возможна только Python-стороной.
-        Диагностический факт {type: 'dialog', method} без текста и значений
-        идёт в общий поток записи; сам диалог закрывается dismiss — прежнее
-        авто-поведение окна без записи сохраняется (без слушателя Playwright
-        гасит диалоги автоматически). Отказ dismiss гасится: диагностический
-        путь не должен ломать запись.
-        """
+        """Оставляет диалог пользователю и фиксирует границу action-to-ready."""
 
         dialog = payload[-1] if payload else None
         raw_method = getattr(dialog, "type", "unknown")
         method = raw_method if isinstance(raw_method, str) and raw_method else "unknown"
+        opened_t = round(time.time() * 1000)
         self._record_facts.append({"type": "dialog", "method": method})
-        dismiss = getattr(dialog, "dismiss", None)
-        if callable(dismiss):
-            try:
+        self._record_facts.append({"type": "ready", "t": opened_t})
+
+    def _on_record_dialog_closed(self, *payload: object) -> None:
+        """Читает только исход Page.javascriptDialogClosed, не текст диалога."""
+
+        raw = payload[-1] if payload else None
+        if not isinstance(raw, dict):
+            return
+        accepted = raw.get("result")
+        if type(accepted) is not bool:
+            return
+        fact: dict[str, object] = {
+            "type": "dialog_result",
+            "accepted": accepted,
+            "t": round(time.time() * 1000),
+        }
+        user_input = raw.get("userInput")
+        if isinstance(user_input, str):
+            fact["value"] = user_input
+        self._record_facts.append(fact)
+
+    def _on_replay_dialog(self, *payload: object) -> None:
+        """Применяет только предварительно вооружённый ответ."""
+
+        if self._state is not SessionState.LOGIN_CONFIRMED:
+            return
+        response = self._dialog_response
+        if response is None or self._dialog_consumed:
+            self._dialog_error = "неожиданный нативный диалог: ответ не вооружён"
+            self._close_page_for_dialog_error()
+            return
+        accept, value = response
+        self._dialog_consumed = True
+        dialog = payload[-1] if payload else None
+        try:
+            if accept:
+                accept_dialog = getattr(dialog, "accept", None)
+                if not callable(accept_dialog):
+                    raise RuntimeError("dialog.accept unavailable")
+                if value is None:
+                    accept_dialog()
+                else:
+                    accept_dialog(prompt_text=value)
+            else:
+                dismiss = getattr(dialog, "dismiss", None)
+                if not callable(dismiss):
+                    raise RuntimeError("dialog.dismiss unavailable")
                 dismiss()
+        except Exception:
+            self._dialog_error = "не удалось применить вооружённый ответ нативному диалогу"
+            self._close_page_for_dialog_error()
+
+    def _close_page_for_dialog_error(self) -> None:
+        close = getattr(self._page, "close", None)
+        if callable(close):
+            try:
+                close()
             except Exception:
-                pass  # диалог мог быть закрыт тем временем — авто-поведение сохранилось
+                pass
+
+    def _raise_dialog_error(self) -> None:
+        if self._dialog_error is not None:
+            raise ActionFailed(self._dialog_error)
 
     def _on_record_download(self, *payload: object) -> None:
         """Слушатель скачиваний при записи (page.on('download'), OQ-3, R8).
@@ -1050,10 +1281,12 @@ class BrowserSession:
         self,
         target: Target,
         timeout_ms: int,
-        operation: Callable[[ElementFace], None],
+        operation: Callable[[ElementFace, float], object],
         *,
         hint: str | None = None,
-    ) -> None:
+        editable_cell: bool = False,
+        choice_option: bool = False,
+    ) -> object:
         """Действие над целью с автоожиданием готовности Playwright (R7).
 
         Перед операцией — дизамбигуация кандидата (follow-up V-2, расширена
@@ -1093,36 +1326,88 @@ class BrowserSession:
                 else "нет"
             )
         )
-        face = _resolve_single_visible(
-            _locator_for(page, target),
-            anchor,
-            semantic=target.kind is not TargetKind.CSS,
-        )
-        if target.kind is TargetKind.LABEL and _label_owner_is_container(face):
-            # Контейнерная aria-label (nav «Меню», диалог) описывает область, а
-            # не кликнутый узел: клик по контейнеру попадает в его центр —
-            # произвольный потомок, состояние страницы уходит от записи
-            # (регрессия HITL IFT 2026-11-25). Кандидат уступает css и
-            # структурному пути штатным перебором targets[].
-            _resolve_debug_log(
-                f"цель {target.kind.value}={target.value!r}: "
-                "метка контейнера (не управляющий узел) → TargetNotFound"
-            )
-            raise TargetNotFound(
-                f"цель label={target.value!r}: метка принадлежит контейнеру, "
-                "действие над ним не исполняется"
-            )
+        candidate = _locator_for(page, target)
         try:
-            operation(face)
-        except PlaywrightTimeoutError as exc:
+            exact_fallback_available = (
+                anchor is not None
+                and hint is not None
+                and candidate.count() == 0
+                and page.locator(hint).count() > 0
+            )
+        except Exception:
+            exact_fallback_available = False
+        if exact_fallback_available:
             _resolve_debug_log(
-                f"цель {target.kind.value}={target.value!r}: TargetNotFound (таймаут)"
+                f"цель {target.kind.value}={target.value!r}: отсутствует, "
+                "точный css-path доступен → немедленный fallback"
             )
             raise TargetNotFound(
+                f"цель {target.kind.value}={target.value!r} отсутствует; "
+                "доступен точный css-path"
+            )
+        scoped_choice = (
+            _choice_in_recorded_popup(candidate, anchor)
+            if choice_option
+            and anchor is not None
+            and target.kind in {TargetKind.TEXT, TargetKind.LABEL}
+            else None
+        )
+        face = (
+            scoped_choice
+            if scoped_choice is not None
+            else _resolve_single_visible(
+                candidate,
+                anchor,
+                semantic=target.kind is not TargetKind.CSS,
+                allow_first_semantic=target.kind is not TargetKind.LABEL,
+            )
+        )
+        face = _visible_choice_control(page, face, anchor)
+        if editable_cell:
+            face = _covered_editable_cell(face)
+        if target.kind is TargetKind.LABEL and _label_owner_is_container(face):
+            if _label_contains_choice(face):
+                face = _resolve_single_visible(
+                    page.get_by_text(target.value), anchor, semantic=True
+                )
+                _resolve_debug_log(
+                    f"цель label={target.value!r}: используется видимый текст choice control"
+                )
+            else:
+                # Контейнерная aria-label без choice control по-прежнему не исполняется.
+                _resolve_debug_log(
+                    f"цель {target.kind.value}={target.value!r}: "
+                    "метка контейнера (не управляющий узел) → TargetNotFound"
+                )
+                raise TargetNotFound(
+                    f"цель label={target.value!r}: метка принадлежит контейнеру, "
+                    "действие над ним не исполняется"
+                )
+        try:
+            result = operation(face, float(timeout_ms))
+        except PlaywrightTimeoutError as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
+            if target.kind is not TargetKind.CSS:
+                retried = _retry_visible_clones(candidate, operation)
+                if retried is not _NO_RETRY_RESULT:
+                    self._raise_dialog_error()
+                    return retried
+            details = _timeout_details(face, exc)
+            message = (
                 f"цель {target.kind.value}={target.value!r} не найдена "
                 f"за {timeout_ms} мс (FR-22)"
-            ) from exc
+            )
+            if details:
+                message += f"; состояние: {details}"
+            _resolve_debug_log(
+                f"цель {target.kind.value}={target.value!r}: TargetNotFound (таймаут)"
+                + (f"; {details}" if details else "")
+            )
+            raise TargetNotFound(message) from exc
         except Exception as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
             message = (
                 f"действие над целью {target.kind.value}={target.value!r} "
                 f"не удалось: {exc}"
@@ -1132,6 +1417,8 @@ class BrowserSession:
                 raise StrictAmbiguity(message) from exc
             _resolve_debug_log(f"цель {target.kind.value}={target.value!r}: ActionFailed: {exc}")
             raise ActionFailed(message) from exc
+        self._raise_dialog_error()
+        return result
 
     def _page_action(self, operation: Callable[[PortalPage], None], message: str) -> None:
         """Page-уровневая операция прогона: гейт и таксономия отказов (AD-3/AD-8).
@@ -1144,7 +1431,12 @@ class BrowserSession:
         page = self._require_run_state()
         try:
             operation(page)
+            self._raise_dialog_error()
+        except ActionFailed:
+            raise
         except Exception as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
             raise ActionFailed(f"{message}: {exc}") from exc
 
     def _require_page(self) -> PortalPage:
@@ -1253,6 +1545,7 @@ _CHAIN_ANCESTRY_JS: Final[str] = """(el) => {
 #: is_visible(), здоровый DOM резолвится за миллисекунды; отказ по окну течёт
 #: прежним best-effort (None — клон без цепи).
 _CHAIN_EVAL_TIMEOUT_MS: Final[int] = 250
+_VISIBLE_CLONE_RETRY_TIMEOUT_MS: Final[float] = 500.0
 
 #: Мгновенная проверка «label-цель указывает на контейнер, а не на
 #: управляющий узел» (регрессия HITL IFT 2026-11-25): контейнерная aria-label
@@ -1389,6 +1682,199 @@ def _label_owner_is_container(face: ElementFace) -> bool:
     return raw is True
 
 
+_COVERED_EDITABLE_CELL_JS: Final[str] = """(element) => {
+    // fbg-covered-editable-cell
+    if (!element.getClientRects().length) return false;
+    const rect = element.getBoundingClientRect();
+    const cover = document.elementFromPoint(
+        rect.left + rect.width / 2, rect.top + rect.height / 2
+    );
+    if (!cover || cover === element || element.contains(cover)) return false;
+    const cell = cover.closest('.cell_editable');
+    return cell !== null && cell !== element && cell.contains(element);
+}"""
+
+
+def _covered_editable_cell(face: ElementFace) -> ElementFace:
+    try:
+        covered = face.evaluate(_COVERED_EDITABLE_CELL_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+    except Exception:
+        return face
+    if covered is not True:
+        return face
+    cell = face.locator(
+        "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), "
+        "' cell_editable ')][1]"
+    )
+    _resolve_debug_log("textarea закрыт псевдоэлементом → двойной клик по родителю cell_editable")
+    return cell
+
+
+_CHOICE_VALUE_JS: Final[str] = """(element) => {
+    // fbg-choice-value
+    const clean = value => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim();
+    const labelText = control => {
+        const labels = control.labels ? Array.from(control.labels) : [];
+        for (const label of labels) {
+            const text = clean(label.textContent);
+            if (text) return text;
+        }
+        return null;
+    };
+    if (element.matches && element.matches('.cell_editable')) {
+        const selected = Array.from(element.querySelectorAll('input[type="radio"]')).find(
+            input => input.checked
+        );
+        if (selected) return labelText(selected);
+        const checkboxes = Array.from(element.querySelectorAll('input[type="checkbox"]'));
+        if (checkboxes.length === 1) return String(checkboxes[0].checked);
+        return clean(element.innerText || element.textContent);
+    }
+    const label = element.closest ? element.closest('label') : null;
+    const control = label && label.control ? label.control : element;
+    if (control instanceof HTMLInputElement && control.type === 'radio') {
+        const root = control.form || document;
+        const selected = Array.from(root.querySelectorAll('input[type="radio"]')).find(
+            input => input.name === control.name && input.checked
+        );
+        return selected ? labelText(selected) : null;
+    }
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+        return String(control.checked);
+    }
+    if (control instanceof HTMLOptionElement) {
+        return control.selected ? clean(control.textContent) : null;
+    }
+    const role = control.getAttribute && control.getAttribute('role');
+    if (role === 'option' || role === 'menuitemradio' || role === 'menuitemcheckbox') {
+        if (control.hasAttribute('aria-checked')) {
+            return String(control.getAttribute('aria-checked') === 'true');
+        }
+        return control.getAttribute('aria-selected') === 'true'
+            ? clean(control.textContent) : null;
+    }
+    if (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement ||
+        control instanceof HTMLSelectElement) return control.value;
+    return control.isContentEditable ? clean(control.innerText) : null;
+}"""
+
+
+_HIDDEN_CHOICE_JS: Final[str] = """(element) => {
+    if (!(element instanceof HTMLInputElement) ||
+        (element.type !== 'radio' && element.type !== 'checkbox')) return null;
+    if (element.getClientRects().length > 0 &&
+        element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return null;
+    const labels = element.labels ? Array.from(element.labels) : [];
+    if (labels.length === 0) return null;
+    return {
+        for_id: element.id ? CSS.escape(element.id) : '',
+        nested: labels.some(label => label.contains(element)),
+    };
+}"""
+
+
+def _visible_choice_control(
+    page: PortalPage, face: ElementFace, anchor: tuple[_ChainSegment, ...] | None
+) -> ElementFace:
+    try:
+        raw = face.evaluate(_HIDDEN_CHOICE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+    except Exception:
+        return face
+    if not isinstance(raw, dict):
+        return face
+    for_id = raw.get("for_id")
+    nested = raw.get("nested")
+    if isinstance(for_id, str) and for_id:
+        label = page.locator(f'label[for="{for_id}"]')
+    elif nested is True:
+        label = face.locator("xpath=ancestor::label[1]")
+    else:
+        return face
+    return _resolve_single_visible(label, anchor, semantic=True)
+
+
+def _label_contains_choice(face: ElementFace) -> bool:
+    try:
+        raw = face.evaluate(
+            """(element) => Boolean(element.querySelector(
+                'input[type="radio"], input[type="checkbox"]'
+            ))""",
+            timeout=_CHAIN_EVAL_TIMEOUT_MS,
+        )
+    except Exception:
+        return False
+    return raw is True
+
+
+_TIMEOUT_STATE_JS: Final[str] = """(element) => {
+    const rect = element.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const cover = document.elementFromPoint(x, y);
+    const describe = node => node ? node.tagName.toLowerCase() +
+        (node.id ? '#' + node.id : '') +
+        (typeof node.className === 'string' && node.className ? '.' + node.className.trim().replace(/\\s+/g, '.') : '') : '';
+    const style = getComputedStyle(element);
+    return {
+        tag: element.tagName.toLowerCase(),
+        visible: element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}),
+        disabled: 'disabled' in element ? element.disabled : null,
+        readonly: 'readOnly' in element ? element.readOnly : null,
+        pointer_events: style.pointerEvents,
+        rect: [rect.x, rect.y, rect.width, rect.height].map(Math.round),
+        cover: describe(cover),
+    };
+}"""
+
+
+def _timeout_details(face: ElementFace, exc: Exception) -> str:
+    try:
+        raw = face.evaluate(_TIMEOUT_STATE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+    except Exception:
+        raw = None
+    markers = [
+        marker
+        for marker in (
+            "element is disabled",
+            "element is not visible",
+            "element intercepts pointer events",
+            "element is not stable",
+        )
+        if marker in str(exc).lower()
+    ]
+    if not isinstance(raw, dict) and not markers:
+        return ""
+    return json.dumps(
+        {"state": raw if isinstance(raw, dict) else None, "error": markers},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def _retry_visible_clones(
+    candidate: ElementFace,
+    operation: Callable[[ElementFace, float], object],
+) -> object:
+    try:
+        total = candidate.count()
+    except Exception:
+        return _NO_RETRY_RESULT
+    if total <= 1:
+        return _NO_RETRY_RESULT
+    for index in range(total):
+        clone = candidate.nth(index)
+        try:
+            if not clone.is_visible():
+                continue
+            _resolve_debug_log(f"повтор видимого семантического кандидата → nth({index})")
+            return operation(clone, _VISIBLE_CLONE_RETRY_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            continue
+        except Exception as exc:
+            raise ActionFailed(f"повтор семантического кандидата не удался: {exc}") from exc
+    return _NO_RETRY_RESULT
+
+
 def _common_suffix_depth(
     anchor: Sequence[_ChainSegment], chain: Sequence[str]
 ) -> int:
@@ -1469,11 +1955,54 @@ def _select_structural_clone(
     return winners[0]
 
 
+def _choice_in_recorded_popup(
+    face: ElementFace, anchor: tuple[_ChainSegment, ...]
+) -> ElementFace | None:
+    """Выбирает текстовый вариант только внутри записанного popup-контейнера."""
+
+    segments = anchor[:-1] if anchor[-1][0] in {"body", "html"} else anchor
+    offset = 2 if len(segments) > 1 and segments[1][0] == "label" else 1
+    if len(segments) <= offset:
+        return None
+    container = segments[offset:]
+    try:
+        visible = [index for index in range(face.count()) if face.nth(index).is_visible()]
+    except Exception:
+        return None
+    matches: list[int] = []
+    for index in visible:
+        chain = _read_element_chain(face.nth(index))
+        if chain is None or len(chain) < len(segments):
+            continue
+        matched = True
+        for anchor_segment, chain_raw in zip(container, chain[offset:], strict=False):
+            chain_segment = _parse_chain_segment(chain_raw)
+            if chain_segment is None:
+                matched = False
+                break
+            anchor_tag, anchor_index = anchor_segment
+            chain_tag, chain_index = chain_segment
+            if anchor_tag != chain_tag or (
+                anchor_index is not None
+                and chain_index is not None
+                and anchor_index != chain_index
+            ):
+                matched = False
+                break
+        if matched:
+            matches.append(index)
+    if not matches:
+        return None
+    _resolve_debug_log(f"choice в записанном popup → nth({matches[0]})")
+    return face.nth(matches[0])
+
+
 def _resolve_single_visible(
     face: ElementFace,
     anchor: tuple[_ChainSegment, ...] | None,
     *,
     semantic: bool = True,
+    allow_first_semantic: bool = True,
 ) -> ElementFace:
     """Дизамбигуация кандидата: лестница видимости и структурного уточнения
     (follow-up V-2, расширена follow-up V-3, родокандидатная fallback —
@@ -1486,7 +2015,8 @@ def _resolve_single_visible(
     при глубине >= 2); без ясного победителя (ничья, мелкий лучший, якоря нет,
     цепи недоступны): ВСЕ совпадения видимы — семантическому кандидату (любой
     kind кроме css; текстовые дубли взаимозаменяемы, дубль-рельсы ведут в один
-    раздел) — первый видимый, nth(0) (узкое правило), css-кандидату — грань
+    раздел) — первый видимый, nth(0) (узкое правило); label без ясного победителя
+    идёт строгим путём к следующему кандидату, css-кандидату — грань
     дословно прежняя: строгий отказ StrictAmbiguity и демотация остаются на
     прежнем пути (клоны css-цели не взаимозаменяемы никогда); частичная
     видимость — грань дословно прежняя: строгий отказ и таймаут остаются на
@@ -1517,11 +2047,16 @@ def _resolve_single_visible(
             _resolve_debug_log(f"лестница: структурный победитель → nth({winner}) из {total}")
             return face.nth(winner)
     if len(visible) == total:
-        if semantic:
+        if semantic and allow_first_semantic:
             _resolve_debug_log(
                 f"лестница: все видимы ({total}) без победителя → nth(0) fallback узкого правила"
             )
             return face.nth(0)  # все видимы без победителя — узкое правило первого видимого
+        if semantic:
+            _resolve_debug_log(
+                f"лестница: все видимы ({total}), label-неоднозначность → строгий путь"
+            )
+            return face
         _resolve_debug_log(
             f"лестница: все видимы ({total}) без победителя у css-цели → "
             "прежний строгий путь [V-4]"

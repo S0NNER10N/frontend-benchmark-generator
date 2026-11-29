@@ -146,7 +146,7 @@ def test_missing_root_field_rejected() -> None:
         parse_scenario(json.dumps(root))
 
 
-@pytest.mark.parametrize("bad", [2, "1", True, None])
+@pytest.mark.parametrize("bad", [7, "1", True, None])
 def test_wrong_schema_version_rejected(bad: object) -> None:
     with pytest.raises(ScenarioValidationError):
         parse_scenario(json.dumps(_raw(schema_version=bad)))
@@ -488,7 +488,8 @@ def test_serialize_roundtrip_preserves_scenario() -> None:
     reparsed = parse_scenario(text)
     assert reparsed == original
     payload = json.loads(text)
-    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["schema_version"] == original.schema_version == 1
+    assert SCHEMA_VERSION == 6
     assert payload["steps"][0]["targets"][0]["kind"] == "text"
 
 
@@ -507,3 +508,207 @@ def test_resolve_url_paths_and_absolute() -> None:
 
 def test_masked_value_sentinel_fixed() -> None:
     assert MASKED_VALUE == "__FBG_MASKED__"
+
+
+def _v2_step(step_type: str, **fields: object) -> dict[str, object]:
+    return _step_raw(type=step_type, **fields)
+
+
+def test_v2_editing_steps_and_empty_values_roundtrip() -> None:
+    double_click = _v2_step(
+        "double_click", targets=[{"kind": "css", "value": "#cell"}]
+    )
+    double_click.pop("value")
+    accepted = _v2_step("dialog", key="Enter", value="")
+    accepted.pop("targets", None)
+    dismissed = _v2_step("dialog", key="Escape")
+    dismissed.pop("value")
+    empty_edit = _v2_step(
+        "type", targets=[{"kind": "css", "value": "[contenteditable]"}], value=""
+    )
+    raw = _raw(
+        [double_click, empty_edit, accepted, dismissed], schema_version=2
+    )
+
+    scenario = parse_scenario(json.dumps(raw))
+    payload = json.loads(serialize_scenario(scenario))
+
+    assert scenario.schema_version == 2
+    assert [step.type for step in scenario.steps] == [
+        StepType.DOUBLE_CLICK,
+        StepType.TYPE,
+        StepType.DIALOG,
+        StepType.DIALOG,
+    ]
+    assert scenario.steps[1].value == ""
+    assert scenario.steps[2].key == "Enter" and scenario.steps[2].value == ""
+    assert scenario.steps[3].key == "Escape" and scenario.steps[3].value is None
+    assert "value" not in payload["steps"][3]
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+@pytest.mark.parametrize("step_type", ["double_click", "dialog"])
+def test_v1_rejects_v2_step_types(step_type: str) -> None:
+    step = _v2_step(step_type, key="Enter")
+    step.pop("value")
+    with pytest.raises(ScenarioValidationError, match="schema_version=2"):
+        parse_scenario(json.dumps(_raw([step])))
+
+
+def test_v1_rejects_empty_type_value() -> None:
+    step = _typed_step_raw("type", value="")
+    with pytest.raises(ScenarioValidationError, match="непустой строкой"):
+        parse_scenario(json.dumps(_raw([step])))
+
+
+@pytest.mark.parametrize("key", ["Tab", "", None])
+def test_dialog_rejects_non_choice_keys(key: object) -> None:
+    step = _v2_step("dialog", key=key)
+    step.pop("value")
+    with pytest.raises(ScenarioValidationError, match="dialog.key|поле key"):
+        parse_scenario(json.dumps(_raw([step], schema_version=2)))
+
+
+def test_v3_type_roundtrip_preserves_before_value() -> None:
+    step = _typed_step_raw("type", value="6", before_value="4")
+    scenario = parse_scenario(json.dumps(_raw([step], schema_version=3)))
+
+    assert scenario.schema_version == 3
+    assert scenario.steps[0].before_value == "4"
+    assert scenario.steps[0].value == "6"
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_v3_before_value_allows_empty_string() -> None:
+    step = _typed_step_raw("type", value="6", before_value="")
+    scenario = parse_scenario(json.dumps(_raw([step], schema_version=3)))
+
+    assert scenario.steps[0].before_value == ""
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_v2_rejects_before_value() -> None:
+    step = _typed_step_raw("type", value="6", before_value="4")
+    with pytest.raises(ScenarioValidationError, match="schema_version=3"):
+        parse_scenario(json.dumps(_raw([step], schema_version=2)))
+
+
+def test_v4_editor_history_roundtrip() -> None:
+    step = _typed_step_raw(
+        "type", value="6", before_value="4", editor="editor-1"
+    )
+    raw = _raw([step], schema_version=4)
+    raw["editors"] = {
+        "editor-1": {
+            "targets": step["targets"],
+            "values": ["4", "6", "", "9"],
+        }
+    }
+
+    scenario = parse_scenario(json.dumps(raw))
+
+    assert scenario.schema_version == 4
+    assert scenario.steps[0].editor == "editor-1"
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("4", "6"), ("6", ""), ("", "9")]
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_v5_click_choice_roundtrip() -> None:
+    step = _typed_step_raw("click", value="шоколадное", editor="editor-choice")
+    raw = _raw([step], schema_version=5)
+    raw["editors"] = {
+        "editor-choice": {"targets": step["targets"], "values": ["ванильное", "шоколадное"]}
+    }
+
+    scenario = parse_scenario(json.dumps(raw))
+
+    assert scenario.schema_version == 5
+    assert scenario.steps[0].value == "шоколадное"
+    assert scenario.steps[0].editor == "editor-choice"
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_v6_editor_history_and_native_select_roundtrip() -> None:
+    click = _typed_step_raw(
+        "click",
+        value="шоколадное",
+        before_value="ванильное",
+        editor="editor-choice",
+    )
+    select = _typed_step_raw(
+        "select_option",
+        value="msk",
+        before_value="",
+        editor="editor-select",
+    )
+    raw = _raw([click, select], schema_version=6)
+    raw["editors"] = {
+        "editor-choice": {
+            "targets": click["targets"],
+            "history": [
+                {"before": "ванильное", "after": "шоколадное"},
+                {"before": "шоколадное", "after": "ванильное"},
+            ],
+        },
+        "editor-select": {
+            "targets": select["targets"],
+            "history": [{"before": "", "after": "msk"}],
+        },
+    }
+
+    scenario = parse_scenario(json.dumps(raw))
+
+    assert scenario.schema_version == 6
+    assert scenario.steps[0].before_value == "ванильное"
+    assert scenario.steps[1].editor == "editor-select"
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
+    serialized = serialize_scenario(scenario)
+    assert "history" in serialized and '"values"' not in serialized
+    assert parse_scenario(serialized) == scenario
+
+
+@pytest.mark.parametrize("missing", ["value", "editor"])
+def test_v5_click_choice_requires_value_and_editor(missing: str) -> None:
+    step = _typed_step_raw("click", value="шоколадное", editor="editor-choice")
+    step.pop(missing)
+    raw = _raw([step], schema_version=5)
+    raw["editors"] = {
+        "editor-choice": {"targets": step["targets"], "values": ["ванильное", "шоколадное"]}
+    }
+
+    with pytest.raises(ScenarioValidationError, match="задаются вместе"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_v4_rejects_click_editor_and_value() -> None:
+    step = _typed_step_raw("click", value="шоколадное", editor="editor-choice")
+    raw = _raw([step], schema_version=4)
+    raw["editors"] = {
+        "editor-choice": {"targets": step["targets"], "values": ["ванильное", "шоколадное"]}
+    }
+
+    with pytest.raises(ScenarioValidationError, match="schema_version=5"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_v3_rejects_editor_reference() -> None:
+    step = _typed_step_raw("type", value="6", editor="editor-1")
+    with pytest.raises(ScenarioValidationError, match="schema_version=4"):
+        parse_scenario(json.dumps(_raw([step], schema_version=3)))
+
+
+def test_v4_rejects_unknown_editor_reference() -> None:
+    step = _typed_step_raw("type", value="6", editor="editor-1")
+    with pytest.raises(ScenarioValidationError, match="неизвестный editor"):
+        parse_scenario(json.dumps(_raw([step], schema_version=4)))
+
+
+def test_v3_rejects_editors_root() -> None:
+    raw = _raw([_typed_step_raw("type", value="6")], schema_version=3)
+    raw["editors"] = {}
+    with pytest.raises(ScenarioValidationError, match="editors требует schema_version=4"):
+        parse_scenario(json.dumps(raw))

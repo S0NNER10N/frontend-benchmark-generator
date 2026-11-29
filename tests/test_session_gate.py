@@ -30,7 +30,7 @@ from fbg.platform.session import (
     _new_context,
 )
 
-from .conftest import FakeKeyboard, FakeLocator, FakeMouse, FakePortalPage
+from .conftest import FakeDialog, FakeKeyboard, FakeLocator, FakeMouse, FakePortalPage
 
 PORTAL_URL = "http://localhost:9090"
 
@@ -680,21 +680,26 @@ def test_record_mode_subscribes_diag_event_listeners() -> None:
     assert list(record_page.context.event_handlers) == ["page"]
     plain_page = FakePortalPage()
     BrowserSession(PORTAL_URL, page=plain_page).open()
-    assert plain_page.event_handlers == {}
+    assert list(plain_page.event_handlers) == ["dialog"]
     assert plain_page.context.event_handlers == {}
 
 
-def test_dialog_event_records_fact_and_dismisses() -> None:
-    """Матрица «нативный диалог»: факт {type: dialog, method} без текста и
-    значений в общем потоке записи; диалог закрыт dismiss — прежнее
-    авто-поведение окна без записи сохранено."""
-
+def test_dialog_event_waits_for_user_and_records_cdp_outcome() -> None:
     page = FakePortalPage()
     session = _confirmed_record_session(page)
-    dialog = page.simulate_dialog("confirm")
-    assert dialog.dismiss_calls == 1
-    assert session.consume_record_facts() == ({"type": "dialog", "method": "confirm"},)
-    assert session.consume_record_facts() == ()
+    dialog = page.simulate_dialog("prompt", message="секретное сообщение")
+
+    opened = session.consume_record_facts()
+    assert dialog.dismiss_calls == 0 and dialog.accept_calls == []
+    assert [fact["type"] for fact in opened] == ["dialog", "ready"]
+    assert all("секретное сообщение" not in str(fact) for fact in opened)
+
+    page.simulate_dialog_closed(True, "")
+    closed = session.consume_record_facts()
+    assert len(closed) == 1
+    assert closed[0]["type"] == "dialog_result"
+    assert closed[0]["accepted"] is True and closed[0]["value"] == ""
+    assert "секретное сообщение" not in str(closed)
 
 
 def test_download_event_records_fact_without_url() -> None:
@@ -734,6 +739,7 @@ def test_diag_events_keep_stream_order_with_batches() -> None:
     assert [fact.get("type") for fact in facts] == [
         "click",
         "dialog",
+        "ready",
         "download",
         "spa",
         "tab",
@@ -1078,6 +1084,43 @@ def test_all_visible_deepest_unique_wins_not_first() -> None:
     assert page.actions == [("click", "text:ИИ-решения[1]", "", 5000.0)]
 
 
+def test_choice_popup_matches_nested_span_for_label_recorded_target() -> None:
+    page = FakePortalPage()
+    page.multi_counts = {"text:ванильное": 2}
+    page.match_visibility = {"text:ванильное": (True, True)}
+    page.match_chains = {
+        "text:ванильное": (
+            ("span", "main"),
+            ("span", "div"),
+        )
+    }
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.TEXT, "ванильное"),
+        5000,
+        hint="body > div > label:nth-child(2)",
+        choice=True,
+    )
+
+    assert page.actions == [("click", "text:ванильное[1]", "", 5000.0)]
+
+
+def test_absent_candidate_uses_available_exact_fallback_without_action() -> None:
+    page = FakePortalPage()
+    page.absent_descriptions = frozenset({"text:старый текст"})
+    session = _confirmed_session(page)
+
+    with pytest.raises(TargetNotFound, match="точный css-path"):
+        session.click(
+            Target(TargetKind.TEXT, "старый текст"),
+            15000,
+            hint="body > div",
+        )
+
+    assert page.action_attempts == []
+
+
 def test_all_visible_tie_falls_back_to_first_visible() -> None:
     """Матрица «все видимы, ничья»: равная максимальная глубина у двух клонов —
     структурной подсказки недостаточно, узкое правило выбирает первый видимый
@@ -1397,11 +1440,9 @@ def test_css_candidate_structural_winner_still_executes() -> None:
     assert page.actions == [("click", "css:.dh-nav__title[0]", "", 5000.0)]
 
 
-def test_label_candidate_without_winner_falls_back_to_first_visible() -> None:
-    """Матрица V-4 «семантический кандидат, все видимы, нет победителя»:
-    узкое правило nth(0) сохранено любому kind кроме css (дубль-рельсы ведут
-    в один раздел) — label-цель при ничьей цепей исполняется первым видимым
-    (симметрия к текстовым fallback-пинам :976/:994/:1015/:1030)."""
+def test_label_candidate_without_winner_uses_strict_path() -> None:
+    """Label без структурного победителя не выбирает произвольный первый клон:
+    StrictAmbiguity позволяет replayer перейти к записанной css-цели."""
 
     page = FakePortalPage()
     page.multi_counts = {"label:Поле": 2}
@@ -1409,11 +1450,13 @@ def test_label_candidate_without_winner_falls_back_to_first_visible() -> None:
     page.match_chains = {
         "label:Поле": (("input:nth-child(3)", "form:nth-child(1)"),) * 2
     }
+    page.error_messages["label:Поле"] = "strict mode violation: two labels"
     session = _confirmed_session(page)
 
-    session.click(Target(TargetKind.LABEL, "Поле"), 5000, hint="form > input:nth-child(3)")
+    with pytest.raises(StrictAmbiguity):
+        session.click(Target(TargetKind.LABEL, "Поле"), 5000, hint="form > input:nth-child(3)")
 
-    assert page.actions == [("click", "label:Поле[0]", "", 5000.0)]
+    assert page.actions == []
 
 
 def test_container_label_target_is_skipped_before_action() -> None:
@@ -1443,3 +1486,173 @@ def test_control_label_target_is_clicked_as_before() -> None:
     session.click(Target(TargetKind.LABEL, "Добавить"), 5000)
 
     assert page.actions == [("click", "label:Добавить", "", 5000.0)]
+
+
+def test_double_click_uses_native_dblclick_dispatch() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+
+    session.double_click(_BTN, 5000)
+
+    assert page.actions == [("double_click", "css:#btn", "", 5000.0)]
+
+
+@pytest.mark.parametrize(
+    ("accept", "value", "expected_accepts", "expected_dismisses"),
+    [(True, "", [""], 0), (True, "ответ", ["ответ"], 0), (False, None, [], 1)],
+)
+def test_replay_dialog_applies_only_armed_response(
+    accept: bool,
+    value: str | None,
+    expected_accepts: list[str | None],
+    expected_dismisses: int,
+) -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    session.arm_dialog(accept, value)
+
+    dialog = page.simulate_dialog("prompt", message="не попадает в ошибки")
+    session.consume_dialog_response(5000)
+
+    assert dialog.accept_calls == expected_accepts
+    assert dialog.dismiss_calls == expected_dismisses
+
+
+def test_replay_missing_dialog_fails_without_choosing_response() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    session.arm_dialog(False, None)
+
+    with pytest.raises(ActionFailed, match="не открылся"):
+        session.consume_dialog_response(1)
+
+    later = page.simulate_dialog("confirm")
+    assert later.accept_calls == [] and later.dismiss_calls == 0
+
+
+def test_replay_unexpected_dialog_fails_without_dismissing_or_logging_message() -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+
+    dialog = page.simulate_dialog("confirm", message="секретный текст диалога")
+    with pytest.raises(ActionFailed) as err:
+        session.click(_BTN, 5000)
+
+    assert dialog.accept_calls == [] and dialog.dismiss_calls == 0
+    assert "неожиданный" in str(err.value)
+    assert "секретный текст диалога" not in str(err.value)
+
+
+def test_replay_dialog_accept_failure_closes_page_to_unblock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    session.arm_dialog(True, None)
+    dialog = FakeDialog("confirm")
+
+    def fail_accept(prompt_text: str | None = None) -> None:
+        raise RuntimeError("accept failed")
+
+    monkeypatch.setattr(dialog, "accept", fail_accept)
+    page._emit_page_event("dialog", dialog)
+    with pytest.raises(ActionFailed, match="не удалось применить"):
+        session.consume_dialog_response(5000)
+
+    assert page.closed is True
+
+
+def test_replay_dialog_waits_for_asynchronous_open_within_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = FakePortalPage()
+    session = _confirmed_session(page)
+    session.arm_dialog(True, "поздний ответ")
+    original_evaluate = page.evaluate
+    polls = 0
+
+    def open_on_second_poll(script: str, arg: object = None) -> object:
+        nonlocal polls
+        if script == "() => 0":
+            polls += 1
+            if polls == 2:
+                page.simulate_dialog("prompt")
+        return original_evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", open_on_second_poll)
+
+    session.consume_dialog_response(1000)
+
+    assert polls == 2
+    assert page.actions == []
+
+
+def test_enter_text_alternates_before_and_after_values() -> None:
+    page = FakePortalPage()
+    page.field_values["css:#cell"] = "4"
+    session = _confirmed_session(page)
+    target = Target(TargetKind.CSS, "#cell")
+
+    session.enter_text(target, "6", 5000, before_value="4")
+    session.enter_text(target, "6", 5000, before_value="4")
+    page.field_values["css:#cell"] = "9"
+    session.enter_text(target, "6", 5000, before_value="4")
+
+    assert [action[:3] for action in page.actions] == [
+        ("fill", "css:#cell", "6"),
+        ("fill", "css:#cell", "4"),
+        ("fill", "css:#cell", "6"),
+    ]
+
+
+def test_hidden_choice_input_uses_visible_associated_label() -> None:
+    page = FakePortalPage()
+    page.hidden_choices["css:input.radio"] = {"for_id": "vanilla", "nested": False}
+    session = _confirmed_session(page)
+
+    session.click(Target(TargetKind.CSS, "input.radio"), 5000)
+
+    assert page.actions == [
+        ("click", 'css:label[for="vanilla"]', "", 5000.0)
+    ]
+
+
+def test_container_label_with_choice_uses_visible_option_text() -> None:
+    page = FakePortalPage()
+    page.container_label_descriptions = frozenset({"label:ванильное"})
+    page.choice_containers = {"label:ванильное"}
+    session = _confirmed_session(page)
+
+    session.click(Target(TargetKind.LABEL, "ванильное"), 5000)
+
+    assert page.actions == [("click", "text:ванильное", "", 5000.0)]
+
+
+def test_semantic_timeout_retries_other_visible_matches() -> None:
+    page = FakePortalPage()
+    page.multi_counts = {"text:ванильное": 3}
+    page.timeout_descriptions = frozenset({"text:ванильное[0]"})
+    session = _confirmed_session(page)
+
+    session.click(Target(TargetKind.TEXT, "ванильное"), 1000)
+
+    assert page.actions == [("click", "text:ванильное[1]", "", 500.0)]
+    assert [attempt[3] for attempt in page.action_attempts] == [1000.0, 500.0, 500.0]
+
+
+def test_double_click_retargets_textarea_covered_by_editable_cell() -> None:
+    page = FakePortalPage()
+    page.editable_covers = {"css:textarea.text-area"}
+    session = _confirmed_session(page)
+
+    session.double_click(Target(TargetKind.CSS, "textarea.text-area"), 5000)
+
+    assert page.actions == [
+        (
+            "double_click",
+            "css:textarea.text-area xpath=ancestor::*[contains(concat(' ', "
+            "normalize-space(@class), ' '), ' cell_editable ')][1]",
+            "",
+            5000.0,
+        )
+    ]

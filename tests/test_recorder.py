@@ -52,6 +52,8 @@ from fbg.models.scenario import (
 # Фабрики форм фактов записи — общие с test_cli_record (tests/recorder_facts).
 from .recorder_facts import (
     _click_fact,
+    _dialog_result_fact,
+    _double_click_fact,
     _drag_fact,
     _field_end_fact,
     _field_focus_fact,
@@ -984,11 +986,8 @@ def test_empty_field_yields_no_type_step() -> None:
     assert [step.type.value for step in steps] == ["click"]
 
 
-def test_typed_then_deleted_to_empty_yields_no_type_step() -> None:
-    """Последний снимок перед границей пуст — value type-шага был бы невалиден
-    строгому разбору; шаг не создаётся."""
-
-    steps = collect_steps(
+def test_typed_then_deleted_to_empty_yields_clearing_type_step() -> None:
+    (step,) = collect_steps(
         [
             _field_focus_fact(test_id="login"),
             _field_input_fact("черновик"),
@@ -996,7 +995,10 @@ def test_typed_then_deleted_to_empty_yields_no_type_step() -> None:
             _field_end_fact(),
         ]
     )
-    assert steps == ()
+    assert step.type is StepType.TYPE
+    assert step.value == ""
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), [step])
+    assert json.loads(serialize_scenario(scenario))["schema_version"] == 6
 
 
 def test_field_without_targets_yields_no_type_step_and_keeps_value_unstored() -> None:
@@ -1237,7 +1239,7 @@ def test_type_and_keypress_scenario_passes_strict_parse_roundtrip() -> None:
     assert set(click_payload) == {"id", "type", "targets", "transition"}
     type_payloads = [step for step in payload["steps"] if step["type"] == "type"]
     assert all(
-        set(item) == {"id", "type", "targets", "value", "transition"}
+        set(item) == {"id", "type", "targets", "value", "editor", "transition"}
         for item in type_payloads
     )
     keypress_payloads = [step for step in payload["steps"] if step["type"] == "keypress"]
@@ -1260,9 +1262,8 @@ def test_field_input_without_field_focus_opens_implicit_period() -> None:
     )
     assert [(step.type.value, step.value) for step in steps] == [("type", "поиск")]
     assert steps[0].targets[0].kind is TargetKind.TEST_ID
-    assert (
-        collect_steps([_field_input_fact("", label="Город"), _field_end_fact()]) == ()
-    )
+    (empty,) = collect_steps([_field_input_fact("", label="Город"), _field_end_fact()])
+    assert empty.value == ""
 
 
 def test_typing_continuation_after_control_key_forms_new_period() -> None:
@@ -1992,7 +1993,9 @@ def test_pointer_scenario_passes_strict_parse_roundtrip() -> None:
     assert serialize_scenario(reparsed) == once
     payload = json.loads(once)
     by_type = {item["type"]: item for item in payload["steps"]}
-    assert set(by_type["select_option"]) == {"id", "type", "targets", "value", "transition"}
+    assert set(by_type["select_option"]) == {
+        "id", "type", "targets", "value", "before_value", "editor", "transition"
+    }
     assert set(by_type["hover"]) == {"id", "type", "targets", "transition"}
     assert set(by_type["scroll"]) == {"id", "type", "coords", "transition"}
     assert set(by_type["drag_and_drop"]) == {"id", "type", "coords", "transition"}
@@ -2285,3 +2288,304 @@ def test_timestamped_hover_step_scenario_passes_strict_parse() -> None:
     hover_payload = next(item for item in payload["steps"] if item["type"] == "hover")
     assert set(hover_payload) == {"id", "type", "targets", "transition"}
     assert all("t" not in target for step in payload["steps"] for target in step["targets"])
+
+
+def test_physical_double_click_folds_constituent_clicks() -> None:
+    descriptor = {"test_id": "cell", "text": None, "t": 100}
+    steps = collect_steps(
+        [
+            _click_fact(**descriptor),
+            _click_fact(**{**descriptor, "t": 140}),
+            _double_click_fact(**{**descriptor, "t": 150}),
+            {"type": "ready", "t": 300},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK]
+    assert steps[0].targets[0] == Target(TargetKind.TEST_ID, "cell")
+    assert steps[0].duration_ms == 200.0
+
+
+def test_spa_materialized_constituent_folds_with_transition_and_earliest_start() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(test_id="cell", text=None, t=100),
+            {"type": "spa"},
+            _double_click_fact(test_id="cell", text=None, t=150),
+            {"type": "ready", "t": 300},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK]
+    assert steps[0].transition is Transition.SPA
+    assert steps[0].duration_ms == 200.0
+
+
+def test_spa_constituent_preserves_transition_after_later_full_boundary() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(test_id="cell", text=None, t=100),
+            {"type": "spa"},
+            _double_click_fact(test_id="cell", text=None, t=150),
+            {"type": "epoch_end", "epoch": 2},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK]
+    assert steps[0].transition is Transition.SPA
+
+
+def test_double_click_does_not_remove_earlier_single_click() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(test_id="cell", text=None, detail=1, t=100),
+            _click_fact(test_id="cell", text=None, detail=1, t=1000),
+            _double_click_fact(test_id="cell", text=None, t=1010),
+        ]
+    )
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.DOUBLE_CLICK]
+
+    with_spa = collect_steps(
+        [
+            _click_fact(test_id="cell", text=None, detail=1, t=0),
+            {"type": "spa"},
+            _click_fact(test_id="cell", text=None, detail=1, t=100),
+            _double_click_fact(test_id="cell", text=None, t=150),
+        ]
+    )
+    assert [step.type for step in with_spa] == [StepType.CLICK, StepType.DOUBLE_CLICK]
+    assert [step.transition for step in with_spa] == [Transition.SPA, Transition.NONE]
+
+
+def test_double_click_without_constituent_facts_is_single_step() -> None:
+    steps = collect_steps([_double_click_fact(test_id="cell", text=None)])
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK]
+
+
+def test_field_css_path_is_last_edit_target() -> None:
+    (step,) = collect_steps(
+        [
+            _field_input_fact(
+                "", css="div.editor", css_path="body > div:nth-child(2)"
+            ),
+            _field_end_fact(),
+        ]
+    )
+    assert step.targets == (
+        Target(TargetKind.CSS, "div.editor"),
+        Target(TargetKind.CSS, "body > div:nth-child(2)"),
+    )
+
+
+def test_focus_without_input_snapshot_creates_no_edit() -> None:
+    assert collect_steps([_field_focus_fact(test_id="editor"), _field_end_fact()]) == ()
+
+
+def test_dialog_results_preserve_choices_prompt_empty_and_timing() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(test_id="save", text=None, t=100),
+            {"type": "ready", "t": 150},
+            _dialog_result_fact(accepted=True, value="", t=5000),
+            {"type": "ready", "t": 5150},
+            _click_fact(test_id="delete", text=None, t=5200),
+            _dialog_result_fact(accepted=False, t=8000),
+        ]
+    )
+
+    assert [step.type for step in steps] == [
+        StepType.CLICK,
+        StepType.DIALOG,
+        StepType.CLICK,
+        StepType.DIALOG,
+    ]
+    assert steps[0].duration_ms == 50.0
+    assert steps[1].key == "Enter" and steps[1].value == ""
+    assert steps[1].duration_ms == 150.0
+    assert steps[3].key == "Escape" and steps[3].value is None
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_dialog_response_owns_navigation_transition() -> None:
+    steps = collect_steps(
+        [
+            _click_fact(test_id="save", text=None, t=100),
+            _dialog_result_fact(accepted=True, t=200),
+            {"type": "spa"},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.DIALOG]
+    assert steps[0].transition is Transition.NONE
+    assert steps[1].transition is Transition.SPA
+
+
+def test_type_step_preserves_before_value_from_focus() -> None:
+    (step,) = collect_steps(
+        [
+            _field_focus_fact(test_id="cell", value="4", t=100),
+            _field_input_fact("6", t=150),
+            _field_end_fact(t=200),
+        ]
+    )
+
+    assert step.before_value == "4"
+    assert step.value == "6"
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), [step])
+    assert scenario.schema_version == 6
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("4", "6")]
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_editor_histories_are_grouped_per_element_and_append_values() -> None:
+    facts = [
+        _field_focus_fact(test_id="cell", value="4", t=100),
+        _field_input_fact("6", t=150),
+        _field_end_fact(t=200),
+        _field_focus_fact(test_id="cell", value="6", t=300),
+        _field_input_fact("9", t=350),
+        _field_end_fact(t=400),
+        _field_focus_fact(test_id="other", value="x", t=500),
+        _field_input_fact("y", t=550),
+        _field_end_fact(t=600),
+    ]
+
+    steps = collect_steps(facts)
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+
+    assert steps[0].editor is not None and steps[0].editor == steps[1].editor
+    assert steps[2].editor != steps[0].editor
+    assert [
+        [(change.before, change.after) for change in editor.history]
+        for editor in scenario.editors
+    ] == [[("4", "6"), ("6", "9")], [("x", "y")]]
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_editor_id_is_stable_across_record_segments() -> None:
+    first = collect_steps(
+        [_field_focus_fact(test_id="cell"), _field_input_fact("6")]
+    )[0]
+    other = collect_steps(
+        [_field_focus_fact(test_id="other"), _field_input_fact("y")]
+    )[0]
+    repeated = collect_steps(
+        [_field_focus_fact(test_id="cell"), _field_input_fact("6")]
+    )[0]
+
+    assert first.editor == repeated.editor
+    assert first.editor != other.editor
+
+
+def test_choice_clicks_join_active_cell_history_without_modal_buttons() -> None:
+    cell_path = "body > main > div:nth-child(2)"
+    steps = collect_steps(
+        [
+            _double_click_fact(test_id="cell", editor_css_path=cell_path, t=100),
+            _field_focus_fact(
+                test_id="editor", value="4", editor_css_path=cell_path, t=150
+            ),
+            _field_input_fact("6", test_id="editor", editor_css_path=cell_path, t=200),
+            _field_end_fact(t=250),
+            _click_fact(text="Открыть", choice_list=True, t=300),
+            _click_fact(text="шоколадное", choice_value="шоколадное", t=350),
+            _click_fact(text="ванильное", choice_value="ванильное", t=400),
+            _click_fact(text="OK", t=450),
+        ]
+    )
+
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+
+    type_step = next(step for step in steps if step.type is StepType.TYPE)
+    choices = [step for step in steps if step.value in {"шоколадное", "ванильное"}]
+    assert [step.type for step in choices] == [StepType.CLICK, StepType.CLICK]
+    assert {step.editor for step in [type_step, *choices]} == {type_step.editor}
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("4", "6"), ("6", "шоколадное"), ("шоколадное", "ванильное")]
+    assert scenario.steps[-1].value is None and scenario.steps[-1].editor is None
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+    assert type_step.editor is not None
+
+
+def test_choice_history_uses_exact_cell_and_preserves_before_after() -> None:
+    cell_path = "body > main > div:nth-child(2)"
+    result = collect_result(
+        [
+            _click_fact(
+                text="Открыть",
+                choice_list=True,
+                editor_css_path=cell_path,
+                editor_value="ванильное",
+                t=100,
+            ),
+            _click_fact(
+                text="шоколадное",
+                choice_value="шоколадное",
+                choice_before="ванильное",
+                choice_kind="radio",
+                t=150,
+            ),
+        ]
+    )
+    scenario = build_scenario(
+        "/form",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+    )
+
+    choice = result.steps[-1]
+    assert choice.before_value == "ванильное"
+    assert choice.value == "шоколадное"
+    assert choice.editor is not None
+    assert scenario.editors[0].targets == (Target(TargetKind.CSS, cell_path),)
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("ванильное", "шоколадное")]
+
+
+def test_checkbox_and_native_select_record_actual_transitions() -> None:
+    cell_path = "body > main > div:nth-child(2)"
+    steps = collect_steps(
+        [
+            _double_click_fact(test_id="cell", editor_css_path=cell_path, t=50),
+            _click_fact(
+                text="Красный",
+                choice_value="true",
+                choice_before="false",
+                choice_kind="checkbox",
+                t=100,
+            ),
+            _select_fact(
+                test_id="city-select",
+                value="msk",
+                before_value="",
+                t=150,
+            ),
+        ]
+    )
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+
+    checkbox = next(step for step in steps if step.type is StepType.CLICK)
+    native = next(step for step in steps if step.type is StepType.SELECT_OPTION)
+    assert (checkbox.before_value, checkbox.value) == ("false", "true")
+    assert (native.before_value, native.value) == ("", "msk")
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("false", "true")]
+    assert [
+        (change.before, change.after) for change in scenario.editors[1].history
+    ] == [("", "msk")]
+
+
+def test_choice_without_active_editor_stays_an_ordinary_click() -> None:
+    (step,) = collect_steps([_click_fact(text="Красный", choice_value="Красный")])
+
+    assert step.value is None and step.editor is None
+    assert build_scenario(
+        "/form", Viewport(width=1280, height=800), [step]
+    ).editors == ()

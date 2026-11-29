@@ -263,7 +263,7 @@ class PageReadiness:
                 self._blocking_request_count(now) == 0
                 and now - self._last_network_activity >= _QUIET_WINDOW_S
             )
-            if snapshot.get("ready") is True and requests_quiet:
+            if snapshot.get("ready") is True:
                 current_signature = snapshot.get("signature")
                 if not isinstance(current_signature, str):
                     raise ReadinessFailed("page readiness check returned an invalid signature")
@@ -274,9 +274,13 @@ class PageReadiness:
                         reason = f"page is still changing; last visible change: {change}"
                     signature = current_signature
                     stable_since = now
-                elif stable_since is not None and now - stable_since >= _QUIET_WINDOW_S:
-                    return
                 previous_trace = trace
+                if (
+                    requests_quiet
+                    and stable_since is not None
+                    and now - stable_since >= _QUIET_WINDOW_S
+                ):
+                    return
             else:
                 signature = None
                 stable_since = None

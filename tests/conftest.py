@@ -8,9 +8,9 @@ from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from fbg.models.scenario import Target, WheelEvent
+from fbg.models.scenario import Target, TargetKind, ValueChange, WheelEvent
 from fbg.platform.injection import RECORD_BINDING_NAME, SPA_BINDING_NAME
-from fbg.platform.session import NavigationFailed, TargetNotFound
+from fbg.platform.session import ActionFailed, NavigationFailed, TargetNotFound
 
 
 class FakeLocator:
@@ -35,7 +35,11 @@ class FakeLocator:
         return f"{self.description}[{self._index}]"
 
     def _perform(self, operation: str, value: str, timeout: float) -> None:
-        if self.description in self._page.timeout_descriptions:
+        self._page.action_attempts.append((operation, self._action_label, value, timeout))
+        if (
+            self.description in self._page.timeout_descriptions
+            or self._action_label in self._page.timeout_descriptions
+        ):
             raise PlaywrightTimeoutError(f"имитация таймаута готовности: {self.description}")
         custom_message = self._page.error_messages.get(self.description)
         if custom_message is not None:
@@ -47,14 +51,21 @@ class FakeLocator:
     def click(self, *, timeout: float) -> None:
         self._perform("click", "", timeout)
 
+    def dblclick(self, *, timeout: float) -> None:
+        self._perform("double_click", "", timeout)
+
     def hover(self, *, timeout: float) -> None:
         self._perform("hover", "", timeout)
 
     def fill(self, value: str, *, timeout: float) -> None:
         self._perform("fill", value, timeout)
+        self._page.field_values[self.description] = value
 
     def select_option(self, value: str, *, timeout: float) -> None:
         self._perform("select_option", value, timeout)
+
+    def locator(self, selector: str) -> FakeLocator:
+        return FakeLocator(self._page, f"{self.description} {selector}")
 
     def count(self) -> int:
         """Число совпадений локатора без ожидания (грань playwright Locator):
@@ -115,6 +126,16 @@ class FakeLocator:
             assert timeout is not None
             self._perform("scroll", f"{arg[0]},{arg[1]}", timeout)
             return None
+        if "fbg-covered-editable-cell" in script:
+            return self.description in self._page.editable_covers
+        if "fbg-choice-value" in script:
+            return self._page.choice_values.get(self.description)
+        if "labels.some" in script:
+            return self._page.hidden_choices.get(self.description)
+        if "querySelector" in script and "radio" in script:
+            return self.description in self._page.choice_containers
+        if "HTMLInputElement" in script:
+            return self._page.field_values.get(self.description)
         return self.description in self._page.container_label_descriptions
 
 
@@ -154,14 +175,19 @@ class FakeMouse:
 
 
 class FakeDialog:
-    """Нативный диалог страницы (грань playwright Dialog): тип и dismiss."""
+    """Нативный диалог: тип, accept/dismiss и необязательный ответ prompt."""
 
-    def __init__(self, method: str) -> None:
+    def __init__(self, method: str, message: str = "не журналировать") -> None:
         self.type = method
+        self.message = message
         self.dismiss_calls = 0
+        self.accept_calls: list[str | None] = []
 
     def dismiss(self) -> None:
         self.dismiss_calls += 1
+
+    def accept(self, prompt_text: str | None = None) -> None:
+        self.accept_calls.append(prompt_text)
 
 
 class FakeDownload:
@@ -178,6 +204,25 @@ class FakePopupPage:
         self.closed = True
 
 
+class FakeCdpSession:
+    """CDP-фейк: Page.enable и javascriptDialogClosed."""
+
+    def __init__(self) -> None:
+        self.event_handlers: dict[str, list[Callable[..., object]]] = {}
+        self.commands: list[str] = []
+
+    def on(self, event: str, f: Callable[..., None]) -> None:
+        self.event_handlers.setdefault(event, []).append(f)
+
+    def send(self, method: str, params: dict[str, object] | None = None) -> object:
+        self.commands.append(method)
+        return None
+
+    def emit(self, event: str, payload: dict[str, object]) -> None:
+        for handler in self.event_handlers.get(event, []):
+            handler(payload)
+
+
 class FakePortalContext:
     """Подмена грани контекста страницы: подписки на события уровня контекста
     (новые страницы записи, OQ-3/R8); симуляция доставки сохранённым обработчикам."""
@@ -185,21 +230,32 @@ class FakePortalContext:
     def __init__(self) -> None:
         #: Имена событий контекста в порядке подписки; обработчики по имени.
         self.event_handlers: dict[str, list[Callable[..., object]]] = {}
+        self.cdp = FakeCdpSession()
 
     def on(self, event: str, f: Callable[..., None]) -> None:
         self.event_handlers.setdefault(event, []).append(f)
+
+    def new_cdp_session(self, page: object) -> FakeCdpSession:
+        return self.cdp
 
 
 class FakePortalPage:
     """Подмена минимальной грани страницы: переходы, скрипты и действия прогона."""
 
     def __init__(self) -> None:
+        self.closed = False
         self.visited: list[tuple[str, str]] = []
         self.goto_timeouts: list[float] = []
         self.init_scripts: list[str] = []
         self.fail_urls: tuple[str, ...] = ()
         self.actions: list[tuple[str, str, str, float]] = []
+        self.action_attempts: list[tuple[str, str, str, float]] = []
         self.keys_pressed: list[str] = []
+        self.field_values: dict[str, str] = {}
+        self.hidden_choices: dict[str, dict[str, object] | None] = {}
+        self.choice_containers: set[str] = set()
+        self.editable_covers: set[str] = set()
+        self.choice_values: dict[str, str] = {}
         self.key_events: list[tuple[str, str]] = []
         self.mouse_events: list[tuple[str, float, float]] = []
         self.evaluations: list[tuple[str, object]] = []
@@ -247,6 +303,9 @@ class FakePortalPage:
         #: FakeLocator.evaluate отвечает True для этих описаний.
         self.container_label_descriptions: frozenset[str] = frozenset()
 
+    def close(self) -> None:
+        self.closed = True
+
     def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
         if url in self.fail_urls:
             raise RuntimeError(f"имитация сбоя загрузки страницы: {url}")
@@ -272,14 +331,16 @@ class FakePortalPage:
         for handler in self.event_handlers.get(event, []):
             handler(payload)
 
-    def simulate_dialog(self, method: str = "alert") -> FakeDialog:
-        """Нативный диалог страницы: сохранённые обработчики получают объект
-        диалога (тип + dismiss); возвращённый объект позволяет проверить,
-        закрыт ли диалог."""
-
-        dialog = FakeDialog(method)
+    def simulate_dialog(self, method: str = "alert", message: str = "не журналировать") -> FakeDialog:
+        dialog = FakeDialog(method, message)
         self._emit_page_event("dialog", dialog)
         return dialog
+
+    def simulate_dialog_closed(self, result: bool, user_input: str | None = None) -> None:
+        payload: dict[str, object] = {"result": result}
+        if user_input is not None:
+            payload["userInput"] = user_input
+        self.context.cdp.emit("Page.javascriptDialogClosed", payload)
 
     def simulate_download(self) -> FakeDownload:
         """Скачивание, начатое страницей: событие download без действий."""
@@ -409,6 +470,14 @@ class FakeGateway:
         #: отсутствующих целей (каждая попытка перебора); None — шаг без
         #: цепочного css-кандидата, вызов дословно прежнего вида.
         self.hint_calls: list[tuple[str, str | None]] = []
+        self.dialog_arms: list[tuple[bool, str | None]] = []
+        self.dialog_consumes = 0
+        self.dialog_timeouts: list[int] = []
+        self.dialog_missing = False
+        self._dialog_armed = False
+        self.field_values: dict[str, str] = {}
+        self.choice_values: dict[str, str] = {}
+        self.read_calls: list[tuple[str, int]] = []
 
     def _pause(self, seconds: float) -> None:
         """Реальная пауза для управляемой атрибуции таймингов; 0 — мгновенно."""
@@ -425,21 +494,79 @@ class FakeGateway:
             assert target.is_file(), f"реплей должен вести на существующий файл: {url}"
         self.visited.append((url, "commit"))
 
-    def click(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
+    def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+    ) -> None:
         self._target_action("click", target, "", timeout_ms, hint)
+        marker = self._marker(target)
+        if target.kind in {TargetKind.TEXT, TargetKind.LABEL}:
+            self.choice_values[marker] = target.value
+        elif self.choice_values.get(marker) in {"true", "false"}:
+            self.choice_values[marker] = (
+                "false" if self.choice_values[marker] == "true" else "true"
+            )
+
+    def double_click(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> None:
+        self._target_action("double_click", target, "", timeout_ms, hint)
 
     def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
         self._target_action("hover", target, "", timeout_ms, hint)
 
     def enter_text(
-        self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
-    ) -> None:
-        self._target_action("type", target, value, timeout_ms, hint)
+        self,
+        target: Target,
+        value: str,
+        timeout_ms: int,
+        *,
+        before_value: str | None = None,
+        editor_history: Sequence[ValueChange] | None = None,
+        editor_cursor: int | None = None,
+        hint: str | None = None,
+    ) -> int | None:
+        key = f"{target.kind.value}:{target.value}"
+        current = self.field_values.get(key)
+        next_cursor: int | None = None
+        if editor_history is not None:
+            history = tuple(editor_history)
+            if not history:
+                raise ActionFailed("история редактора пуста")
+            start = (len(history) - 1 if editor_cursor is None else editor_cursor) % len(history)
+            indices = [(start - offset) % len(history) for offset in range(len(history))]
+            index = next(
+                (i for i in indices if history[i].after == current),
+                next((i for i in indices if history[i].before == current), start),
+            )
+            change = history[index]
+            selected = change.before if change.after == current else change.after
+            next_cursor = (index - 1) % len(history)
+        else:
+            selected = before_value if current == value and before_value is not None else value
+        self.field_values[key] = selected
+        self._target_action("type", target, selected, timeout_ms, hint)
+        return next_cursor
+
+    def read_value(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> str | None:
+        self._pause(self.action_delay_s)
+        marker = self._marker(target)
+        self.read_calls.append((marker, timeout_ms))
+        if self._target_absent(marker):
+            raise TargetNotFound(f"цель {marker} не найдена за {timeout_ms} мс")
+        return self.choice_values.get(marker)
 
     def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
     ) -> None:
         self._target_action("select_option", target, value, timeout_ms, hint)
+        self.choice_values[self._marker(target)] = value
 
     def press_key(self, key: str) -> None:
         self._pause(self.action_delay_s)
@@ -512,6 +639,21 @@ class FakeGateway:
     def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
         self._pause(self.action_delay_s)
         self.drags.append((from_x, from_y, to_x, to_y))
+
+    def arm_dialog(self, accept: bool, value: str | None) -> None:
+        self._pause(self.action_delay_s)
+        self.dialog_arms.append((accept, value))
+        self._dialog_armed = True
+
+    def consume_dialog_response(self, timeout_ms: int) -> None:
+        self._pause(self.action_delay_s)
+        self.dialog_consumes += 1
+        self.dialog_timeouts.append(timeout_ms)
+        if not self._dialog_armed:
+            raise ActionFailed("ответ нативному диалогу не был вооружён")
+        self._dialog_armed = False
+        if self.dialog_missing:
+            raise ActionFailed("ожидаемый нативный диалог не открылся")
 
     def wait_ready(self) -> None:
         self.ready_waits += 1

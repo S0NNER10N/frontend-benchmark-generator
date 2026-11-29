@@ -105,6 +105,7 @@ def test_record_source_listens_actions_capture_only() -> None:
     normalized = " ".join(source.split())
     for event in (
         "'click'",
+        "'dblclick'",
         "'focusin'",
         "'focusout'",
         "'input'",
@@ -121,9 +122,8 @@ def test_record_source_listens_actions_capture_only() -> None:
     assert "['dragstart', 'dragend']" in normalized
     assert "addEventListener(name" in normalized
     assert "document.addEventListener('wheel'" in normalized
-    # capture-фаза закрывает каждый слушатель действий: 5 старых + change +
-    # mouseover + wheel + window-scroll + пара drag = 10.
-    assert normalized.count("}, true);") == 10
+    # capture-фаза закрывает каждый слушатель действий, включая dblclick.
+    assert normalized.count("}, true);") == 11
     for forbidden in ("'mousemove'", "'mousedown'", "'submit'", "'keypress'"):
         assert forbidden not in source, f"вне перехвата: слушатель {forbidden}"
 
@@ -142,7 +142,8 @@ def test_record_source_captures_pointer_facts_shapes() -> None:
     # цель — собственные атрибуты селекта (test-id, aria-label, label[for]).
     assert "element.tagName.toUpperCase() !== 'SELECT'" in normalized
     assert "type: 'select'," in normalized
-    assert "value: String(element.value == null ? '' : element.value)," in normalized
+    assert "const value = String(element.value == null ? '' : element.value);" in normalized
+    assert "before_value: before," in normalized
     assert "label: element.getAttribute('aria-label') || boundLabel(element)," in normalized
     # Hover: дедуп подряд идущих сигнатур; чужая цель переписывает серию.
     # Сигнатура несёт всех кандидатов дескриптора, включая css и css-путь:
@@ -217,12 +218,11 @@ def test_record_source_carries_disambiguators_d1_d2() -> None:
     # Доставка в факты: подсчёт текста — ровно один потребитель (клик),
     # css-путь — клик, наведение и wheel плюс источник в describe.
     assert "text_matches: textMatches(described.text)," in normalized
-    assert normalized.count("text_matches:") == 1
-    assert normalized.count("css_path: described.css_path,") == 3
-    assert normalized.count("css_path: cssPathOf(element),") == 1
-    assert normalized.count("css_path:") == 5
-    # Старые пины css-потребления не тронуты (тест ниже фиксирует их же).
-    assert normalized.count("css: described.css,") == 5
+    assert normalized.count("text_matches:") == 2
+    assert normalized.count("css_path: described.css_path,") == 6
+    assert normalized.count("css_path: cssPathOf(element),") == 2
+    assert normalized.count(" css_path:") == 9
+    assert normalized.count("css: described.css,") == 6
     assert normalized.count("css: cssOf(element),") == 2
 
 
@@ -299,9 +299,9 @@ def test_record_source_stamps_event_times_for_hover_stop_threshold() -> None:
     normalized = " ".join(source.split())
     # Метки t записываются для всех действий по абсолютным часам timeOrigin;
     # wheel использует event.timeStamp и для подавления нативного scroll.
-    assert normalized.count("t: eventTime(event)") == 10
+    assert normalized.count("t: eventTime(event)") == 11
     assert "performance.timeOrigin + event.timeStamp" in normalized
-    assert normalized.count("event.timeStamp") == 4
+    assert normalized.count("event.timeStamp") == 6
     # Сигнатура дедупа наведений — только дескрипторы цели, без метки.
     assert (
         "JSON.stringify([ described.test_id, described.label, described.text,"
@@ -332,6 +332,18 @@ def test_record_source_streams_input_snapshots_and_masks_password() -> None:
     assert "localStorage" not in source
     # Модификаторы фактами не становятся.
     assert "'Shift'" in source and "'Control'" in source
+
+
+def test_record_source_captures_contenteditable_and_double_click() -> None:
+    source = source_for(InjectionMode.RECORD)
+    normalized = " ".join(source.split())
+
+    assert "element.isContentEditable === true" in normalized
+    assert "element.closest('[contenteditable]')" in normalized
+    assert "editingValue(element)" in normalized
+    assert "type: 'dblclick'" in normalized
+    assert "if (event.detail > 1) return;" in normalized
+    assert normalized.count("css_path: described.css_path,") == 6
 
 
 def test_record_source_describes_fields_without_text_and_with_label_fallbacks() -> None:
@@ -375,7 +387,7 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     assert ".slice(0, 200)" in normalized
     # Дескриптор и select пишут css-кандидат в факт; пять потребителей
     # describe (клик, фокус, ввод, наведение, wheel) — через описанное поле.
-    assert normalized.count("css: described.css,") == 5
+    assert normalized.count("css: described.css,") == 6
     assert normalized.count("css: cssOf(element),") == 2  # describe + select
     # Условность label: только при пустом тексте и только с управляющего узла
     # (контейнерные метки nav/диалогов не пишутся); closest сохранён.
@@ -383,8 +395,7 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     assert "const labelOwner = (element, labelled) =>" in normalized
     assert "labelled.matches(LABEL_CONTROL_SELECTOR)" in normalized
     assert (
-        "text.length > 0 || owner === null "
-        "? null : owner.getAttribute('aria-label')" in normalized
+        "text.length > 0 ? null : semanticLabel" in normalized
     )
     assert "closest('[aria-label]')" in normalized
 

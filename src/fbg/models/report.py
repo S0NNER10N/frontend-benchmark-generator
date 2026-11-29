@@ -1,12 +1,9 @@
-"""Контракт отчёта ``report_version = 1`` (AD-9).
+"""Версионированный контракт отчёта: чтение v1/v2, новые отчёты — v2.
 
-Полный канон отчёта: версия, метка времени старта, исход с причиной и числом
-сорванных итераций, тайминги per-iteration/per-step с интервалами AD-7,
-агрегаты шагов min/медиана/p95 с числом наблюдений и профиль окружения.
-Форма едина для completed/failed/cancelled; необязательные поля сравнения с записью
-обратносовместимы и при чтении старых отчётов равны None/0. Единственные
-serialize/parse отчёта живут здесь; DTO зеркалят поля
-JSON, импортов из core нет — models остаётся листовым (AD-11).
+Форма таймингов общая. Версия 2 расширяет таксономию ``step_type`` значениями
+``double_click`` и ``dialog``; v1 по-прежнему принимает только исходные типы.
+Необязательные поля сравнения с записью обратносовместимы и при чтении старых
+отчётов равны None/0. DTO не содержат значений, целей или сообщений диалогов.
 """
 
 from __future__ import annotations
@@ -21,7 +18,8 @@ from typing import Final, cast
 from fbg.models.errors import ReportValidationError
 from fbg.models.scenario import StepType
 
-REPORT_VERSION: Final[int] = 1
+REPORT_VERSION: Final[int] = 2
+_SUPPORTED_REPORT_VERSIONS: Final[frozenset[int]] = frozenset({1, 2})
 
 _REPORT_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -108,8 +106,9 @@ _ENV_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 
-#: Закрытое множество типов шагов таксономии AD-6; шаг отчёта ссылается на него
-#: строкой (значения фиксированы схемой v1).
+_V1_STEP_TYPE_VALUES: Final[frozenset[str]] = frozenset(
+    item.value for item in StepType if item not in {StepType.DOUBLE_CLICK, StepType.DIALOG}
+)
 _STEP_TYPE_VALUES: Final[frozenset[str]] = frozenset(item.value for item in StepType)
 
 
@@ -197,10 +196,7 @@ class EnvProfile:
 
 @dataclass(frozen=True)
 class ReportV1:
-    """Отчёт версии 1 (AD-9): исход, причина и сорванные итерации, тайминги
-    и агрегаты замера, профиль окружения; главное измерение — настенное время
-    N итераций, мс (FR-17). Форма едина для всех исходов.
-    """
+    """DTO общей формы отчётов v1/v2; имя сохранено для совместимости API."""
 
     outcome: Outcome
     wall_time_ms: float
@@ -219,7 +215,7 @@ class ReportV1:
 
 
 def serialize_report(report: ReportV1) -> str:
-    """Единственная точка сериализации отчёта (AD-9, AD-11)."""
+    """Сериализация нового отчёта в каноне report_version=2."""
 
     payload: dict[str, object] = {
         "report_version": REPORT_VERSION,
@@ -305,8 +301,8 @@ def parse_report(data: str | bytes) -> ReportV1:
             "отчёт допускает ровно поля: " + ", ".join(sorted(_REPORT_KEYS))
         )
     version = root["report_version"]
-    if type(version) is not int or version != REPORT_VERSION:
-        raise ReportValidationError(f"поддерживается только report_version={REPORT_VERSION}")
+    if type(version) is not int or version not in _SUPPORTED_REPORT_VERSIONS:
+        raise ReportValidationError("поддерживаются report_version=1, 2")
     outcome_raw = root["outcome"]
     if not isinstance(outcome_raw, str):
         raise ReportValidationError("outcome должен быть строкой")
@@ -327,10 +323,10 @@ def parse_report(data: str | bytes) -> ReportV1:
         reason=reason,
         aborted_iterations=aborted_iterations,
         iterations=tuple(
-            _read_iteration(item, index) for index, item in enumerate(iterations_raw)
+            _read_iteration(item, index, version) for index, item in enumerate(iterations_raw)
         ),
         step_aggregates=tuple(
-            _read_aggregate(item, index) for index, item in enumerate(aggregates_raw)
+            _read_aggregate(item, index, version) for index, item in enumerate(aggregates_raw)
         ),
         inter_iteration_overhead_ms=_read_nonnegative_ms(
             "inter_iteration_overhead_ms", root["inter_iteration_overhead_ms"]
@@ -437,13 +433,14 @@ def _require_keys_with_optional(
         raise ReportValidationError(f"{path} допускает ровно поля: " + ", ".join(sorted(keys)))
 
 
-def _read_step_type(path: str, value: object) -> str:
-    if not isinstance(value, str) or value not in _STEP_TYPE_VALUES:
+def _read_step_type(path: str, value: object, report_version: int) -> str:
+    allowed = _V1_STEP_TYPE_VALUES if report_version == 1 else _STEP_TYPE_VALUES
+    if not isinstance(value, str) or value not in allowed:
         raise ReportValidationError(f"{path}: неизвестный тип шага {value!r}")
     return value
 
 
-def _read_iteration(value: object, index: int) -> IterationReport:
+def _read_iteration(value: object, index: int, report_version: int) -> IterationReport:
     path = f"iterations[{index}]"
     item = _read_object(value, path)
     _require_keys_with_optional(item, _ITERATION_KEYS, _REQUIRED_ITERATION_KEYS, path)
@@ -452,7 +449,8 @@ def _read_iteration(value: object, index: int) -> IterationReport:
         wall_ms=_read_nonnegative_ms(f"{path}.wall_ms", item["wall_ms"]),
         return_start_ms=_read_nonnegative_ms(f"{path}.return_start_ms", item["return_start_ms"]),
         steps=tuple(
-            _read_step(step, index, step_index) for step_index, step in enumerate(steps_raw)
+            _read_step(step, index, step_index, report_version)
+            for step_index, step in enumerate(steps_raw)
         ),
         duration_ms=_read_nullable_nonnegative_ms(
             f"{path}.duration_ms", item.get("duration_ms")
@@ -469,13 +467,15 @@ def _read_iteration(value: object, index: int) -> IterationReport:
     )
 
 
-def _read_step(value: object, iteration_index: int, step_index: int) -> StepReport:
+def _read_step(
+    value: object, iteration_index: int, step_index: int, report_version: int
+) -> StepReport:
     path = f"iterations[{iteration_index}].steps[{step_index}]"
     item = _read_object(value, path)
     _require_keys_with_optional(item, _STEP_KEYS, _REQUIRED_STEP_KEYS, path)
     return StepReport(
         step_number=_read_int_at_least(f"{path}.step_number", item["step_number"], 1),
-        step_type=_read_step_type(f"{path}.step_type", item["step_type"]),
+        step_type=_read_step_type(f"{path}.step_type", item["step_type"], report_version),
         ready_wait_ms=_read_nonnegative_ms(f"{path}.ready_wait_ms", item["ready_wait_ms"]),
         action_dispatch_ms=_read_nonnegative_ms(
             f"{path}.action_dispatch_ms", item["action_dispatch_ms"]
@@ -496,13 +496,13 @@ def _read_step(value: object, iteration_index: int, step_index: int) -> StepRepo
     )
 
 
-def _read_aggregate(value: object, index: int) -> StepAggregate:
+def _read_aggregate(value: object, index: int, report_version: int) -> StepAggregate:
     path = f"step_aggregates[{index}]"
     item = _read_object(value, path)
     _require_keys(item, _AGGREGATE_KEYS, path)
     return StepAggregate(
         step_number=_read_int_at_least(f"{path}.step_number", item["step_number"], 1),
-        step_type=_read_step_type(f"{path}.step_type", item["step_type"]),
+        step_type=_read_step_type(f"{path}.step_type", item["step_type"], report_version),
         observations=_read_int_at_least(f"{path}.observations", item["observations"], 1),
         min_ms=_read_nonnegative_ms(f"{path}.min_ms", item["min_ms"]),
         median_ms=_read_nonnegative_ms(f"{path}.median_ms", item["median_ms"]),

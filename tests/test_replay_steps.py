@@ -61,10 +61,10 @@ def _step(step_type: str, **fields: object) -> dict[str, object]:
     return step
 
 
-def _raw(steps: list[dict[str, object]]) -> str:
+def _raw(steps: list[dict[str, object]], schema_version: int = 1) -> str:
     return json.dumps(
         {
-            "schema_version": 1,
+            "schema_version": schema_version,
             "start_path": "/index.html",
             "viewport": {"width": 1280, "height": 800},
             "steps": steps,
@@ -126,6 +126,352 @@ def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
     assert gateway.keys_pressed == ["Enter"]
     assert gateway.scrolls == [(0, 600)]
     assert gateway.drags == [(10, 20, 30, 40)]
+
+
+def test_double_click_dispatches_once_with_target_fallback(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"text:missing"})
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step(
+                    "double_click",
+                    targets=[
+                        {"kind": "text", "value": "missing"},
+                        {"kind": "css", "value": "#cell"},
+                    ],
+                )
+            ],
+            schema_version=2,
+        )
+    )
+
+    _replayer(gateway, tmp_path).run_iteration(scenario)
+
+    assert gateway.actions == [
+        ("double_click", "css:#cell", "", DEFAULT_STEP_TIMEOUT_MS)
+    ]
+
+
+def test_before_after_values_alternate_and_alias_text_targets_across_iterations(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"text:4"})
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step(
+                    "double_click",
+                    targets=[
+                        {"kind": "text", "value": "4"},
+                        {"kind": "css", "value": "#cell"},
+                    ],
+                ),
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "#editor"}],
+                    value="6",
+                    before_value="4",
+                ),
+            ],
+            schema_version=3,
+        )
+    )
+    report = BenchmarkRunner(
+        _replayer(gateway, tmp_path), repeat=2, warmup=0, env_profile=_ENV_PROFILE
+    ).run(scenario)
+
+    assert report.outcome is Outcome.COMPLETED
+    assert gateway.actions == [
+        ("double_click", "text:6", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("type", "css:#editor", "6", DEFAULT_STEP_TIMEOUT_MS),
+        ("double_click", "text:6", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("type", "css:#editor", "4", DEFAULT_STEP_TIMEOUT_MS),
+    ]
+
+
+def test_legacy_editor_history_replays_backward_without_consuming_pairs(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.field_values["css:#editor"] = "9"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "double_click",
+                    targets=[
+                        {"kind": "text", "value": "4"},
+                        {"kind": "css", "value": "#cell"},
+                    ],
+                ),
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "#editor"}],
+                    value="6",
+                    before_value="4",
+                    editor="editor-1",
+                ),
+            ],
+            schema_version=4,
+        )
+    )
+    raw["editors"] = {
+        "editor-1": {
+            "targets": [{"kind": "css", "value": "#editor"}],
+            "values": ["4", "6", "9"],
+        }
+    }
+
+    report = BenchmarkRunner(
+        _replayer(gateway, tmp_path), repeat=3, warmup=0, env_profile=_ENV_PROFILE
+    ).run(parse_scenario(json.dumps(raw)))
+
+    assert report.outcome is Outcome.COMPLETED
+    assert [
+        action[2] for action in gateway.actions if action[0] == "type"
+    ] == ["6", "4", "6"]
+
+
+def test_v6_checkbox_and_native_select_reverse_and_repeat(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#color"] = "true"
+    gateway.choice_values["test-id:city"] = "msk"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[{"kind": "css", "value": "#color"}],
+                    value="true",
+                    before_value="false",
+                    editor="editor-color",
+                ),
+                _step(
+                    "select_option",
+                    targets=[{"kind": "test-id", "value": "city"}],
+                    value="msk",
+                    before_value="",
+                    editor="editor-city",
+                ),
+            ],
+            schema_version=6,
+        )
+    )
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [{"before": "false", "after": "true"}],
+        },
+        "editor-city": {
+            "targets": [{"kind": "test-id", "value": "city"}],
+            "history": [{"before": "", "after": "msk"}],
+        },
+    }
+
+    report = BenchmarkRunner(
+        _replayer(gateway, tmp_path), repeat=2, warmup=0, env_profile=_ENV_PROFILE
+    ).run(parse_scenario(json.dumps(raw)))
+
+    assert report.outcome is Outcome.COMPLETED
+    assert gateway.actions == [
+        ("click", "css:#color", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("select_option", "test-id:city", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("click", "css:#color", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("select_option", "test-id:city", "msk", DEFAULT_STEP_TIMEOUT_MS),
+    ]
+    assert gateway.choice_values["css:#color"] == "true"
+    assert gateway.choice_values["test-id:city"] == "msk"
+
+
+def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#flavor"] = "ванильное"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "шоколадное"},
+                        {"kind": "css", "value": "body > div > label:nth-child(2) > span"},
+                    ],
+                    value="шоколадное",
+                    editor="editor-choice",
+                )
+            ],
+            schema_version=5,
+        )
+    )
+    raw["editors"] = {
+        "editor-choice": {
+            "targets": [{"kind": "css", "value": "#flavor"}],
+            "values": ["шоколадное", "ванильное"],
+        }
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    replayer = _replayer(gateway, tmp_path)
+    replayer.run_iteration(scenario)
+    gateway.choice_values["css:#flavor"] = "шоколадное"
+    replayer.run_iteration(scenario, reuse_current_start=True)
+
+    assert [action[1] for action in gateway.actions] == ["text:шоколадное", "text:ванильное"]
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("шоколадное", "ванильное")]
+    assert gateway.read_calls == [
+        ("css:#flavor", 250),
+        ("css:#flavor", 250),
+    ]
+    assert gateway.hint_calls == [
+        ("text:шоколадное", "body > div > label:nth-child(2) > span"),
+        ("text:ванильное", "body > div > label:nth-child(2) > span"),
+    ]
+
+
+def test_v5_choice_cursor_does_not_advance_after_failed_click(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[{"kind": "css", "value": "#choice"}],
+                    value="красный",
+                    editor="editor-choice",
+                )
+            ],
+            schema_version=5,
+        )
+    )
+    raw["editors"] = {
+        "editor-choice": {
+            "targets": [{"kind": "css", "value": "#choice"}],
+            "values": ["красный", "синий"],
+        }
+    }
+    scenario = parse_scenario(json.dumps(raw))
+    replayer = _replayer(gateway, tmp_path)
+    gateway.missing_targets = frozenset({"text:красный", "label:красный", "css:#choice"})
+
+    with pytest.raises(RunAborted):
+        replayer.run_iteration(scenario)
+    gateway.missing_targets = frozenset()
+    replayer.run_iteration(scenario)
+
+    assert gateway.actions == [("click", "text:красный", "", DEFAULT_STEP_TIMEOUT_MS)]
+
+
+def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset(
+        {"text:×", "css:button.Vue-Toastification__close-button"}
+    )
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "×"},
+                        {
+                            "kind": "css",
+                            "value": "button.Vue-Toastification__close-button",
+                        },
+                    ],
+                ),
+                _step("click", targets=[{"kind": "css", "value": "#next"}]),
+            ]
+        )
+    )
+
+    report = BenchmarkRunner(
+        _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
+    ).run(scenario)
+
+    assert report.outcome is Outcome.COMPLETED
+    assert gateway.actions == [("click", "css:#next", "", DEFAULT_STEP_TIMEOUT_MS)]
+    assert gateway.materialize_probes == []
+    assert all(step.harness_overhead_ms >= 0 for step in report.iterations[0].steps)
+
+
+def test_dialog_response_is_armed_before_trigger_and_waits_after_dialog(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.ready_delay_s = 0.01
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step("click", targets=[{"kind": "css", "value": "#save"}]),
+                _step("dialog", key="Enter", value=""),
+                _step("keypress", key="Tab"),
+            ],
+            schema_version=2,
+        )
+    )
+
+    iteration = _replayer(gateway, tmp_path).run_iteration(scenario)
+
+    assert gateway.dialog_arms == [(True, "")]
+    assert gateway.dialog_consumes == 1
+    assert gateway.dialog_timeouts == [DEFAULT_STEP_TIMEOUT_MS]
+    assert gateway.actions == [("click", "css:#save", "", DEFAULT_STEP_TIMEOUT_MS)]
+    assert gateway.keys_pressed == ["Tab"]
+    assert gateway.ready_waits == 2
+    assert iteration.steps[0].ready_wait_ms == 0.0
+    assert iteration.steps[1].ready_wait_ms >= 5.0
+    assert iteration.steps[1].step_type.value == "dialog"
+
+
+def test_missing_dialog_aborts_trigger_and_keeps_completed_steps(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.dialog_missing = True
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step("keypress", key="Tab"),
+                _step("click", targets=[{"kind": "css", "value": "#delete"}]),
+                _step("dialog", key="Escape"),
+            ],
+            schema_version=2,
+        )
+    )
+    replayer = _replayer(gateway, tmp_path)
+
+    with pytest.raises(RunAborted, match="не открылся") as err:
+        replayer.run_iteration(scenario)
+
+    assert "шаг 2 (click)" in str(err.value)
+    assert [step.step_number for step in replayer.completed_steps] == [1]
+    assert gateway.dialog_arms == [(False, None)]
+    assert gateway.dialog_consumes == 1
+    assert gateway.ready_waits == 1
+
+
+def test_dialog_without_trigger_fails_explicitly(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    scenario = parse_scenario(
+        _raw([_step("dialog", key="Enter")], schema_version=2)
+    )
+
+    with pytest.raises(RunAborted, match="триггер"):
+        _replayer(gateway, tmp_path).run_iteration(scenario)
+
+    assert gateway.dialog_arms == []
+    assert gateway.ready_waits == 0
 
 
 def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> None:

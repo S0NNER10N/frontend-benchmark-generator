@@ -1,4 +1,4 @@
-"""Интерпретатор схемы v1: реплей всех типов шагов (AD-5, AD-6) и анатомия замера (AD-7).
+"""Интерпретатор схем v1–v6: реплей шагов и анатомия замера.
 
 Работает только через узкий интерфейс сессии platform.session.NavigationGateway
 (AD-3); Playwright-типов здесь нет (AD-2). navigate исполняет переход с единым
@@ -21,7 +21,9 @@ D-1/D-2); прочий ActionFailed срывает шаг немедленно. 
 перебор кандидатов и таймауты сохраняются, но исчерпание целей и прямой
 ActionFailed операции наведения не срывают прогон: шаг пропускается, номер
 фиксируется в skipped_hover_steps, маршрут продолжается; клик/type/select
-остаются fail-fast. SessionError гейта
+остаются fail-fast, кроме исчерпания целей ephemeral Vue-Toastification: такой
+клик пропускается, поскольку уведомление могло уже исчезнуть или быть закрытым
+предыдущим шагом. SessionError гейта
 (инфраструктурный отказ) проходит насквозь,
 не маскируясь под срыв шага. Замаскированное значение (MASKED_VALUE) вводится в
 поле дословно — это значение-подстановка схемы v1, секретов в сценарии нет по
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Final
 
 # RunAborted объявлен в core.benchmark (AD-8); импорт «вбок» внутри core сознателен:
@@ -56,13 +59,16 @@ from fbg.core.benchmark.errors import RunAborted
 from fbg.models.scenario import (
     Coords,
     DragCoords,
+    Editor,
     Scenario,
     Step,
     StepType,
     Target,
     TargetKind,
+    ValueChange,
     WheelCoords,
     resolve_url,
+    select_history_value,
 )
 from fbg.platform.session import (
     ActionFailed,
@@ -79,6 +85,7 @@ from fbg.platform.session import (
 #: (follow-up D-1/D-2 — достаточность для тяжёлых страниц портала);
 #: калибровка на реальном портале — позже (Design Notes).
 DEFAULT_STEP_TIMEOUT_MS: Final = 5000
+_EDITOR_READ_TIMEOUT_MS: Final = 250
 
 #: Кап длительности зонда материализации, мс (follow-up V-1, тикет 16): когда у
 #: целевого шага (click/hover/select_option) ВСЕ text/css цели отсутствуют в DOM
@@ -97,7 +104,7 @@ DEFAULT_MATERIALIZE_PROBE_MAX_MS: Final = 2000
 #: клик-навигация, наведения, выбор опции. Мутирующий ввод (type), keypress,
 #: navigate, scroll и drag зондом не затрагиваются — их семантика прежняя.
 _PROBE_STEP_TYPES: Final[frozenset[StepType]] = frozenset(
-    {StepType.CLICK, StepType.HOVER, StepType.SELECT_OPTION}
+    {StepType.CLICK, StepType.DOUBLE_CLICK, StepType.HOVER, StepType.SELECT_OPTION}
 )
 
 #: Виды целей, отсутствие которых активирует зонд (follow-up V-1): killer-цели
@@ -162,6 +169,9 @@ class Replayer:
         #: добавочная строка stdout cli; копится за весь run без сбросов между
         #: итерациями, как skipped_hover_steps.
         self._materialize_probe_steps: list[int] = []
+        self._text_aliases: dict[str, tuple[str, ...]] = {}
+        self._editors: dict[str, Editor] = {}
+        self._editor_cursors: dict[str, int] = {}
 
     @property
     def completed_steps(self) -> tuple[StepTiming, ...]:
@@ -224,6 +234,8 @@ class Replayer:
 
         self._completed_steps = []  # сброс на старте итерации
         self._return_start_ms = 0.0
+        self._text_aliases = _text_aliases(scenario.steps)
+        self._editors = {editor.id: editor for editor in scenario.editors}
         start_url = resolve_url(scenario.start_path, self._origin)
         started = time.perf_counter()
         current_url = _document_note(self._navigation) if reuse_current_start else ""
@@ -232,7 +244,7 @@ class Replayer:
                 self._navigation.goto(start_url)
             else:
                 self._navigation.wait_ready()
-        except NavigationFailed as exc:
+        except (NavigationFailed, ActionFailed) as exc:
             raise RunAborted(f"возврат на start_path {start_url} не удался: {exc}") from exc
         return_start_ms = (time.perf_counter() - started) * 1000.0
         self._return_start_ms = return_start_ms
@@ -246,11 +258,21 @@ class Replayer:
             if number > 1 and self._step_delay_ms > 0 and not continuous_scroll:
                 time.sleep(self._step_delay_ms / 1000.0)
             next_step = scenario.steps[number] if number < len(scenario.steps) else None
+            if step.type is StepType.DIALOG and (
+                previous is None or previous.type is StepType.DIALOG
+            ):
+                raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
+            dialog_response = (
+                _dialog_response(next_step, number + 1)
+                if next_step is not None and next_step.type is StepType.DIALOG
+                else None
+            )
             wait_after = not (
                 next_step is not None
                 and step.type is StepType.SCROLL
                 and next_step.type is StepType.SCROLL
             )
+            wait_after = wait_after and dialog_response is None
             readiness_baseline = (
                 _scroll_group_duration_ms(scenario.steps, number)
                 if wait_after and step.type is StepType.SCROLL
@@ -261,6 +283,7 @@ class Replayer:
                 number,
                 wait_after=wait_after,
                 readiness_baseline_ms=readiness_baseline,
+                dialog_response=dialog_response,
             )
             self._completed_steps.append(timing)
             if self._observer is not None:
@@ -279,6 +302,7 @@ class Replayer:
         *,
         wait_after: bool = True,
         readiness_baseline_ms: float | None = None,
+        dialog_response: tuple[bool, str | None] | None = None,
     ) -> StepTiming:
         """Диспетчер по типу шага (таксономия AD-6) с разложением окна шага (AD-7).
 
@@ -311,40 +335,84 @@ class Replayer:
         ready_s = 0.0
         action_s = 0.0
         try:
+            if dialog_response is not None:
+                accept, prompt_value = dialog_response
+                action_s += _measure_s(lambda: gateway.arm_dialog(accept, prompt_value))
             if step.type is StepType.NAVIGATE:
                 ready_s += self._execute_navigate(step, number)
             elif step.type is StepType.CLICK:
+                editor = self._editors.get(step.editor) if step.editor is not None else None
+                choice = None
+                if editor is not None and step.value is not None:
+                    choice_started = time.perf_counter()
+                    choice = self._next_choice(step, editor)
+                    action_s += time.perf_counter() - choice_started
+                choice_step = choice[0] if choice is not None else step
+                click_started = time.perf_counter()
+                try:
+                    self._execute_targeted(
+                        choice_step,
+                        number,
+                        lambda t, hint: _dispatch_choice(
+                            gateway.click,
+                            t,
+                            timeout,
+                            choice=choice is not None,
+                            hint=hint,
+                        ),
+                        hint_override=_chain_hint(step),
+                    )
+                except RunAborted:
+                    if not _is_toast_click(step):
+                        raise
+                    _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск")
+                finally:
+                    action_s += time.perf_counter() - click_started
+                if choice is not None and choice_step.editor is not None:
+                    self._editor_cursors[choice_step.editor] = choice[1]
+            elif step.type is StepType.DOUBLE_CLICK:
                 action_s += _measure_s(
                     lambda: self._execute_targeted(
                         step,
                         number,
                         lambda t, hint: _dispatch_candidate(
-                            gateway.click, t, timeout, hint=hint
+                            gateway.double_click, t, timeout, hint=hint
                         ),
                     )
                 )
+            elif step.type is StepType.DIALOG:
+                _dialog_response(step, number)
             elif step.type is StepType.TYPE:
                 value = _require_value(step, number)
                 action_s += _measure_s(
                     lambda: self._execute_targeted(
                         step,
                         number,
-                        lambda t, hint: _dispatch_candidate(
-                            gateway.enter_text, t, value, timeout, hint=hint
+                        lambda t, hint: self._execute_type(
+                            step, t, hint, value, timeout
                         ),
                     )
                 )
             elif step.type is StepType.SELECT_OPTION:
                 value = _require_value(step, number)
+                editor = self._editors.get(step.editor) if step.editor is not None else None
+                selected = (
+                    self._next_select_value(step, editor)
+                    if editor is not None
+                    else (value, None)
+                )
+                select_step = replace(step, value=selected[0])
                 action_s += _measure_s(
                     lambda: self._execute_targeted(
-                        step,
+                        select_step,
                         number,
                         lambda t, hint: _dispatch_candidate(
-                            gateway.select_option, t, value, timeout, hint=hint
+                            gateway.select_option, t, selected[0], timeout, hint=hint
                         ),
                     )
                 )
+                if editor is not None and selected[1] is not None:
+                    self._editor_cursors[editor.id] = selected[1]
             elif step.type is StepType.HOVER:
                 # Best-effort наведение (follow-up D-2(vii)): hover не мутирует
                 # состояние страницы, поэтому исчерпание кандидатов (RunAborted
@@ -396,12 +464,14 @@ class Replayer:
                 )
             else:  # не встречается: типы закрыты перечислением; защита от тихого пропуска
                 raise RunAborted(f"шаг {number}: тип '{step.type.value}' пока не исполним")
+            if dialog_response is not None:
+                action_s += _measure_s(lambda: gateway.consume_dialog_response(timeout))
+            if step.type is not StepType.NAVIGATE and wait_after:
+                ready_s += self._wait_after_action(number)
         except ActionFailed as exc:
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): {exc}{_targets_note(step)}"
             ) from exc
-        if step.type is not StepType.NAVIGATE and wait_after:
-            ready_s += self._wait_after_action(number)
         window_s = time.perf_counter() - window_started
         duration_ms = window_s * 1000.0
         ready_ms = ready_s * 1000.0
@@ -450,8 +520,107 @@ class Replayer:
             ) from exc
         return time.perf_counter() - started
 
+    def _read_editor_value(
+        self, editor: Editor, hint: str | None
+    ) -> str | None:
+        if not editor.targets:
+            return None
+        try:
+            raw = _dispatch_read(
+                self._navigation.read_value,
+                editor.targets[0],
+                _EDITOR_READ_TIMEOUT_MS,
+                hint=hint,
+            )
+        except (TargetNotFound, StrictAmbiguity):
+            return None
+        return raw if isinstance(raw, str) else None
+
+    def _next_select_value(
+        self, step: Step, editor: Editor
+    ) -> tuple[str, int]:
+        current = self._read_editor_value(
+            replace(editor, targets=step.targets), _chain_hint(step)
+        )
+        selected, cursor = select_history_value(
+            editor.history, current, self._editor_cursors.get(editor.id)
+        )
+        _resolve_debug_log(
+            f"select editor={editor.id}: текущее={current!r}, выбрано={selected!r}"
+        )
+        return selected, cursor
+
+    def _next_choice(self, step: Step, editor: Editor) -> tuple[Step, int]:
+        boolean = step.before_value in {"true", "false"} and step.value in {"true", "false"}
+        state_targets = step.targets if boolean else editor.targets
+        current = self._read_editor_value(
+            replace(editor, targets=state_targets), _chain_hint(step)
+        )
+        selected, cursor = select_history_value(
+            editor.history, current, self._editor_cursors.get(editor.id)
+        )
+        legacy_single = (
+            step.before_value is None
+            and len(editor.history) == 1
+            and editor.history[0].before == editor.history[0].after
+        )
+        if boolean or legacy_single:
+            return replace(step, value=selected), cursor
+        preferred = [Target(TargetKind.TEXT, selected), Target(TargetKind.LABEL, selected)]
+        original = (
+            step.targets
+            if step.value == selected
+            or any(
+                target.kind in {TargetKind.TEXT, TargetKind.LABEL}
+                and target.value == selected
+                for target in step.targets
+            )
+            else ()
+        )
+        targets = tuple(preferred + [target for target in original if target not in preferred])
+        return replace(step, targets=targets, value=selected), cursor
+
+    def _execute_type(
+        self,
+        step: Step,
+        target: Target,
+        hint: str | None,
+        value: str,
+        timeout_ms: int,
+    ) -> None:
+        editor = self._editors.get(step.editor) if step.editor is not None else None
+        if editor is None:
+            _dispatch_type(
+                self._navigation.enter_text,
+                target,
+                value,
+                timeout_ms,
+                step.before_value,
+                None,
+                None,
+                hint,
+            )
+            return
+        cursor = _dispatch_type(
+            self._navigation.enter_text,
+            target,
+            value,
+            timeout_ms,
+            None,
+            editor.history,
+            self._editor_cursors.get(editor.id),
+            hint,
+        )
+        if cursor is not None:
+            self._editor_cursors[editor.id] = cursor
+
     def _execute_targeted(
-        self, step: Step, number: int, perform: Callable[[Target, str | None], None]
+        self,
+        step: Step,
+        number: int,
+        perform: Callable[[Target, str | None], None],
+        *,
+        hint_override: str | None = None,
     ) -> None:
         """Перебор целей строго в порядке массива (порядок записи = приоритет).
 
@@ -468,7 +637,9 @@ class Replayer:
         гейт использует его как подсказку разрешения при кратных видимых клонах;
         у шага без цепочного css-кандидата кандидаты диспетчируются дословно
         прежним вызовом (совместимость с подменами прежней сигнатуры). Якорь не
-        исполняется сам и в перебор нового кандидата не добавляет.
+        исполняется сам и в перебор нового кандидата не добавляет. При выборе
+        другого значения hint_override сохраняет popup-якорь исходного choice-шага,
+        даже если его структурный target больше не участвует в переборе.
 
         Не найденный за таймаут кандидат уступает следующему; StrictAmbiguity
         («strict mode violation» — типизированный подкласс ActionFailed,
@@ -489,8 +660,31 @@ class Replayer:
         _execute).
         """
 
-        self._materialize_probe(step, number)
-        hint = _chain_hint(step)
+        targets = (
+            step.targets
+            if step.type is StepType.CLICK and step.editor is not None
+            else _with_text_aliases(
+                step.targets, self._text_aliases, tuple(self._editors.values())
+            )
+        )
+        if step.type is StepType.DOUBLE_CLICK and any(
+            ".cell_editable" in target.value for target in targets
+        ):
+            exact = next(
+                (
+                    target
+                    for target in reversed(targets)
+                    if target.kind is TargetKind.CSS and " > " in target.value
+                ),
+                None,
+            )
+            if exact is not None:
+                targets = (exact, *(target for target in targets if target != exact))
+        if _is_toast_click(step) and not self._navigation.targets_present(targets):
+            _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск без зонда")
+            return
+        self._materialize_probe(step, number, targets)
+        hint = _chain_hint(step) if hint_override is None else hint_override
         document = _document_note(self._navigation)
         _resolve_debug_log(
             f"шаг {number} ({step.type.value}): якорь шага="
@@ -498,7 +692,8 @@ class Replayer:
             + (f"; документ={document!r}" if document else "")
         )
         tried: list[str] = []
-        for target in step.targets:
+        failure_states: list[str] = []
+        for target in targets:
             try:
                 perform(target, hint)
                 _resolve_debug_log(
@@ -511,8 +706,13 @@ class Replayer:
                     f"отклонён ({type(exc).__name__})"
                 )
                 tried.append(f"{target.kind.value}={target.value!r}")
+                state = str(exc).partition("; состояние:")[2].strip()
+                if state:
+                    failure_states.append(f"{target.kind.value}={target.value!r}: {state}")
         if tried:
-            diagnostics = _exhaustion_diagnostics(self._navigation, step.targets)
+            diagnostics = _exhaustion_diagnostics(self._navigation, targets)
+            if failure_states:
+                diagnostics += "; состояния целей: " + "; ".join(failure_states)
             _resolve_debug_log(f"шаг {number}: цели исчерпаны{diagnostics}")
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): цель не найдена; "
@@ -521,7 +721,9 @@ class Replayer:
             )
         raise RunAborted(f"шаг {number} ({step.type.value}): цель не найдена (кандидаты не заданы)")
 
-    def _materialize_probe(self, step: Step, number: int) -> None:
+    def _materialize_probe(
+        self, step: Step, number: int, targets: Sequence[Target] | None = None
+    ) -> None:
         """Пред-проверка и зонд материализации перед перебором (follow-up V-1).
 
         Запускается только для click/hover/select_option и только когда ВСЕ
@@ -541,7 +743,8 @@ class Replayer:
             return
         if step.type not in _PROBE_STEP_TYPES:
             return
-        probe_targets = [t for t in step.targets if t.kind in _PROBE_TARGET_KINDS]
+        targets = step.targets if targets is None else targets
+        probe_targets = [t for t in targets if t.kind in _PROBE_TARGET_KINDS]
         if not probe_targets:
             return
         if self._navigation.targets_present(probe_targets):
@@ -549,12 +752,12 @@ class Replayer:
         # Выход зонда — по ЛЮБОЙ цели шага (frozen V-1): семантический кандидат
         # (test-id/label), присутствовавший с самого начала или появившийся при
         # прокрутке, завершает зонд немедленно; штатный перебор исполнит его первым.
-        self._navigation.probe_materialize(step.targets, self._materialize_probe_max_ms)
+        self._navigation.probe_materialize(targets, self._materialize_probe_max_ms)
         self._materialize_probe_steps.append(number)
 
 
 def _dispatch_candidate(
-    call: Callable[..., None], target: Target, *args: object, hint: str | None
+    call: Callable[..., object], target: Target, *args: object, hint: str | None
 ) -> None:
     """Вызов элементной операции гейта для одного кандидата перебора (follow-up
     V-3): вычисленный структурный якорь передаётся ключевым словом hint; без
@@ -567,6 +770,103 @@ def _dispatch_candidate(
         call(target, *args, hint=hint)
 
 
+def _dispatch_choice(
+    call: Callable[..., object],
+    target: Target,
+    timeout_ms: int,
+    *,
+    choice: bool,
+    hint: str | None,
+) -> None:
+    if not choice:
+        _dispatch_candidate(call, target, timeout_ms, hint=hint)
+        return
+    call(target, timeout_ms, hint=hint, choice=True)
+
+
+def _dispatch_read(
+    call: Callable[..., object], target: Target, timeout_ms: int, hint: str | None
+) -> object:
+    if hint is None:
+        return call(target, timeout_ms)
+    return call(target, timeout_ms, hint=hint)
+
+
+def _dispatch_type(
+    call: Callable[..., int | None],
+    target: Target,
+    value: str,
+    timeout_ms: int,
+    before_value: str | None,
+    editor_history: Sequence[ValueChange] | None,
+    editor_cursor: int | None,
+    hint: str | None,
+) -> int | None:
+    if editor_history is not None:
+        return call(
+            target,
+            value,
+            timeout_ms,
+            editor_history=editor_history,
+            editor_cursor=editor_cursor,
+            hint=hint,
+        )
+    if before_value is None:
+        _dispatch_candidate(call, target, value, timeout_ms, hint=hint)
+        return None
+    return call(target, value, timeout_ms, before_value=before_value, hint=hint)
+
+
+def _text_aliases(steps: Sequence[Step]) -> dict[str, tuple[str, ...]]:
+    aliases: dict[str, list[str]] = {}
+    for step in steps:
+        if step.type is not StepType.TYPE or step.before_value is None or step.value is None:
+            continue
+        before = step.before_value
+        after = step.value
+        if before and after and before != after:
+            for current, other in ((before, after), (after, before)):
+                values = aliases.setdefault(current, [])
+                if other not in values:
+                    values.append(other)
+    return {value: tuple(others) for value, others in aliases.items()}
+
+
+def _with_text_aliases(
+    targets: Sequence[Target],
+    aliases: dict[str, tuple[str, ...]],
+    editors: Sequence[Editor] = (),
+) -> tuple[Target, ...]:
+    expanded: list[Target] = []
+    for target in targets:
+        expanded.append(target)
+        if target.kind is not TargetKind.TEXT:
+            continue
+        matching = [
+            editor
+            for editor in editors
+            if any(
+                target.value in {change.before, change.after}
+                for change in editor.history
+            )
+        ]
+        if len(matching) > 1:
+            continue
+        values = (
+            tuple(
+                value
+                for change in matching[0].history
+                for value in (change.before, change.after)
+            )
+            if matching
+            else aliases.get(target.value, ())
+        )
+        for value in values:
+            if value and value != target.value:
+                expanded.append(Target(kind=TargetKind.TEXT, value=value))
+    return tuple(expanded)
+
+
 def _chain_hint(step: Step) -> str | None:
     """Структурный якорь шага (follow-up V-3): последний кандидат kind=css,
     чьё value является цепочкой (« > ») — замыкающий позиционный css-путь
@@ -577,6 +877,12 @@ def _chain_hint(step: Step) -> str | None:
         if target.kind is TargetKind.CSS and " > " in target.value:
             return target.value
     return None
+
+
+def _is_toast_click(step: Step) -> bool:
+    return step.type is StepType.CLICK and any(
+        "Vue-Toastification__" in target.value for target in step.targets
+    )
 
 
 def _targets_note(step: Step) -> str:
@@ -673,9 +979,16 @@ def _require_value(step: Step, number: int) -> str:
     return step.value
 
 
+def _dialog_response(step: Step, number: int) -> tuple[bool, str | None]:
+    key = _require_key(step, number)
+    if key not in {"Enter", "Escape"}:
+        raise RunAborted(f"шаг {number} (dialog): key должен быть Enter или Escape")
+    return key == "Enter", step.value
+
+
 def _require_key(step: Step, number: int) -> str:
     if step.key is None:  # не встречается после строгой валидации; защита типов
-        raise RunAborted(f"шаг {number}: keypress без key")
+        raise RunAborted(f"шаг {number}: {step.type.value} без key")
     return step.key
 
 

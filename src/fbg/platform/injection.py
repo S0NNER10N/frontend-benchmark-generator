@@ -1,8 +1,9 @@
 """Механика перехвата действий: инжектируемый скрипт слушателей (AD-4, AD-5).
 
 В режиме OFF скрипт не устанавливает слушатели и ничего не буферизует. В RECORD
-capture-слушатели действий (клик, фокус/увод
-фокуса, ввод с снимком значения, клавиши, выбор опции нативного select,
+capture-слушатели действий (клик и двойной клик, фокус/увод
+фокуса, ввод в input/textarea/contenteditable со снимками начального и конечного значений,
+клавиши, выбор опции нативного select,
 наведение с дедупликацией подряд идущих сигнатур, прокрутка окна и элементов, пара
 dragstart/dragend HTML5-переноса) наполняют буфер страницы; значение
 пароля маскируется на странице, решение о шагах принимает core.recorder;
@@ -146,13 +147,38 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const kind = (element.getAttribute('type') || 'text').toLowerCase();
     return FIELD_TYPES.indexOf(kind) !== -1;
   };
+  const isEditingField = (element) => isTextField(element) ||
+    Boolean(element && element.isContentEditable === true);
+  const editingHost = (element) => {
+    if (isTextField(element)) return element;
+    if (!element || element.isContentEditable !== true ||
+        typeof element.closest !== 'function') return null;
+    return element.closest('[contenteditable]');
+  };
+  const editingValue = (element) => {
+    if (isTextField(element)) return String(element.value == null ? '' : element.value);
+    if (String(element.textContent == null ? '' : element.textContent).length === 0) return '';
+    return String(element.innerText == null ? '' : element.innerText);
+  };
+  const editingFactValue = (element) => {
+    const masked = isTextField(element) &&
+      (element.getAttribute('type') || 'text').toLowerCase() === 'password';
+    return masked ? '__FBG_MASKED__' : editingValue(element);
+  };
   const boundLabel = (element) => {
-    if (typeof element.id !== 'string' || element.id === '') return null;
-    const safe = element.id.replace(/[\\\\"]/g, '\\\\$&');
-    const node = document.querySelector('label[for="' + safe + '"]');
-    const raw = node ? (node.textContent || '') : '';
-    const clean = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
-    return clean.length > 0 ? clean : null;
+    const nodes = [];
+    if (typeof element.id === 'string' && element.id !== '') {
+      const safe = element.id.replace(/[\\\\"]/g, '\\\\$&');
+      nodes.push(...document.querySelectorAll('label[for="' + safe + '"]'));
+    }
+    const nested = element.closest ? element.closest('label') : null;
+    if (nested && !nodes.includes(nested)) nodes.push(nested);
+    for (const node of nodes) {
+      const raw = node.textContent || '';
+      const clean = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
+      if (clean.length > 0) return clean;
+    }
+    return null;
   };
   // Css-кандидат дескриптора: тег в нижнем регистре + валидные классы элемента.
   // Регулярка с якорями страхует селектор от инъекции произвольными классами.
@@ -162,6 +188,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
   // класса css-кандидата не даёт.
   const VOLATILE_FIELD_CLASSES = new Set([
     'v-field--active', 'v-field--dirty', 'v-field--focused',
+    'cell_selected', 'cell_active',
   ]);
   const cssOf = (element) => {
     if (!element || typeof element.tagName !== 'string') return null;
@@ -278,7 +305,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
     // text-кандидатами, сжигающими таймаут готовности на реплее; цель поля
     // собирается его собственными атрибутами без текста по построению.
     const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
-    if (tag === 'SELECT' || isTextField(element)) return null;
+    if (tag === 'SELECT' || isEditingField(element)) return null;
     const parts = [];
     for (const child of element.children) {
       const raw = child.innerText || child.textContent || '';
@@ -311,8 +338,65 @@ _RECORD_SOURCE: Final[str] = """(() => {
     if (typeof labelled.matches !== 'function') return null;
     return labelled.matches(LABEL_CONTROL_SELECTOR) ? labelled : null;
   };
+  const isChoiceInput = (element) => element instanceof HTMLInputElement &&
+    (element.type === 'radio' || element.type === 'checkbox');
+  const choiceControlOf = (element) => {
+    if (isChoiceInput(element)) return element;
+    const label = element.closest ? element.closest('label') : null;
+    if (label && isChoiceInput(label.control)) return label.control;
+    return element.closest ? element.closest(
+      'option, [role="option"], [role="menuitemradio"], [role="menuitemcheckbox"]'
+    ) : null;
+  };
+  const choiceKind = (element) => {
+    const control = choiceControlOf(element);
+    if (!control) return null;
+    if (control instanceof HTMLInputElement) return control.type;
+    return control.hasAttribute('aria-checked') ? 'checkbox' : 'option';
+  };
+  const choiceBefore = (element) => {
+    const control = choiceControlOf(element);
+    if (!control) return null;
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      return String(control.checked);
+    }
+    if (control instanceof HTMLInputElement && control.type === 'radio') {
+      const cell = control.closest('.cell_editable');
+      if (!cell) return null;
+      const selected = Array.from(cell.querySelectorAll('input[type="radio"]')).find(
+        input => input.name === control.name && input.checked
+      );
+      return selected ? boundLabel(selected) : null;
+    }
+    return control.hasAttribute('aria-checked')
+      ? String(control.getAttribute('aria-checked') === 'true') : null;
+  };
+  const choiceValue = (element) => {
+    const control = choiceControlOf(element);
+    if (!control) return null;
+    if (choiceKind(element) === 'checkbox') {
+      const before = choiceBefore(element);
+      return before === null ? null : String(before !== 'true');
+    }
+    let raw = element === control ? '' : (element.textContent || '');
+    if (!raw.trim()) raw = isChoiceInput(control)
+      ? (boundLabel(control) || '') : (control.textContent || '');
+    const clean = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
+    return clean.length > 0 ? clean : null;
+  };
+  const editorPathOf = (element) => {
+    const cell = element.closest ? element.closest('.cell_editable') : null;
+    return cell ? cssPathOf(cell) : null;
+  };
+  const editorValueOf = (element) => {
+    const cell = element.closest ? element.closest('.cell_editable') : null;
+    if (!cell) return null;
+    const before = choiceBefore(element);
+    if (before !== null) return before;
+    return String(cell.innerText || cell.textContent || '').replace(/\\s+/g, ' ').trim();
+  };
   const describe = (element) => {
-    const field = isTextField(element);
+    const field = isEditingField(element);
     // Поле целим только по его собственным атрибутам: closest к предкам дал бы
     // обёртку, fill по которой невозможен; клики сохраняют поведение с предками.
     const scoped = element.closest ? element.closest('[data-testid]') : null;
@@ -330,9 +414,10 @@ _RECORD_SOURCE: Final[str] = """(() => {
     // демотированный text с его префиксом рядом → css-путь (замыкает всегда);
     // канон порядка живёт в _interaction_targets сборщика.
     const owner = field ? null : labelOwner(element, labelled);
+    const semanticLabel = owner ? owner.getAttribute('aria-label') : boundLabel(element);
     const label = field
       ? (element.getAttribute('aria-label') || boundLabel(element))
-      : (text.length > 0 || owner === null ? null : owner.getAttribute('aria-label'));
+      : (text.length > 0 ? null : semanticLabel);
     const placeholder = field ? (element.getAttribute('placeholder') || null) : null;
     return {
       test_id: field
@@ -345,13 +430,36 @@ _RECORD_SOURCE: Final[str] = """(() => {
       css_path: cssPathOf(element),
     };
   };
+  const selectValues = new WeakMap();
+  let lastChoiceLabel = null;
   document.addEventListener('click', (event) => {
     const element = event.target;
+    if (event.detail > 1) return;
     if (!element || typeof element.closest !== 'function') return;
+    if (element instanceof HTMLSelectElement) selectValues.set(element, element.value);
+    const control = choiceControlOf(element);
+    if (isChoiceInput(control) && lastChoiceLabel &&
+        lastChoiceLabel.control === control && event.timeStamp - lastChoiceLabel.t <= 500) {
+      lastChoiceLabel = null;
+      return;
+    }
     const described = describe(element);
+    const value = choiceValue(element);
+    const label = element.closest('label');
+    lastChoiceLabel = value && label && label.control === control
+      ? { control: control, t: event.timeStamp } : null;
     buffer.push({
       type: 'click',
       epoch: epoch,
+      detail: event.detail,
+      choice_value: value,
+      choice_before: choiceBefore(element),
+      choice_kind: choiceKind(element),
+      choice_list: Boolean(element.closest(
+        '[role="combobox"], [aria-haspopup="listbox"], [aria-expanded], .dropdown-icon'
+      )),
+      editor_css_path: editorPathOf(element),
+      editor_value: editorValueOf(element),
       test_id: described.test_id,
       label: described.label,
       text: described.text,
@@ -370,31 +478,56 @@ _RECORD_SOURCE: Final[str] = """(() => {
     });
     flush(false);
   }, true);
-  document.addEventListener('focusin', (event) => {
+  document.addEventListener('dblclick', (event) => {
     const element = event.target;
-    if (!isTextField(element) || typeof element.closest !== 'function') return;
+    if (!element || typeof element.closest !== 'function') return;
+    const described = describe(element);
+    buffer.push({
+      type: 'dblclick',
+      epoch: epoch,
+      editor_css_path: editorPathOf(element),
+      editor_value: editorValueOf(element),
+      test_id: described.test_id,
+      label: described.label,
+      text: described.text,
+      css: described.css,
+      text_matches: textMatches(described.text),
+      text_parts: textPartsOf(element),
+      css_path: described.css_path,
+      t: eventTime(event),
+    });
+    flush(false);
+  }, true);
+  document.addEventListener('focusin', (event) => {
+    if (event.target instanceof HTMLSelectElement) {
+      selectValues.set(event.target, event.target.value);
+    }
+    const element = editingHost(event.target);
+    if (!element || typeof element.closest !== 'function') return;
     const described = describe(element);
     buffer.push({
       type: 'field_focus',
       epoch: epoch,
       t: eventTime(event),
+      editor_css_path: editorPathOf(element),
+      value: editingFactValue(element),
       test_id: described.test_id,
       label: described.label,
       placeholder: described.placeholder,
       css: described.css,
+      css_path: described.css_path,
     });
     flush(false);
   }, true);
   document.addEventListener('focusout', (event) => {
-    if (!isTextField(event.target)) return;
+    if (!editingHost(event.target)) return;
     buffer.push({ type: 'field_end', epoch: epoch, t: eventTime(event) });
     flush(false);
   }, true);
   document.addEventListener('input', (event) => {
-    const element = event.target;
-    if (!isTextField(element)) return;
-    const masked = (element.getAttribute('type') || 'text').toLowerCase() === 'password';
-    const value = masked ? '__FBG_MASKED__' : String(element.value == null ? '' : element.value);
+    const element = editingHost(event.target);
+    if (!element) return;
+    const value = editingFactValue(element);
     // Снимок самодостаточен: фокус мог начаться до старта записи (автофокус,
     // возобновление stop→start) — факты field_focus такого периода могли не
     // дожить до приёмника, дескриптор в снимке позволяет собрать шаг.
@@ -403,11 +536,13 @@ _RECORD_SOURCE: Final[str] = """(() => {
       type: 'field_input',
       epoch: epoch,
       t: eventTime(event),
+      editor_css_path: editorPathOf(element),
       value: value,
       test_id: described.test_id,
       label: described.label,
       placeholder: described.placeholder,
       css: described.css,
+      css_path: described.css_path,
     });
     flush(false);
   }, true);
@@ -426,13 +561,19 @@ _RECORD_SOURCE: Final[str] = """(() => {
     // элемента: реплей вызывает locator.select_option, осмысленный лишь на
     // нём; кастомные выпадашки компонентных библиотек записываются своими
     // кликами.
+    const value = String(element.value == null ? '' : element.value);
+    const before = selectValues.has(element) ? selectValues.get(element) : value;
+    selectValues.set(element, value);
     buffer.push({
       type: 'select',
       epoch: epoch,
-      value: String(element.value == null ? '' : element.value),
+      value: value,
+      before_value: before,
+      editor_css_path: editorPathOf(element),
       test_id: element.getAttribute('data-testid') || null,
       label: element.getAttribute('aria-label') || boundLabel(element),
       css: cssOf(element),
+      css_path: cssPathOf(element),
       // Метка события (D-2(iii)): закрывает серию наведений по порогу сборщика.
       t: eventTime(event),
     });

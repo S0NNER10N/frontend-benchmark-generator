@@ -38,6 +38,10 @@ def _click_fact(**overrides: object) -> dict[str, object]:
     )
 
 
+def _double_click_fact(**overrides: object) -> dict[str, object]:
+    return _click_fact(type="dblclick", **overrides)
+
+
 def _field_focus_fact(**overrides: object) -> dict[str, object]:
     return _fact(
         {
@@ -178,6 +182,12 @@ def _dialog_fact(method: str = "alert") -> dict[str, object]:
     """Диагностический факт нативного диалога: шагов не создаёт (OQ-3, R8)."""
 
     return {"type": "dialog", "method": method}
+
+
+def _dialog_result_fact(accepted: bool = True, **overrides: object) -> dict[str, object]:
+    """Факт CDP-исхода нативного диалога; value необязателен, включая пустой."""
+
+    return _fact({"type": "dialog_result", "accepted": accepted, "t": None}, **overrides)
 
 
 def _download_fact() -> dict[str, object]:

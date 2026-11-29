@@ -68,7 +68,7 @@ def test_ready_requires_stable_layout_and_quiet_window(clock: list[float]) -> No
     PageReadiness(page).wait()
 
     assert page.evaluations > 10
-    assert clock[0] >= 1.0
+    assert 0.5 <= clock[0] < 1.0
 
 
 def test_pending_request_delays_readiness(clock: list[float]) -> None:

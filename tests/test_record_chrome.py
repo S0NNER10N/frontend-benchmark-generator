@@ -34,6 +34,7 @@ text-конкатенатом.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -45,11 +46,12 @@ from typing import Any, Final, cast
 import pytest
 
 from fbg.cli.main import _capture_ready_facts, _record_loop
+from fbg.core.benchmark.errors import RunAborted
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.recorder import build_scenario, collect_steps
 from fbg.core.replayer.replayer import Replayer
 from fbg.core.reporting.render import write_report
-from fbg.models.report import EnvProfile, Outcome, parse_report
+from fbg.models.report import EnvProfile, Outcome, parse_report, serialize_report
 from fbg.models.scenario import (
     MASKED_VALUE,
     Coords,
@@ -207,6 +209,246 @@ _ALERT_PAGE: Final[str] = """<!doctype html>
   <script>
     document.getElementById('alerter').addEventListener('click', () => {
       alert('Диалог во время записи');
+    });
+  </script>
+</body>
+</html>
+"""
+
+_EDITING_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <table><tbody><tr><td id="cell" data-testid="edit-cell"
+    style="width:180px;height:36px;border:1px solid #888;">Исходная ячейка</td></tr></tbody></table>
+  <div id="note" contenteditable="true" data-testid="plain-note"
+    style="width:240px;min-height:32px;border:1px solid #aaa;"></div>
+  <script>
+    window.cellClicks = 0;
+    window.cellDoubleClicks = 0;
+    const cell = document.getElementById('cell');
+    cell.addEventListener('click', () => { window.cellClicks += 1; });
+    cell.addEventListener('dblclick', () => {
+      window.cellDoubleClicks += 1;
+      cell.contentEditable = 'true';
+      cell.focus();
+    });
+  </script>
+</body>
+</html>
+"""
+
+_VALUE_CYCLE_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <div id="cell" contenteditable="true" style="width:200px;height:36px;">4</div>
+  <script>
+    window.cellDoubleClicks = 0;
+    document.getElementById('cell').addEventListener('dblclick', () => {
+      window.cellDoubleClicks += 1;
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_CHECKBOX_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <div id="options">
+    <label class="options-item">Красный<input id="red" class="checkbox focus-element" type="checkbox"></label>
+    <label class="options-item">Синий<input id="blue" class="checkbox focus-element" type="checkbox"></label>
+  </div>
+</body>
+</html>
+"""
+
+
+_MULTI_MENU_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <button aria-label="Открыть список">Первый</button>
+  <div id="menu-first" hidden>Первый список</div>
+  <button aria-label="Открыть список">Второй</button>
+  <div id="menu-second" hidden>Второй список</div>
+  <script>
+    document.querySelectorAll('button').forEach((button, index) => {
+      button.addEventListener('click', () => {
+        document.getElementById(index === 0 ? 'menu-first' : 'menu-second').hidden = false;
+      });
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_TEXT_RETRY_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <button disabled>ванильное</button>
+  <button id="choice">ванильное</button>
+  <script>
+    window.choiceClicks = 0;
+    document.getElementById('choice').addEventListener('click', () => {
+      window.choiceClicks += 1;
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_COVERED_EDITOR_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8">
+<style>
+.cell_editable { position:relative; width:240px; height:60px; }
+.cell_editable::before {
+  content: attr(data-value); position:absolute; inset:0; z-index:1; background:white;
+}
+.cell_editable.is_editing::before { display:none; }
+textarea { width:220px; height:40px; }
+</style></head>
+<body>
+  <div id="cell" class="cell_editable cell cell_body text" data-value="2">
+    <textarea class="text-area focus-element">2</textarea>
+  </div>
+  <script>
+    window.cellDoubleClicks = 0;
+    document.getElementById('cell').addEventListener('dblclick', () => {
+      window.cellDoubleClicks += 1;
+      document.getElementById('cell').classList.add('is_editing');
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_CHOICE_EDITOR_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body>
+  <div id="cell" class="cell_editable" data-testid="choice-cell">ванильное</div>
+  <div id="duplicates"><span>ванильное</span><span>шоколадное</span></div>
+  <div id="menu" hidden>
+    <input id="vanilla" type="radio" name="flavor" checked hidden>
+    <label for="vanilla">ванильное</label>
+    <input id="chocolate" type="radio" name="flavor" hidden>
+    <label for="chocolate">шоколадное</label>
+  </div>
+  <script>
+    window.choiceHistory = [];
+    const cell = document.getElementById('cell');
+    const menu = document.getElementById('menu');
+    cell.addEventListener('dblclick', () => { menu.hidden = !menu.hidden; });
+    document.querySelectorAll('label').forEach(label => {
+      label.addEventListener('click', () => {
+        label.control.checked = true;
+        cell.textContent = label.textContent;
+        window.choiceHistory.push(label.textContent);
+        menu.hidden = true;
+      });
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+_CHECKBOX_EDITOR_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body>
+  <div id="cell" class="cell_editable" data-testid="color-cell">false</div>
+  <div id="menu" hidden>
+    <input id="red" type="checkbox" hidden>
+    <label for="red"><span class="option-text">Красный</span></label>
+    <input id="green" type="checkbox" hidden>
+    <label for="green"><span class="option-text">Зеленый</span></label>
+  </div>
+  <script>
+    const cell = document.getElementById('cell');
+    const menu = document.getElementById('menu');
+    const red = document.getElementById('red');
+    const green = document.getElementById('green');
+    cell.addEventListener('dblclick', () => { menu.hidden = !menu.hidden; });
+    for (const input of [red, green]) {
+      input.addEventListener('change', () => {
+        cell.textContent = String(input.checked);
+        menu.hidden = true;
+      });
+    }
+  </script>
+</body>
+</html>
+"""
+
+_HIDDEN_CHOICE_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <input id="vanilla" class="radio" type="radio" name="flavor" hidden>
+  <label for="vanilla"><span class="option-text">ванильное</span></label>
+</body>
+</html>
+"""
+
+
+_HTML_MODAL_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <button id="open" data-testid="open-modal">Открыть</button>
+  <div id="modal" role="dialog" aria-modal="true" aria-label="Подтверждение" hidden>
+    <button id="ok" data-testid="modal-ok">OK</button>
+    <button id="cancel" data-testid="modal-cancel">Cancel</button>
+  </div>
+  <output id="choice"></output>
+  <script>
+    const modal = document.getElementById('modal');
+    document.getElementById('open').addEventListener('click', () => { modal.hidden = false; });
+    for (const choice of ['ok', 'cancel']) {
+      document.getElementById(choice).addEventListener('click', () => {
+        document.getElementById('choice').textContent = choice;
+        modal.hidden = true;
+      });
+    }
+  </script>
+</body>
+</html>
+"""
+
+_NATIVE_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <button id="confirm" data-testid="native-confirm">Confirm</button>
+  <button id="prompt" data-testid="native-prompt">Prompt</button>
+  <button id="dismiss" data-testid="native-dismiss">Dismiss</button>
+  <button id="async" data-testid="native-async">Async dialog</button>
+  <button id="noop" data-testid="native-noop">No dialog</button>
+  <script>
+    window.nativeResults = {};
+    document.getElementById('confirm').addEventListener('click', () => {
+      window.nativeResults.confirm = confirm('native confirm secret message');
+    });
+    document.getElementById('prompt').addEventListener('click', () => {
+      window.nativeResults.prompt = prompt('native prompt secret message', 'default');
+    });
+    document.getElementById('dismiss').addEventListener('click', () => {
+      window.nativeResults.dismiss = confirm('native dismiss secret message');
+    });
+    document.getElementById('async').addEventListener('click', () => {
+      setTimeout(() => {
+        window.nativeResults.async = confirm('native async secret message');
+      }, 150);
     });
   </script>
 </body>
@@ -443,6 +685,17 @@ def record_site(
     (root / "form.html").write_text(_FORM_PAGE, encoding="utf-8")
     (root / "done.html").write_text(_DONE_PAGE, encoding="utf-8")
     (root / "alert.html").write_text(_ALERT_PAGE, encoding="utf-8")
+    (root / "editing.html").write_text(_EDITING_PAGE, encoding="utf-8")
+    (root / "value-cycle.html").write_text(_VALUE_CYCLE_PAGE, encoding="utf-8")
+    (root / "checkbox.html").write_text(_CHECKBOX_PAGE, encoding="utf-8")
+    (root / "multi-menu.html").write_text(_MULTI_MENU_PAGE, encoding="utf-8")
+    (root / "text-retry.html").write_text(_TEXT_RETRY_PAGE, encoding="utf-8")
+    (root / "covered-editor.html").write_text(_COVERED_EDITOR_PAGE, encoding="utf-8")
+    (root / "choice-editor.html").write_text(_CHOICE_EDITOR_PAGE, encoding="utf-8")
+    (root / "checkbox-editor.html").write_text(_CHECKBOX_EDITOR_PAGE, encoding="utf-8")
+    (root / "hidden-choice.html").write_text(_HIDDEN_CHOICE_PAGE, encoding="utf-8")
+    (root / "html-modal.html").write_text(_HTML_MODAL_PAGE, encoding="utf-8")
+    (root / "native.html").write_text(_NATIVE_PAGE, encoding="utf-8")
     (root / "pointer.html").write_text(_POINTER_PAGE, encoding="utf-8")
     (root / "nested-scroll.html").write_text(_NESTED_SCROLL_PAGE, encoding="utf-8")
     (root / "field-state.html").write_text(_FIELD_STATE_PAGE, encoding="utf-8")
@@ -488,6 +741,17 @@ def _open_record_session(portal_url: str) -> BrowserSession:
     session = BrowserSession(portal_url, headless=True)
     try:
         session.open(injection_mode=InjectionMode.RECORD)
+    except SessionError as exc:
+        session.close()
+        pytest.skip(f"системный Chrome недоступен: {exc}")
+    session.confirm_login()
+    return session
+
+
+def _open_replay_session(portal_url: str) -> BrowserSession:
+    session = BrowserSession(portal_url, headless=True)
+    try:
+        session.open()
     except SessionError as exc:
         session.close()
         pytest.skip(f"системный Chrome недоступен: {exc}")
@@ -1140,44 +1404,655 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
         session.close()
 
 
-def test_chrome_native_alert_is_diag_fact_dismissed_and_no_step(
+def test_chrome_native_alert_records_user_accept_as_dialog_step(
     record_site: tuple[str, Path],
 ) -> None:
-    """Матрица «нативный диалог» живой записью: alert во время записи даёт
-    диагностический факт {type: dialog, method} — шагов он не создаёт (клик по
-    кнопке доходит capture-доставкой и остаётся единственным шагом); диалог
-    закрыт dismiss (прежнее авто-поведение окна), запись продолжается — страница
-    отвечает после диалога."""
-
     origin, _root = record_site
     session = _open_record_session(f"{origin}/alert.html")
     try:
-        page = session._page
-        assert page is not None
-        rect = page.evaluate(
-            "() => { const r = document.getElementById('alerter')"
-            ".getBoundingClientRect();"
-            " return [r.x + r.width / 2, r.y + r.height / 2]; }"
-        )
-        assert isinstance(rect, list) and len(rect) == 2
-        mouse = page.mouse
-        mouse.move(float(rect[0]), float(rect[1]))
-        mouse.down()
-        mouse.up()
+        page = cast("Any", session._page)
+        page.once("dialog", lambda dialog: dialog.accept())
+        _mouse_click_center(session, "#alerter")
 
+        facts = _drain_until(session, lambda c: _has_fact_of_type(c, "dialog_result"))
+
+        assert [fact for fact in facts if fact.get("type") == "dialog"] == [
+            {"type": "dialog", "method": "alert"}
+        ]
+        steps = collect_steps(facts)
+        assert [step.type for step in steps] == [StepType.CLICK, StepType.DIALOG]
+        assert steps[1].key == "Enter"
+        assert "Диалог во время записи" not in serialize_scenario(
+            build_scenario("/alert.html", Viewport(width=1280, height=800), steps)
+        )
+        assert page.evaluate("() => 1") == 1
+    finally:
+        session.close()
+
+
+def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/editing.html")
+    try:
+        page = cast("Any", session._page)
+        page.dblclick("#cell")
+        page.keyboard.press("Control+A")
+        page.keyboard.type("temporary")
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.click("#note")
+        page.keyboard.type("plain text")
         facts = _drain_until(
             session,
-            lambda c: _has_fact_of_type(c, "dialog") and _has_fact_of_type(c, "click"),
+            lambda c: any(
+                fact.get("type") == "field_input" and fact.get("value") == "plain text"
+                for fact in c
+            ),
         )
-        dialog_facts = [fact for fact in facts if fact.get("type") == "dialog"]
-        assert dialog_facts == [{"type": "dialog", "method": "alert"}]
 
         steps = collect_steps(facts)
-        assert [step.type.value for step in steps] == ["click"]
-        assert steps[0].transition is Transition.NONE  # исхода диалог не даёт
+        assert [step.type for step in steps] == [
+            StepType.DOUBLE_CLICK,
+            StepType.TYPE,
+            StepType.CLICK,
+            StepType.TYPE,
+        ]
+        assert steps[1].value == ""
+        assert steps[3].value == "plain text"
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/editing.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+        assert scenario.schema_version == 6
+    finally:
+        session.close()
 
-        # Диалог закрыт dismiss: страница исполняет JS — запись продолжается.
-        assert page.evaluate("() => 1") == 1
+    session = _open_replay_session(f"{origin}/editing.html")
+    try:
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        page = cast("Any", session._page)
+        assert page.evaluate("() => window.cellDoubleClicks") == 1
+        assert page.evaluate("() => window.cellClicks") == 2
+        assert page.evaluate("() => document.getElementById('cell').textContent") == ""
+        assert page.evaluate("() => document.getElementById('note').innerText") == "plain text"
+    finally:
+        session.close()
+
+
+def test_chrome_covered_textarea_double_click_targets_cell_then_fills(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/covered-editor.html")
+    try:
+        target = Target(TargetKind.CSS, "textarea.text-area.focus-element")
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario(
+                    "/covered-editor.html",
+                    Viewport(width=1280, height=800),
+                    [
+                        Step(
+                            id="ab977e0f-c07c-4996-a58e-b556578ad768",
+                            type=StepType.DOUBLE_CLICK,
+                            targets=(target,),
+                        ),
+                        Step(
+                            id="ad58a20d-857c-4c4c-a7a6-e69c396ba1dc",
+                            type=StepType.TYPE,
+                            targets=(target,),
+                            value="6",
+                        ),
+                    ],
+                )
+            )
+        )
+
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+
+        page = cast("Any", session._page)
+        assert page.evaluate("() => window.cellDoubleClicks") == 1
+        assert page.locator("textarea").input_value() == "6"
+    finally:
+        session.close()
+
+
+def test_chrome_covered_textarea_type_reactivates_cell_then_fills(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/covered-editor.html")
+    try:
+        target = Target(TargetKind.CSS, "textarea.text-area.focus-element")
+        scenario = build_scenario(
+            "/covered-editor.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="b76dd27e-a12a-4e4b-aeb1-4b94a2195276",
+                    type=StepType.TYPE,
+                    targets=(target,),
+                    value="6",
+                )
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+
+        page = cast("Any", session._page)
+        assert page.evaluate("() => window.cellDoubleClicks") == 1
+        assert page.locator("textarea").input_value() == "6"
+    finally:
+        session.close()
+
+
+def test_chrome_before_after_value_and_text_alias_cycle(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/value-cycle.html")
+    try:
+        page = cast("Any", session._page)
+        page.click("#cell")
+        page.keyboard.press("Control+A")
+        page.keyboard.type("6")
+        facts = _drain_until(
+            session,
+            lambda collected: any(
+                fact.get("type") == "field_input" and fact.get("value") == "6"
+                for fact in collected
+            ),
+        )
+        type_step = next(step for step in collect_steps(facts) if step.type is StepType.TYPE)
+        assert type_step.before_value == "4"
+        activation = Step(
+            id="68c0e47f-a9c0-4c62-a6bc-c21f92a3f840",
+            type=StepType.DOUBLE_CLICK,
+            targets=(Target(TargetKind.TEXT, "4"), Target(TargetKind.CSS, "#cell")),
+        )
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario(
+                    "/value-cycle.html",
+                    Viewport(width=1280, height=800),
+                    [activation, type_step],
+                )
+            )
+        )
+        assert scenario.schema_version == 6
+    finally:
+        session.close()
+
+    session = _open_replay_session(f"{origin}/value-cycle.html")
+    try:
+        replayer = Replayer(session, origin, step_delay_ms=0)
+        page = cast("Any", session._page)
+        for expected in ("6", "4", "6"):
+            replayer.run_iteration(scenario, reuse_current_start=True)
+            assert page.evaluate("() => document.getElementById('cell').innerText") == expected
+        assert page.evaluate("() => window.cellDoubleClicks") == 3
+    finally:
+        session.close()
+
+
+def test_chrome_nested_checkbox_uses_semantic_label_after_layout_change(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/checkbox.html")
+    try:
+        page = cast("Any", session._page)
+        page.click("#red")
+        facts = _drain_until(session, lambda collected: _has_fact_of_type(collected, "click"))
+        click_step = next(step for step in collect_steps(facts) if step.type is StepType.CLICK)
+        assert click_step.targets[0] == Target(TargetKind.LABEL, "Красный")
+        scenario = build_scenario(
+            "/checkbox.html", Viewport(width=1280, height=800), [click_step]
+        )
+    finally:
+        session.close()
+
+    session = _open_replay_session(f"{origin}/checkbox.html")
+    try:
+        page = cast("Any", session._page)
+        page.evaluate(
+            """() => {
+                const options = document.getElementById('options');
+                options.appendChild(options.children[0]);
+                document.getElementById('red').checked = false;
+            }"""
+        )
+        Replayer(session, origin, step_delay_ms=0).run_iteration(
+            scenario, reuse_current_start=True
+        )
+        assert page.evaluate("() => document.getElementById('red').checked") is True
+    finally:
+        session.close()
+
+
+def test_chrome_ambiguous_open_list_uses_recorded_structural_target(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/multi-menu.html")
+    try:
+        scenario = build_scenario(
+            "/multi-menu.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="a1d44c3a-88a2-4d69-aef0-b1e0b1b46b32",
+                    type=StepType.CLICK,
+                    targets=(
+                        Target(TargetKind.LABEL, "Открыть список"),
+                        Target(TargetKind.CSS, "body > button:nth-child(3)"),
+                    ),
+                )
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+
+        page = cast("Any", session._page)
+        assert page.evaluate("() => document.getElementById('menu-second').hidden") is False
+        assert page.evaluate("() => document.getElementById('menu-first').hidden") is True
+    finally:
+        session.close()
+
+
+def test_chrome_text_timeout_retries_uncovered_visible_match(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/text-retry.html")
+    try:
+        scenario = build_scenario(
+            "/text-retry.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="dca0cf61-f17d-4b57-a6c0-30a11b4fa6e4",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.TEXT, "ванильное"),),
+                )
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
+            scenario
+        )
+
+        assert session._page is not None
+        assert session._page.evaluate("() => window.choiceClicks") == 1
+    finally:
+        session.close()
+
+
+def test_chrome_timeout_reports_disabled_state_without_page_text(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/text-retry.html")
+    try:
+        scenario = build_scenario(
+            "/text-retry.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="a2b8c91b-e4d9-4f5e-97e7-2f8e5c47f3f2",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.CSS, "button:disabled"),),
+                )
+            ],
+        )
+
+        with pytest.raises(RunAborted) as error:
+            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
+                scenario
+            )
+
+        assert '"disabled": true' in str(error.value)
+        assert '"cover"' in str(error.value)
+    finally:
+        session.close()
+
+
+def test_chrome_hidden_radio_replays_through_visible_label(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/hidden-choice.html")
+    try:
+        scenario = build_scenario(
+            "/hidden-choice.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="d6b7d63e-7e1e-46b4-a8f8-f9e0e17e6a74",
+                    type=StepType.CLICK,
+                    targets=(
+                        Target(TargetKind.LABEL, "ванильное"),
+                        Target(TargetKind.CSS, "input.radio"),
+                        Target(TargetKind.CSS, "body > input"),
+                    ),
+                )
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+
+        page = cast("Any", session._page)
+        assert page.evaluate("() => document.getElementById('vanilla').checked") is True
+    finally:
+        session.close()
+
+
+def test_chrome_choice_editor_records_once_and_cycles_on_replay(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/choice-editor.html")
+    try:
+        page = cast("Any", session._page)
+        page.dblclick("#cell")
+        page.locator('label[for="chocolate"]').click()
+        page.dblclick("#cell")
+        page.locator('label[for="vanilla"]').click()
+        facts = _drain_until(
+            session,
+            lambda collected: sum(
+                fact.get("type") == "click" and fact.get("choice_value") is not None
+                for fact in collected
+            )
+            >= 2,
+        )
+        steps = collect_steps(facts)
+        choices = [step for step in steps if step.value in {"ванильное", "шоколадное"}]
+        assert [step.value for step in choices] == ["шоколадное", "ванильное"]
+        assert len({step.editor for step in choices}) == 1
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/choice-editor.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+        assert scenario.schema_version == 6
+        assert [
+            (change.before, change.after) for change in scenario.editors[0].history
+        ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
+    finally:
+        session.close()
+
+    session = _open_replay_session(f"{origin}/choice-editor.html")
+    try:
+        page = cast("Any", session._page)
+        replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
+        for count in (1, 2, 3):
+            replayer.run_iteration(scenario, reuse_current_start=True)
+            assert page.evaluate("() => window.choiceHistory") == [
+                "шоколадное", "ванильное"
+            ] * count
+            assert page.locator("#cell").text_content() == "ванильное"
+            assert page.locator("#menu").is_hidden()
+        assert [
+            (change.before, change.after) for change in scenario.editors[0].history
+        ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
+    finally:
+        session.close()
+
+
+def test_chrome_checkbox_editor_reverses_actual_boolean_state(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/checkbox-editor.html")
+    try:
+        page = cast("Any", session._page)
+        page.dblclick("#cell")
+        page.locator('label[for="red"]').click()
+        page.dblclick("#cell")
+        page.locator('label[for="green"]').click()
+        facts = _drain_until(
+            session,
+            lambda collected: sum(
+                fact.get("type") == "click" and fact.get("choice_value") == "true"
+                for fact in collected
+            )
+            >= 2,
+        )
+        steps = collect_steps(facts)
+        choices = [step for step in steps if step.type is StepType.CLICK]
+        assert len(choices) == 2
+        assert [(step.before_value, step.value) for step in choices] == [
+            ("false", "true"),
+            ("false", "true"),
+        ]
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/checkbox-editor.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+        assert [
+            (change.before, change.after) for change in scenario.editors[0].history
+        ] == [("false", "true"), ("false", "true")]
+        replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
+
+        replayer.run_iteration(scenario, reuse_current_start=True)
+        assert page.locator("#red").is_checked() is False
+        assert page.locator("#green").is_checked() is False
+        replayer.run_iteration(scenario, reuse_current_start=True)
+        assert page.locator("#red").is_checked() is True
+        assert page.locator("#green").is_checked() is True
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("choice", ["ok", "cancel"])
+def test_chrome_html_modal_choice_replays_as_ordinary_clicks(
+    record_site: tuple[str, Path], choice: str
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/html-modal.html")
+    try:
+        page = cast("Any", session._page)
+        page.click("#open")
+        page.click(f"#{choice}")
+        facts = _drain_until(
+            session, lambda c: sum(fact.get("type") == "click" for fact in c) >= 2
+        )
+        steps = collect_steps(facts)
+        assert [step.type for step in steps if step.type is not StepType.HOVER] == [
+            StepType.CLICK,
+            StepType.CLICK,
+        ]
+        assert all(step.type is not StepType.DIALOG for step in steps)
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/html-modal.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+    finally:
+        session.close()
+
+    session = _open_replay_session(f"{origin}/html-modal.html")
+    try:
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        page = cast("Any", session._page)
+        assert page.evaluate("() => document.getElementById('choice').textContent") == choice
+        assert page.evaluate("() => document.getElementById('modal').hidden") is True
+    finally:
+        session.close()
+
+
+def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/native.html")
+    try:
+        page = cast("Any", session._page)
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#confirm")
+        page.once("dialog", lambda dialog: dialog.accept(""))
+        page.click("#prompt")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        page.click("#dismiss")
+        facts = _drain_until(
+            session,
+            lambda c: sum(fact.get("type") == "dialog_result" for fact in c) >= 3,
+        )
+
+        steps = collect_steps(facts)
+        assert [step.type for step in steps] == [
+            StepType.CLICK,
+            StepType.DIALOG,
+            StepType.CLICK,
+            StepType.DIALOG,
+            StepType.CLICK,
+            StepType.DIALOG,
+        ]
+        assert [steps[index].key for index in (1, 3, 5)] == ["Enter", "Enter", "Escape"]
+        assert steps[3].value == ""
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/native.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+        assert scenario.schema_version == 6
+        assert "secret message" not in serialize_scenario(scenario)
+    finally:
+        session.close()
+
+    session = _open_replay_session(f"{origin}/native.html")
+    try:
+        env = EnvProfile(
+            portal_profile="test",
+            portal_url=origin,
+            browser_version="test",
+            mode="headless",
+            machine="test",
+            python_version="test",
+        )
+        report = BenchmarkRunner(
+            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=2000),
+            repeat=1,
+            warmup=0,
+            env_profile=env,
+        ).run(scenario)
+        assert report.outcome is Outcome.COMPLETED
+        assert json.loads(serialize_report(report))["report_version"] == 2
+        page = cast("Any", session._page)
+        assert page.evaluate("() => window.nativeResults") == {
+            "confirm": True,
+            "prompt": "",
+            "dismiss": False,
+        }
+    finally:
+        session.close()
+
+
+def test_chrome_async_dialog_is_consumed_after_trigger_returns(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/native.html")
+    try:
+        scenario = build_scenario(
+            "/native.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="e663a7a2-99a3-4936-b539-e828a80c755c",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.TEST_ID, "native-async"),),
+                ),
+                Step(
+                    id="aa119c62-56f4-428b-baa7-f7b413f57327",
+                    type=StepType.DIALOG,
+                    key="Enter",
+                ),
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
+            scenario
+        )
+
+        page = cast("Any", session._page)
+        assert page.evaluate("() => window.nativeResults.async") is True
+    finally:
+        session.close()
+
+
+def test_chrome_missing_dialog_report_keeps_completed_steps(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/native.html")
+    try:
+        scenario = build_scenario(
+            "/native.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(id="b5fd2ce2-24d0-4c5b-a6aa-c4a708cf64a8", type=StepType.KEYPRESS, key="Tab"),
+                Step(
+                    id="f5c75670-f827-4f27-8a25-0f47ca326c05",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.TEST_ID, "native-noop"),),
+                ),
+                Step(id="f3e6b4d0-2830-485b-a4a5-e3b502b8f06d", type=StepType.DIALOG, key="Enter"),
+            ],
+        )
+        env = EnvProfile(
+            portal_profile="test",
+            portal_url=origin,
+            browser_version="test",
+            mode="headless",
+            machine="test",
+            python_version="test",
+        )
+        report = BenchmarkRunner(
+            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000),
+            repeat=1,
+            warmup=0,
+            env_profile=env,
+        ).run(scenario)
+
+        assert report.outcome is Outcome.FAILED
+        assert report.reason is not None and "не открылся" in report.reason
+        assert [step.step_number for step in report.iterations[0].steps] == [1]
+    finally:
+        session.close()
+
+
+def test_chrome_unexpected_dialog_fails_without_auto_dismiss(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/native.html")
+    try:
+        scenario = build_scenario(
+            "/native.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="cbe1b3a9-c120-4413-a54c-89ea49c8244f",
+                    type=StepType.CLICK,
+                    targets=(Target(TargetKind.TEST_ID, "native-confirm"),),
+                )
+            ],
+        )
+        started = time.monotonic()
+        with pytest.raises(RunAborted) as err:
+            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
+                scenario
+            )
+
+        assert time.monotonic() - started < 10
+        assert "неожиданный" in str(err.value)
+        assert "secret message" not in str(err.value)
     finally:
         session.close()
 
@@ -1257,6 +2132,33 @@ def test_chrome_field_state_classes_survive_record_and_replay(
         session.close()
 
 
+def test_chrome_native_select_reverses_and_repeats(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = _open_record_session(f"{origin}/pointer.html")
+    try:
+        page = cast("Any", session._page)
+        page.focus("#city")
+        page.select_option("#city", "msk")
+        facts = _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
+        steps = collect_steps(facts)
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario("/pointer.html", Viewport(width=1280, height=800), steps)
+            )
+        )
+        assert scenario.editors[0].history[0].before == ""
+        replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
+
+        replayer.run_iteration(scenario, reuse_current_start=True)
+        assert page.locator("#city").input_value() == ""
+        replayer.run_iteration(scenario, reuse_current_start=True)
+        assert page.locator("#city").input_value() == "msk"
+    finally:
+        session.close()
+
+
 def test_chrome_pointer_actions_are_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:
@@ -1274,6 +2176,7 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         assert start_path == "/pointer.html"
 
         # 1. Выбор опции нативного select — живой change от select_option.
+        page.focus("#city")
         page.select_option("#city", "msk")
         facts = _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
         assert _has_fact_of_type(facts, "select"), f"факт select потерян: {facts}"
@@ -1370,6 +2273,7 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         assert types.count("doc_start") == 1  # только анонс стартового документа
         select_facts = [f for f in facts if f.get("type") == "select"]
         assert select_facts[0].get("value") == "msk"
+        assert select_facts[0].get("before_value") == ""
         assert select_facts[0].get("test_id") == "city-select"
 
         steps = collect_steps(facts)
@@ -1400,8 +2304,10 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         assert select_step.targets == (
             Target(TargetKind.TEST_ID, "city-select"),
             Target(TargetKind.LABEL, "Город"),
+            Target(TargetKind.CSS, "body > select"),
         )
         assert select_step.value == "msk"
+        assert select_step.before_value == "" and select_step.editor is not None
         # Зона наведения опознана test-id с текстовым хвостом; css-путь (D-1)
         # замыкает targets[] — зона без классов различима структурой
         # (второй ребёнок body среди одноимённых соседей-div).
@@ -1426,11 +2332,10 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         reparsed = parse_scenario(raw.encode("utf-8"))
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
-        # Реплей без правок: select выбирает опцию, hover показывает метку,
-        # scroll ведёт окно в записанную точку.
+        # Возврат на start перезагружает select в before; replay применяет after.
         Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         selected = page.evaluate("() => document.getElementById('city').value")
-        assert isinstance(selected, str) and selected == "msk"
+        assert selected == "msk"
         mark_display = page.evaluate(
             "() => document.getElementById('hover-mark').style.display"
         )

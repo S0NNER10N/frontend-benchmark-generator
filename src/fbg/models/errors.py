@@ -31,7 +31,7 @@ class ContractValidationError(ValueError):
 
 
 class ScenarioValidationError(ContractValidationError):
-    """Сценарий схемы v1 отклонён строгой валидацией (FR-8)."""
+    """Сценарий отклонён строгой валидацией его версии."""
 
 
 class ReportValidationError(ContractValidationError):
