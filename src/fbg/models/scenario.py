@@ -1,13 +1,12 @@
-"""Контракт схемы v1 сценария: типы и строгий parse/validate/serialize (AD-6, AD-11).
+"""Версионированный контракт сценария: строгий parse/validate/serialize.
 
-Единственное место разбора и сериализации сценария: службы слоёв собственных
-парсеров не содержат. Парсер толерантности к новому формату не имеет — она
-появится только с новой ``schema_version``. После валидации сценарий иммутабелен.
-
-Внутренние формы элементов контракта (id = UUIDv4, элементы targets[] = {kind,
-value}, адрес navigate в ``value``, координаты ``coords``, sentinel маскированного
-значения, по-типовая обязательность полей) зафиксированы в schema-v1.md эпика и
-меняются только вместе с ``schema_version``.
+Парсер принимает схемы v1–v6. Сериализация сохраняет версию загруженного
+сценария; новые записи собираются как v6. Версия 2 добавляет ``double_click``,
+``dialog`` и пустое ``type.value`` для очистки поля, включая contenteditable.
+Версия 3 добавляет ``before_value``; v4 — словарь ``editors`` с историями;
+v5 добавляет выборы click. V6 заменяет плоские значения редактора парами
+``before``/``after`` и распространяет истории на нативный select.
+После валидации сценарий иммутабелен.
 """
 
 from __future__ import annotations
@@ -15,13 +14,16 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final, cast
 
 from fbg.models.errors import ScenarioValidationError, step_error
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 6
+_SUPPORTED_SCHEMA_VERSIONS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6})
+_V2_STEP_TYPES: Final[frozenset[str]] = frozenset({"double_click", "dialog"})
 
 #: Маркер маскированного значения (NFR-6): записывается вместо секрета при записи;
 #: реплей вводит его в поле дословно — это значение-подстановка, а не секрет
@@ -31,13 +33,16 @@ MASKED_VALUE: Final[str] = "__FBG_MASKED__"
 _ABSOLUTE_SCHEMES: Final[tuple[str, ...]] = ("http://", "https://")
 
 _ROOT_KEYS: Final[frozenset[str]] = frozenset(
-    {"schema_version", "start_path", "viewport", "steps", "duration_ms"},
+    {"schema_version", "start_path", "viewport", "steps", "editors", "duration_ms"},
 )
 _REQUIRED_ROOT_KEYS: Final[frozenset[str]] = frozenset(
     {"schema_version", "start_path", "viewport", "steps"}
 )
 _STEP_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "type", "targets", "value", "transition", "key", "coords", "duration_ms"},
+    {
+        "id", "type", "targets", "value", "before_value", "editor", "transition",
+        "key", "coords", "duration_ms",
+    },
 )
 _REQUIRED_STEP_KEYS: Final[frozenset[str]] = frozenset({"id", "type"})
 _VIEWPORT_KEYS: Final[frozenset[str]] = frozenset({"width", "height"})
@@ -51,9 +56,11 @@ _DRAG_COORD_KEYS: Final[frozenset[str]] = frozenset({"from_x", "from_y", "to_x",
 
 
 class StepType(Enum):
-    """Таксономия шагов схемы v1 (AD-6); все восемь типов исполнимы реплеем."""
+    """Таксономия шагов схем v1–v6; v2 добавляет два редактирующих типа."""
 
     CLICK = "click"
+    DOUBLE_CLICK = "double_click"
+    DIALOG = "dialog"
     TYPE = "type"
     KEYPRESS = "keypress"
     SELECT_OPTION = "select_option"
@@ -91,7 +98,13 @@ class _TypeRule:
 
 _TYPE_RULES: Final[dict[StepType, _TypeRule]] = {
     StepType.CLICK: _TypeRule(
+        required=frozenset({"targets"}), forbidden=frozenset({"key", "coords"})
+    ),
+    StepType.DOUBLE_CLICK: _TypeRule(
         required=frozenset({"targets"}), forbidden=frozenset({"value", "key", "coords"})
+    ),
+    StepType.DIALOG: _TypeRule(
+        required=frozenset({"key"}), forbidden=frozenset({"targets", "coords"})
     ),
     StepType.TYPE: _TypeRule(
         required=frozenset({"targets", "value"}), forbidden=frozenset({"key", "coords"})
@@ -117,12 +130,13 @@ _TYPE_RULES: Final[dict[StepType, _TypeRule]] = {
 }
 
 _VALUE_TYPES: Final[frozenset[StepType]] = frozenset(
-    {StepType.NAVIGATE, StepType.TYPE, StepType.SELECT_OPTION}
+    {StepType.NAVIGATE, StepType.CLICK, StepType.TYPE, StepType.SELECT_OPTION, StepType.DIALOG}
 )
 _TARGETED_TYPES: Final[frozenset[StepType]] = frozenset(
     {
         StepType.NAVIGATE,
         StepType.CLICK,
+        StepType.DOUBLE_CLICK,
         StepType.TYPE,
         StepType.SELECT_OPTION,
         StepType.HOVER,
@@ -132,7 +146,13 @@ _TARGETED_TYPES: Final[frozenset[StepType]] = frozenset(
 #: Типы, для которых непустой targets[] обязателен; navigate сохраняет прежнее
 #: поведение (цели допустимы, но не требуются).
 _TARGET_REQUIRED_TYPES: Final[frozenset[StepType]] = frozenset(
-    {StepType.CLICK, StepType.TYPE, StepType.SELECT_OPTION, StepType.HOVER}
+    {
+        StepType.CLICK,
+        StepType.DOUBLE_CLICK,
+        StepType.TYPE,
+        StepType.SELECT_OPTION,
+        StepType.HOVER,
+    }
 )
 _COORD_TYPES: Final[frozenset[StepType]] = frozenset({StepType.SCROLL, StepType.DRAG_AND_DROP})
 
@@ -196,9 +216,14 @@ class DragCoords:
 class Step:
     """Шаг сценария; мутация невозможна после загрузки (AD-11).
 
-    ``key`` заполнен только у keypress, ``coords`` — только у scroll ({x, y}
-    либо {events}) и drag_and_drop ({from_x, from_y, to_x, to_y}); у scroll
-    необязательные targets задают элемент; прочие поля равны None.
+    ``key`` заполнен у keypress и dialog (Enter=accept, Escape=dismiss),
+    ``coords`` — только у scroll ({x, y} либо {events}) и drag_and_drop
+    ({from_x, from_y, to_x, to_y}); у scroll необязательные targets задают
+    элемент. У dialog необязательное value хранит ответ prompt, включая пустой.
+    У type необязательное before_value хранит значение до редактирования (v3+),
+    а editor ссылается на неизменяемую историю в Scenario.editors (v4+).
+    У click в v5 editor и value описывают выбор из истории редактора; v6 добавляет
+    before_value у click/select_option и editor у select_option.
     """
 
     id: str
@@ -209,20 +234,60 @@ class Step:
     key: str | None = None
     coords: Coords | WheelCoords | DragCoords | None = None
     duration_ms: float | None = None
+    before_value: str | None = None
+    editor: str | None = None
+
+
+@dataclass(frozen=True)
+class ValueChange:
+    before: str
+    after: str
+
+
+@dataclass(frozen=True)
+class Editor:
+    id: str
+    targets: tuple[Target, ...]
+    history: tuple[ValueChange, ...]
+
+
+def select_history_value(
+    history: Sequence[ValueChange], current: str | None, cursor: int | None
+) -> tuple[str, int]:
+    """Выбирает обратный переход, двигаясь от последней записи к первой.
+
+    Если состояние уже соответствует ``before`` (например, прошлый replay отменил
+    запись), выполняется прямой переход, чтобы повтор не превращался в no-op.
+    Возвращает выбранное значение и курсор предыдущей записи по кругу.
+    """
+
+    if not history:
+        raise ValueError("история редактора пуста")
+    start = (len(history) - 1 if cursor is None else cursor) % len(history)
+    indices = [(start - offset) % len(history) for offset in range(len(history))]
+    if current is not None:
+        for index in indices:
+            change = history[index]
+            if change.after == current:
+                return change.before, (index - 1) % len(history)
+        for index in indices:
+            change = history[index]
+            if change.before == current:
+                return change.after, (index - 1) % len(history)
+    change = history[start]
+    return change.before, (start - 1) % len(history)
 
 
 @dataclass(frozen=True)
 class Scenario:
-    """Загруженный сценарий схемы v1; иммутабелен (AD-11).
-
-    ``schema_version`` не хранится полем: парсер принимает только значение 1,
-    сериализатор всегда пишет константу SCHEMA_VERSION.
-    """
+    """Загруженный сценарий; ``schema_version`` сохраняется при сериализации."""
 
     start_path: str
     viewport: Viewport
     steps: tuple[Step, ...]
     duration_ms: float | None = None
+    schema_version: int = SCHEMA_VERSION
+    editors: tuple[Editor, ...] = ()
 
 
 def is_absolute_url(value: str) -> bool:
@@ -257,10 +322,17 @@ def parse_scenario(data: str | bytes) -> Scenario:
         raise ScenarioValidationError("корень сценария должен быть JSON-объектом")
     root = cast(dict[str, object], raw)
     _check_root_keys(root)
-    _check_schema_version(root["schema_version"])
+    schema_version = _check_schema_version(root["schema_version"])
+    if schema_version < 4 and "editors" in root:
+        raise ScenarioValidationError("editors требует schema_version=4 или новее")
     start_path = _check_start_path(root["start_path"])
     viewport = _parse_viewport(root["viewport"])
-    steps = _parse_steps(root["steps"])
+    steps = _parse_steps(root["steps"], schema_version)
+    editors = _parse_editors(root.get("editors", {}), schema_version)
+    known_editors = {editor.id for editor in editors}
+    for index, step in enumerate(steps):
+        if step.editor is not None and step.editor not in known_editors:
+            raise step_error(index, f"неизвестный editor {step.editor!r}")
     duration_ms = (
         _optional_duration(root["duration_ms"], "duration_ms")
         if "duration_ms" in root
@@ -271,18 +343,42 @@ def parse_scenario(data: str | bytes) -> Scenario:
         viewport=viewport,
         steps=steps,
         duration_ms=duration_ms,
+        schema_version=schema_version,
+        editors=editors,
     )
 
 
 def serialize_scenario(scenario: Scenario) -> str:
-    """Единственная точка сериализации сценария (AD-11); каноническая форма — schema-v1.md."""
+    """Сериализация в каноне версии сценария; v1 не повышается молча."""
 
     payload: dict[str, object] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": scenario.schema_version,
         "start_path": scenario.start_path,
         "viewport": {"width": scenario.viewport.width, "height": scenario.viewport.height},
-        "steps": [_step_payload(step) for step in scenario.steps],
+        "steps": [_step_payload(step, scenario.schema_version) for step in scenario.steps],
     }
+    if scenario.editors:
+        if scenario.schema_version < 4:
+            raise ValueError("editors требует schema_version=4 или новее")
+        payload["editors"] = {
+            editor.id: {
+                "targets": [
+                    {"kind": target.kind.value, "value": target.value}
+                    for target in editor.targets
+                ],
+                **(
+                    {
+                        "history": [
+                            {"before": change.before, "after": change.after}
+                            for change in editor.history
+                        ]
+                    }
+                    if scenario.schema_version >= 6
+                    else {"values": _legacy_values(editor.history)}
+                ),
+            }
+            for editor in scenario.editors
+        }
     if scenario.duration_ms is not None:
         payload["duration_ms"] = scenario.duration_ms
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -295,7 +391,7 @@ def _check_root_keys(root: dict[str, object]) -> None:
         raise ScenarioValidationError(
             "неизвестные поля корня: "
             + ", ".join(unknown)
-            + "; допустимые: schema_version, start_path, viewport, steps, duration_ms"
+            + "; допустимые: schema_version, start_path, viewport, steps, editors, duration_ms"
         )
     missing = sorted(_REQUIRED_ROOT_KEYS - keys)
     if missing:
@@ -304,11 +400,13 @@ def _check_root_keys(root: dict[str, object]) -> None:
         )
 
 
-def _check_schema_version(raw: object) -> None:
-    if type(raw) is not int or raw != SCHEMA_VERSION:
+def _check_schema_version(raw: object) -> int:
+    if type(raw) is not int or raw not in _SUPPORTED_SCHEMA_VERSIONS:
+        supported = ", ".join(str(version) for version in sorted(_SUPPORTED_SCHEMA_VERSIONS))
         raise ScenarioValidationError(
-            f"поддерживается только schema_version={SCHEMA_VERSION}, получено: {raw!r}"
+            f"поддерживаются schema_version={supported}, получено: {raw!r}"
         )
+    return raw
 
 
 def _check_start_path(raw: object) -> str:
@@ -348,7 +446,7 @@ def _parse_viewport(raw: object) -> Viewport:
     )
 
 
-def _parse_steps(raw: object) -> tuple[Step, ...]:
+def _parse_steps(raw: object, schema_version: int) -> tuple[Step, ...]:
     if not isinstance(raw, list):
         raise ScenarioValidationError("steps должен быть массивом шагов")
     if not raw:
@@ -356,11 +454,13 @@ def _parse_steps(raw: object) -> tuple[Step, ...]:
     steps: list[Step] = []
     seen_ids: set[uuid.UUID] = set()
     for index, item in enumerate(raw):
-        steps.append(_parse_step(index, item, seen_ids))
+        steps.append(_parse_step(index, item, seen_ids, schema_version))
     return tuple(steps)
 
 
-def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
+def _parse_step(
+    index: int, raw: object, seen_ids: set[uuid.UUID], schema_version: int
+) -> Step:
     if not isinstance(raw, dict):
         raise step_error(index, f"шаг должен быть JSON-объектом, получено: {type(raw).__name__}")
     step_raw = cast(dict[str, object], raw)
@@ -371,7 +471,7 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
     missing = sorted(_REQUIRED_STEP_KEYS - keys)
     if missing:
         raise step_error(index, "отсутствуют обязательные поля шага: " + ", ".join(missing))
-    step_type = _parse_step_type(index, step_raw["type"])
+    step_type = _parse_step_type(index, step_raw["type"], schema_version)
     rule = _TYPE_RULES[step_type]
     absent = sorted(rule.required - keys)
     if absent:
@@ -387,14 +487,33 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
         )
     step_id = _parse_step_id(index, step_raw["id"], seen_ids)
     value = (
-        _parse_value(index, step_raw["value"], step_type) if step_type in _VALUE_TYPES else None
+        _parse_value(index, step_raw["value"], step_type, schema_version)
+        if step_type in _VALUE_TYPES
+        and ("value" in step_raw or step_type not in {StepType.CLICK, StepType.DIALOG})
+        else None
     )
+    before_value = (
+        _parse_before_value(index, step_raw["before_value"], step_type, schema_version)
+        if "before_value" in step_raw
+        else None
+    )
+    editor = (
+        _parse_editor(index, step_raw["editor"], step_type, schema_version)
+        if "editor" in step_raw
+        else None
+    )
+    if step_type is StepType.CLICK and (value is None) != (editor is None):
+        raise step_error(
+            index, "поля value и editor для типа 'click' в schema_version=5 задаются вместе"
+        )
     targets = _parse_targets(index, step_raw.get("targets", []))
     if step_type in _TARGET_REQUIRED_TYPES and not targets:
         raise step_error(
             index, f"targets[] должен содержать хотя бы одну цель для типа '{step_type.value}'"
         )
     key = _parse_key(index, step_raw["key"]) if "key" in step_raw else None
+    if step_type is StepType.DIALOG and key not in {"Enter", "Escape"}:
+        raise step_error(index, "dialog.key должен быть 'Enter' (accept) или 'Escape' (dismiss)")
     coords = _parse_coords_field(index, step_raw["coords"]) if "coords" in step_raw else None
     if step_type is StepType.SCROLL and not isinstance(coords, (Coords, WheelCoords)):
         raise step_error(index, "scroll.coords должен быть объектом {x, y} либо {events}")
@@ -421,12 +540,16 @@ def _parse_step(index: int, raw: object, seen_ids: set[uuid.UUID]) -> Step:
         key=key,
         coords=coords,
         duration_ms=duration_ms,
+        before_value=before_value,
+        editor=editor,
     )
 
 
-def _parse_step_type(index: int, raw: object) -> StepType:
+def _parse_step_type(index: int, raw: object, schema_version: int) -> StepType:
     if not isinstance(raw, str):
         raise step_error(index, f"type должен быть строкой, получено: {raw!r}")
+    if schema_version == 1 and raw in _V2_STEP_TYPES:
+        raise step_error(index, f"тип '{raw}' требует schema_version=2")
     try:
         return StepType(raw)
     except ValueError:
@@ -451,8 +574,13 @@ def _parse_step_id(index: int, raw: object, seen_ids: set[uuid.UUID]) -> str:
     return raw
 
 
-def _parse_value(index: int, raw: object, step_type: StepType) -> str:
-    if not isinstance(raw, str) or not raw:
+def _parse_value(
+    index: int, raw: object, step_type: StepType, schema_version: int
+) -> str:
+    empty_edit_allowed = (
+        schema_version >= 2 and step_type in {StepType.TYPE, StepType.DIALOG}
+    )
+    if not isinstance(raw, str) or (not raw and not empty_edit_allowed):
         raise step_error(index, "поле value должно быть непустой строкой")
     if step_type is StepType.NAVIGATE and not (
         raw.startswith("/") or is_absolute_url(raw)
@@ -463,6 +591,101 @@ def _parse_value(index: int, raw: object, step_type: StepType) -> str:
             "или абсолютный http(s)-URL",
         )
     return raw
+
+
+def _parse_before_value(
+    index: int, raw: object, step_type: StepType, schema_version: int
+) -> str:
+    allowed = step_type is StepType.TYPE or (
+        schema_version >= 6 and step_type in {StepType.CLICK, StepType.SELECT_OPTION}
+    )
+    if schema_version < 3 or not allowed:
+        raise step_error(
+            index,
+            "before_value допускается для type в schema_version=3+ "
+            "и для click/select_option в schema_version=6",
+        )
+    if not isinstance(raw, str):
+        raise step_error(index, "поле before_value должно быть строкой")
+    return raw
+
+
+def _parse_editor(
+    index: int, raw: object, step_type: StepType, schema_version: int
+) -> str:
+    type_allowed = step_type is StepType.TYPE and schema_version >= 4
+    click_allowed = step_type is StepType.CLICK and schema_version >= 5
+    select_allowed = step_type is StepType.SELECT_OPTION and schema_version >= 6
+    if not (type_allowed or click_allowed or select_allowed):
+        raise step_error(
+            index,
+            "editor допускается для type в schema_version=4+, "
+            "click в schema_version=5+ и select_option в schema_version=6",
+        )
+    if not isinstance(raw, str) or not raw:
+        raise step_error(index, "editor должен быть непустой строкой")
+    return raw
+
+
+def _parse_editors(raw: object, schema_version: int) -> tuple[Editor, ...]:
+    if not isinstance(raw, dict):
+        raise ScenarioValidationError("editors должен быть объектом")
+    editors: list[Editor] = []
+    history_key = "history" if schema_version >= 6 else "values"
+    for editor_id, item in raw.items():
+        if not isinstance(editor_id, str) or not editor_id:
+            raise ScenarioValidationError("editor id должен быть непустой строкой")
+        if not isinstance(item, dict) or frozenset(item) != {"targets", history_key}:
+            raise ScenarioValidationError(
+                f"editors.{editor_id} допускает ровно поля targets и {history_key}"
+            )
+        targets = _parse_targets(0, item["targets"])
+        if not targets:
+            raise ScenarioValidationError(f"editors.{editor_id}.targets не должен быть пустым")
+        raw_history = item[history_key]
+        if not isinstance(raw_history, list) or not raw_history:
+            raise ScenarioValidationError(
+                f"editors.{editor_id}.{history_key} должен быть непустым массивом"
+            )
+        if schema_version >= 6:
+            history = tuple(
+                _parse_value_change(editor_id, position, change)
+                for position, change in enumerate(raw_history)
+            )
+        else:
+            if any(not isinstance(value, str) for value in raw_history):
+                raise ScenarioValidationError(
+                    f"editors.{editor_id}.values должен быть массивом строк"
+                )
+            values = cast(list[str], raw_history)
+            history = (
+                tuple(
+                    ValueChange(before, after)
+                    for before, after in zip(values, values[1:], strict=False)
+                )
+                if len(values) > 1
+                else (ValueChange(values[0], values[0]),)
+            )
+        editors.append(Editor(id=editor_id, targets=targets, history=history))
+    return tuple(editors)
+
+
+def _parse_value_change(editor_id: str, position: int, raw: object) -> ValueChange:
+    where = f"editors.{editor_id}.history[{position}]"
+    if not isinstance(raw, dict) or frozenset(raw) != {"before", "after"}:
+        raise ScenarioValidationError(f"{where} допускает ровно поля before и after")
+    change = cast(dict[str, object], raw)
+    before = change["before"]
+    after = change["after"]
+    if not isinstance(before, str) or not isinstance(after, str):
+        raise ScenarioValidationError(f"{where}.before и .after должны быть строками")
+    return ValueChange(before=before, after=after)
+
+
+def _legacy_values(history: tuple[ValueChange, ...]) -> list[str]:
+    if len(history) == 1 and history[0].before == history[0].after:
+        return [history[0].after]
+    return [history[0].before, *(change.after for change in history)]
 
 
 def _parse_key(index: int, raw: object) -> str:
@@ -587,20 +810,43 @@ def _parse_transition(index: int, raw: object) -> Transition:
         ) from None
 
 
-def _step_payload(step: Step) -> dict[str, object]:
-    """Канон шага (schema-v1.md): применимые поля типа пишутся, неприменимые опускаются."""
+def _step_payload(step: Step, schema_version: int) -> dict[str, object]:
+    """Канон шага версии сценария: только применимые поля."""
+    if schema_version == 1 and step.type.value in _V2_STEP_TYPES:
+        raise ValueError(f"тип '{step.type.value}' требует schema_version=2 (шаг id={step.id})")
+    if schema_version == 1 and step.type is StepType.TYPE and step.value == "":
+        raise ValueError(f"пустое type.value требует schema_version=2 (шаг id={step.id})")
     payload: dict[str, object] = {"id": step.id, "type": step.type.value}
     if step.type in _VALUE_TYPES:
-        if step.value is None:  # не встречается после строгой валидации; защита типов
+        if step.value is None and step.type not in {StepType.CLICK, StepType.DIALOG}:
             raise ValueError(f"шаг типа '{step.type.value}' без value (шаг id={step.id})")
-        payload["value"] = step.value
+        if step.value is not None:
+            payload["value"] = step.value
+    if step.before_value is not None:
+        allowed = step.type is StepType.TYPE or (
+            schema_version >= 6 and step.type in {StepType.CLICK, StepType.SELECT_OPTION}
+        )
+        if schema_version < 3 or not allowed:
+            raise ValueError(f"before_value не применим к этому шагу (шаг id={step.id})")
+        payload["before_value"] = step.before_value
+    if step.editor is not None:
+        type_allowed = step.type is StepType.TYPE and schema_version >= 4
+        click_allowed = step.type is StepType.CLICK and schema_version >= 5
+        select_allowed = step.type is StepType.SELECT_OPTION and schema_version >= 6
+        if not (type_allowed or click_allowed or select_allowed):
+            raise ValueError(f"editor не применим к этому шагу (шаг id={step.id})")
+        payload["editor"] = step.editor
+    if step.type is StepType.CLICK and (step.value is None) != (step.editor is None):
+        raise ValueError(f"click.value и click.editor задаются вместе (шаг id={step.id})")
     if step.type in _TARGETED_TYPES and (step.targets or step.type is not StepType.SCROLL):
         payload["targets"] = [
             {"kind": target.kind.value, "value": target.value} for target in step.targets
         ]
-    if step.type is StepType.KEYPRESS:
+    if step.type in {StepType.KEYPRESS, StepType.DIALOG}:
         if step.key is None:  # не встречается после строгой валидации; защита типов
-            raise ValueError(f"шаг keypress без key (шаг id={step.id})")
+            raise ValueError(f"шаг '{step.type.value}' без key (шаг id={step.id})")
+        if step.type is StepType.DIALOG and step.key not in {"Enter", "Escape"}:
+            raise ValueError(f"dialog.key должен быть Enter или Escape (шаг id={step.id})")
         payload["key"] = step.key
     if step.type in _COORD_TYPES:
         coords = step.coords

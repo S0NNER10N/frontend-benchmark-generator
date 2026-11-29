@@ -647,3 +647,28 @@ def test_render_materialize_probes_list_or_none() -> None:
     )
     assert render_materialize_probes(()) is None
     assert render_materialize_probes((9,)) == "Активирован зонд материализации: 1 (шаги: 9)."
+
+
+def test_report_v2_accepts_editing_step_types() -> None:
+    step = replace(_STEP, step_type="double_click")
+    aggregate = replace(_AGGREGATE, step_type="dialog")
+    iteration = replace(_ITERATION, steps=(step,))
+    report = _report(iterations=(iteration,), step_aggregates=(aggregate,))
+
+    canonical = serialize_report(report)
+
+    assert json.loads(canonical)["report_version"] == 2
+    assert parse_report(canonical) == report
+
+
+def test_report_v1_loads_but_rejects_editing_step_types() -> None:
+    payload = json.loads(serialize_report(_report()))
+    payload["report_version"] = 1
+
+    parsed = parse_report(json.dumps(payload))
+
+    assert parsed == _report()
+    assert json.loads(serialize_report(parsed))["report_version"] == 2
+    _first_step_of(payload)["step_type"] = "double_click"
+    with pytest.raises(ReportValidationError, match="double_click"):
+        parse_report(json.dumps(payload))

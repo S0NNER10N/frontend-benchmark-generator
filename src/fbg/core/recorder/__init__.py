@@ -1,4 +1,4 @@
-"""Чистый сборщик записи: сырые факты биндинга → шаги схемы v1 (AD-4/AD-6).
+"""Чистый сборщик записи: сырые факты биндинга → шаги схемы v6.
 
 Единственный автор шагов записи (spine): доступ к Playwright отсутствует —
 вход и выход только данные. Вход — упорядоченный поток фактов транспортного
@@ -67,12 +67,13 @@ stream_from_open=True) navigate не создаёт — начало запис�
 создают; путь без формы схемы v1 (не начинается с '/') шаг не даёт.
 SPA-переход без действия-владельца шагом не выражается (схема v1 не имеет
 представления) — считается в orphan_spa результата для журнала записи cli;
-диагностические факты (диалог/скачивание/вкладка) шагов не создают и на
-атрибуцию переходов не влияют.
+диагностические факты (открытие диалога/скачивание/вкладка) шагов не создают;
+факт dialog_result становится шагом dialog с фактическим ответом пользователя.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import unicodedata
 import uuid
@@ -83,12 +84,14 @@ from typing import Final, TypeGuard
 from fbg.models.scenario import (
     Coords,
     DragCoords,
+    Editor,
     Scenario,
     Step,
     StepType,
     Target,
     TargetKind,
     Transition,
+    ValueChange,
     Viewport,
     WheelCoords,
     WheelEvent,
@@ -97,6 +100,7 @@ from fbg.models.scenario import (
 #: Типы фактов потока записи (формат пачек биндинга — интерфейсная деталь
 #: platform; контрактами spine AD-11 эти формы не делает).
 _FACT_CLICK: Final[str] = "click"
+_FACT_DOUBLE_CLICK: Final[str] = "dblclick"
 _FACT_FIELD_FOCUS: Final[str] = "field_focus"
 _FACT_FIELD_INPUT: Final[str] = "field_input"
 _FACT_FIELD_END: Final[str] = "field_end"
@@ -110,11 +114,12 @@ _FACT_SPA: Final[str] = "spa"
 _FACT_EPOCH_END: Final[str] = "epoch_end"
 _FACT_DOC_START: Final[str] = "doc_start"
 
-#: Диагностические факты записи (OQ-3, R8): нативный диалог ({method}), скачивание
-#: и вторая вкладка — наблюдаются при записи, шагов не создают; их URL и значения
-#: не пишутся принципиально. SPA-переход без действия-владельца шагом тоже не
+#: Диагностические факты записи: открытие нативного диалога ({method}), скачивание
+#: и вторая вкладка шагов не создают; исход dialog_result становится шагом dialog.
+#: URL скачивания/вкладки и сообщение диалога не пишутся. SPA без владельца шагом не
 #: выражается (схема v1 не имеет представления) — он считается в orphan_spa.
 _FACT_DIALOG: Final[str] = "dialog"
+_FACT_DIALOG_RESULT: Final[str] = "dialog_result"
 _FACT_DOWNLOAD: Final[str] = "download"
 _FACT_TAB: Final[str] = "tab"
 
@@ -133,6 +138,8 @@ _FACT_READY: Final[str] = FACT_READY
 _FACT_ACTION_TYPES: Final[frozenset[str]] = frozenset(
     {
         _FACT_CLICK,
+        _FACT_DOUBLE_CLICK,
+        _FACT_DIALOG_RESULT,
         _FACT_FIELD_FOCUS,
         _FACT_FIELD_INPUT,
         _FACT_FIELD_END,
@@ -198,6 +205,7 @@ _FIELD_TARGET_PRIORITY: Final[_TargetPriority] = (
     ("label", TargetKind.LABEL),
     ("placeholder", TargetKind.PLACEHOLDER),
     ("css", TargetKind.CSS),
+    ("css_path", TargetKind.CSS),
 )
 
 #: Приоритет целей select для шага select_option (AD-6): реплей вызывает
@@ -208,6 +216,7 @@ _SELECT_TARGET_PRIORITY: Final[_TargetPriority] = (
     ("test_id", TargetKind.TEST_ID),
     ("label", TargetKind.LABEL),
     ("css", TargetKind.CSS),
+    ("css_path", TargetKind.CSS),
 )
 
 
@@ -222,6 +231,8 @@ def _fresh_step(
     value: str | None = None,
     key: str | None = None,
     coords: Coords | WheelCoords | DragCoords | None = None,
+    before_value: str | None = None,
+    editor: str | None = None,
     transition: Transition = Transition.NONE,
 ) -> Step:
     """Шаг модели со свежим UUIDv4 — единая точка порождения идентификаторов
@@ -234,6 +245,8 @@ def _fresh_step(
         value=value,
         key=key,
         coords=coords,
+        before_value=before_value,
+        editor=editor,
         transition=transition,
     )
 
@@ -254,6 +267,8 @@ class _PendingStep:
     key: str | None
     value: str | None = None
     coords: Coords | WheelCoords | DragCoords | None = None
+    before_value: str | None = None
+    editor: str | None = None
     transition: Transition = Transition.NONE
     anchor: int = 0
     started_t: int | None = None
@@ -268,6 +283,8 @@ class _PendingStep:
             value=self.value,
             key=self.key,
             coords=self.coords,
+            before_value=self.before_value,
+            editor=self.editor,
             transition=self.transition,
         )
 
@@ -288,11 +305,13 @@ class _FocusPeriod:
     anchor: int = 0
     started_t: int | None = None
     ended_t: int | None = None
+    before_value: str | None = None
+    editor: str | None = None
 
 
 @dataclass(frozen=True)
 class CollectionResult:
-    """Результат разбора потока записи: шаги схемы v1 и диагностика журнала.
+    """Результат разбора потока записи: шаги сценария и диагностика журнала.
 
     orphan_spa — счётчик SPA-фактов без открытого шага-владельца: схема v1 не
     выражает их шагом (navigate — только смена документа), журнал записи cli
@@ -301,6 +320,7 @@ class CollectionResult:
 
     steps: tuple[Step, ...]
     orphan_spa: int = 0
+    editor_targets: tuple[tuple[str, tuple[Target, ...]], ...] = ()
 
 
 def collect_steps(
@@ -394,6 +414,45 @@ def _classify(
     #: «Переход представлен действием»: последняя граница поглотила открытые
     #: шаги; парный doc_start той же смены дубля не даёт и гасит признак.
     absorb_pending = False
+    editor_ids: dict[tuple[str, str], str] = {}
+    editor_targets: dict[str, tuple[Target, ...]] = {}
+    editor_values: dict[str, str] = {}
+    active_editor: str | None = None
+
+    def assign_editor(
+        targets: tuple[Target, ...], fact: Mapping[str, object]
+    ) -> str | None:
+        editor_path = fact.get("editor_css_path")
+        stable = (
+            Target(TargetKind.CSS, editor_path)
+            if isinstance(editor_path, str) and editor_path
+            else next(
+                (
+                    target
+                    for target in reversed(targets)
+                    if target.kind is TargetKind.CSS and " > " in target.value
+                ),
+                None,
+            )
+        )
+        if stable is None:
+            stable = next(
+                (
+                    target
+                    for target in targets
+                    if target.kind
+                    in {TargetKind.TEST_ID, TargetKind.LABEL, TargetKind.PLACEHOLDER, TargetKind.CSS}
+                ),
+                None,
+            )
+        if stable is None:
+            return None
+        key = (stable.kind.value, stable.value)
+        if key not in editor_ids:
+            digest = hashlib.sha256(f"{key[0]}\0{key[1]}".encode()).hexdigest()[:16]
+            editor_ids[key] = f"editor-{digest}"
+            editor_targets[editor_ids[key]] = (stable,)
+        return editor_ids[key]
 
     def close_pending(transition: Transition | None = None) -> None:
         """Закрывает открытый клик/keypress/select/drag: с наблюдённым исходом
@@ -403,7 +462,7 @@ def _classify(
         nonlocal pending
         if pending is None:
             return
-        if transition is not None:
+        if transition is not None and pending.transition is Transition.NONE:
             pending.transition = transition
         finished.append(
             (pending.anchor, pending.materialize(), pending.started_t, pending.ended_t)
@@ -420,7 +479,14 @@ def _classify(
         if period is None:
             return
         close_pending()
-        if period.targets and period.value:
+        if period.editor is not None and period.value is not None:
+            before = period.before_value
+            if before is None:
+                before = editor_values.get(period.editor, period.value)
+            editor_values[period.editor] = period.value
+            if period.before_value is not None:
+                period.before_value = before
+        if period.targets and period.value is not None:
             finished.append(
                 (
                     period.anchor,
@@ -428,6 +494,12 @@ def _classify(
                         StepType.TYPE,
                         targets=period.targets,
                         value=_utf8_clean(period.value),
+                        before_value=(
+                            _utf8_clean(period.before_value)
+                            if period.before_value is not None
+                            else None
+                        ),
+                        editor=period.editor,
                         transition=transition,
                     ),
                     period.started_t,
@@ -495,6 +567,64 @@ def _classify(
         scroll_coords = None
         scroll_targets = ()
 
+    def discard_constituent_clicks(
+        targets: tuple[Target, ...],
+    ) -> tuple[int | None, Transition]:
+        """Сворачивает составляющие и возвращает начало жеста и его исход."""
+
+        nonlocal pending
+        started_t: int | None = None
+        transition = Transition.NONE
+        remove_previous = False
+        if pending is not None:
+            if pending.step_type is StepType.CLICK and pending.targets == targets:
+                started_t = pending.started_t
+                if finished:
+                    previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+                    detail = facts[pending.anchor].get("detail")
+                    if (
+                        previous_step.type is StepType.CLICK
+                        and previous_step.targets == targets
+                        and previous_step.transition is not Transition.FULL
+                    ):
+                        remove_previous = (
+                            type(detail) is int and detail > 1
+                        ) or (
+                            detail is None
+                            and previous_anchor + 1 == pending.anchor
+                            and pending.started_t is not None
+                            and previous_t is not None
+                            and 0 <= pending.started_t - previous_t <= 500
+                        )
+                        if remove_previous:
+                            if previous_started_t is not None and (
+                                started_t is None or previous_started_t < started_t
+                            ):
+                                started_t = previous_started_t
+                            transition = previous_step.transition
+                pending = None
+            else:
+                close_pending()
+        elif finished:
+            _previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+            current_t = _fact_time_of(fact)
+            if (
+                previous_step.type is StepType.CLICK
+                and previous_step.targets == targets
+                and previous_step.transition is Transition.SPA
+                and (
+                    current_t is None
+                    or previous_t is None
+                    or 0 <= current_t - previous_t <= 500
+                )
+            ):
+                remove_previous = True
+                started_t = previous_started_t
+                transition = Transition.SPA
+        if remove_previous:
+            finished.pop()
+        return started_t, transition
+
     def absorb_open_steps_full() -> bool:
         """Закрывает открытые шаги, период фокуса и серии полным переходом;
         возвращает, было ли открыто ДЕЙСТВИЕ (селект/драг/клик/клавиша) —
@@ -524,6 +654,7 @@ def _classify(
             # (страховка без маркеров — скачок эпохи между фактами — тот же путь).
             if absorb_open_steps_full():
                 absorb_pending = True
+            active_editor = None
         if is_boundary:
             if fact_type == _FACT_DOC_START:
                 if stream_from_open and not seen_fact:
@@ -602,16 +733,90 @@ def _classify(
                 # перед кликом и чужой исход границы после клика не получает.
                 close_scroll_series(Transition.NONE)
                 close_pending()  # исходов не наблюдалось — остаётся none
+                choice_value = _fact_str(fact, "choice_value")
+                choice_before = _fact_str(fact, "choice_before")
+                own_editor = (
+                    assign_editor(targets, fact)
+                    if isinstance(fact.get("editor_css_path"), str)
+                    else None
+                )
+                if own_editor is not None:
+                    active_editor = own_editor
+                elif choice_value is None and fact.get("choice_list") is not True:
+                    active_editor = None
+                editor_value = fact.get("editor_value")
+                if active_editor is not None and isinstance(editor_value, str):
+                    editor_values[active_editor] = editor_value
+                before_value: str | None = None
+                if choice_value is not None and active_editor is not None:
+                    before_value = (
+                        choice_before
+                        if choice_before is not None
+                        else editor_values.get(active_editor, choice_value)
+                    )
+                    editor_values[active_editor] = choice_value
                 pending = _PendingStep(
                     step_type=StepType.CLICK,
                     targets=targets,
                     key=None,
+                    value=choice_value if active_editor is not None else None,
+                    before_value=before_value,
+                    editor=active_editor if choice_value is not None else None,
                     anchor=index,
                     started_t=_fact_time_of(fact),
                     ended_t=_fact_time_of(fact),
                 )
             # клик без единого кандидата цели пропускается: шага из него не
             # собрать, открытые серии и шаги им не тронуты
+        elif fact_type == _FACT_DOUBLE_CLICK:
+            targets = _interaction_targets(fact)
+            if targets:
+                hover_view = _interaction_targets(
+                    {**fact, "text_matches": None, "text_parts": None}
+                )
+                if hover_targets is not None and hover_targets == hover_view:
+                    hover_targets = None
+                    hover_stopped_t = None
+                else:
+                    close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
+                close_scroll_series(Transition.NONE)
+                constituent_t, constituent_transition = discard_constituent_clicks(targets)
+                active_editor = (
+                    assign_editor(targets, fact)
+                    if isinstance(fact.get("editor_css_path"), str)
+                    else None
+                )
+                editor_value = fact.get("editor_value")
+                if active_editor is not None and isinstance(editor_value, str):
+                    editor_values[active_editor] = editor_value
+                pending = _PendingStep(
+                    step_type=StepType.DOUBLE_CLICK,
+                    targets=targets,
+                    key=None,
+                    anchor=index,
+                    started_t=(
+                        constituent_t if constituent_t is not None else _fact_time_of(fact)
+                    ),
+                    ended_t=_fact_time_of(fact),
+                    transition=constituent_transition,
+                )
+        elif fact_type == _FACT_DIALOG_RESULT:
+            accepted = fact.get("accepted")
+            raw_value = fact.get("value")
+            if type(accepted) is bool:
+                close_period(Transition.NONE)
+                close_hover_series(Transition.NONE)
+                close_scroll_series(Transition.NONE)
+                close_pending()
+                pending = _PendingStep(
+                    step_type=StepType.DIALOG,
+                    targets=(),
+                    key="Enter" if accepted else "Escape",
+                    value=_utf8_clean(raw_value) if isinstance(raw_value, str) else None,
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
         elif fact_type == _FACT_SELECT:
             select_targets = _targets_of(fact, _SELECT_TARGET_PRIORITY)
             raw_value = fact.get("value")
@@ -626,11 +831,22 @@ def _classify(
                 close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
                 close_scroll_series(Transition.NONE)
                 close_pending()
+                editor = assign_editor(select_targets, fact)
+                raw_before = fact.get("before_value")
+                before_value = (
+                    raw_before
+                    if isinstance(raw_before, str)
+                    else editor_values.get(editor, raw_value) if editor is not None else None
+                )
+                if editor is not None:
+                    editor_values[editor] = raw_value
                 pending = _PendingStep(
                     step_type=StepType.SELECT_OPTION,
                     targets=select_targets,
                     key=None,
                     value=_utf8_clean(raw_value),
+                    before_value=before_value,
+                    editor=editor,
                     anchor=index,
                     started_t=_fact_time_of(fact),
                     ended_t=_fact_time_of(fact),
@@ -704,12 +920,18 @@ def _classify(
             # предшествует клику по фокусируемому элементу, и закрытие здесь
             # лишило бы правило значимости наведения перед кликом шанса
             # сравнить цели (поток hover(X), field_focus, click(X) обиходен).
+            initial_value = fact.get("value")
+            targets = _targets_of(fact, _FIELD_TARGET_PRIORITY)
             period = _FocusPeriod(
-                targets=_targets_of(fact, _FIELD_TARGET_PRIORITY),
+                targets=targets,
                 anchor=index,
                 started_t=_fact_time_of(fact),
                 ended_t=_fact_time_of(fact),
+                before_value=initial_value if isinstance(initial_value, str) else None,
+                editor=assign_editor(targets, fact),
             )
+            if isinstance(fact.get("editor_css_path"), str):
+                active_editor = period.editor
         elif fact_type == _FACT_FIELD_INPUT:
             value = fact.get("value")
             if isinstance(value, str):
@@ -718,12 +940,16 @@ def _classify(
                     # записи, возобновление stop→start, продолжение после
                     # управляющей клавиши) — факты field_focus могли не дожить;
                     # снимок самодостаточен и открывает период своим дескриптором.
+                    targets = _targets_of(fact, _FIELD_TARGET_PRIORITY)
                     period = _FocusPeriod(
-                        targets=_targets_of(fact, _FIELD_TARGET_PRIORITY),
+                        targets=targets,
                         anchor=index,
                         started_t=_fact_time_of(fact),
                         ended_t=_fact_time_of(fact),
+                        editor=assign_editor(targets, fact),
                     )
+                    if isinstance(fact.get("editor_css_path"), str):
+                        active_editor = period.editor
                 else:
                     period.anchor = index  # снимок несёт позицию периода
                 period.value = value  # последний снимок до границы
@@ -745,6 +971,7 @@ def _classify(
                 close_hover_series(Transition.NONE)
                 close_scroll_series(Transition.NONE)
                 close_pending()
+                active_editor = None
                 pending = _PendingStep(
                     step_type=StepType.KEYPRESS,
                     targets=(),
@@ -795,12 +1022,17 @@ def _classify(
             else None
         )
         steps.append(replace(step, duration_ms=duration_ms))
-    return CollectionResult(tuple(steps), orphan_spa)
+    return CollectionResult(tuple(steps), orphan_spa, tuple(editor_targets.items()))
 
 
-def build_scenario(start_path: str, viewport: Viewport, steps: Sequence[Step]) -> Scenario:
-    """Собирает сценарий схемы v1 из start_path момента start, viewport окна
-    записи и собранных шагов; пустой набор шагов — явная ошибка (FR-21)."""
+def build_scenario(
+    start_path: str,
+    viewport: Viewport,
+    steps: Sequence[Step],
+    *,
+    editor_targets: Mapping[str, tuple[Target, ...]] | None = None,
+) -> Scenario:
+    """Собирает новый сценарий v6; пустой набор шагов — явная ошибка."""
 
     if not steps:
         raise RecorderError("нет записанных шагов: сохранение сценария без шагов невозможно")
@@ -815,11 +1047,35 @@ def build_scenario(start_path: str, viewport: Viewport, steps: Sequence[Step]) -
         if all(step.duration_ms is not None for step in collected)
         else None
     )
+    editor_states: dict[str, tuple[tuple[Target, ...], list[ValueChange]]] = {}
+    exact_targets = editor_targets or {}
+    for step in collected:
+        if (
+            step.type not in {StepType.TYPE, StepType.CLICK, StepType.SELECT_OPTION}
+            or step.editor is None
+            or step.value is None
+        ):
+            continue
+        if step.editor not in editor_states:
+            editor_states[step.editor] = (
+                exact_targets.get(step.editor, step.targets),
+                [],
+            )
+        _targets, history = editor_states[step.editor]
+        before = step.before_value
+        if before is None:
+            before = history[-1].after if history else step.value
+        history.append(ValueChange(before=before, after=step.value))
+    editors = tuple(
+        Editor(id=editor_id, targets=targets, history=tuple(history))
+        for editor_id, (targets, history) in editor_states.items()
+    )
     return Scenario(
         start_path=start_path,
         viewport=viewport,
         steps=collected,
         duration_ms=duration_ms,
+        editors=editors,
     )
 
 
