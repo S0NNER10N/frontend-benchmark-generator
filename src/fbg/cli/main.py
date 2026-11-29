@@ -12,7 +12,8 @@ KeyboardInterrupt, SIGINT-обработчики не ставятся. Пред
 сквозной цикл записи пули (epic-recorder): сессия в режиме record, гейт входа,
 строчные команды консоли start/stop/save/quit; сборка шагов — только
 core.recorder, сериализация — только models.serialize_scenario; диагностические
-события записи при stop печатаются строками журнала записи.
+события записи при stop печатаются строками журнала записи. Команда report —
+offline-рендер сохранённого JSON в HTML: конфигурация, портал и браузер не вызываются.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from fbg.core.recorder import (
     collect_result,
 )
 from fbg.core.replayer.replayer import Replayer
+from fbg.core.reporting.pretty import write_pretty_report
 from fbg.core.reporting.render import (
     render_materialize_probes,
     render_skipped_hovers,
@@ -51,8 +53,8 @@ from fbg.core.reporting.render import (
     write_report,
 )
 from fbg.diaglog import close_diag_log, diag_log, open_diag_log
-from fbg.models.errors import ContractValidationError
-from fbg.models.report import EnvProfile, Outcome
+from fbg.models.errors import ContractValidationError, ReportValidationError
+from fbg.models.report import EnvProfile, Outcome, parse_report
 from fbg.models.scenario import (
     Step,
     Target,
@@ -234,6 +236,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("fbg.toml"),
         help="TOML-конфигурация с ключом portal_url (по умолчанию fbg.toml)",
     )
+    report = commands.add_parser(
+        "report",
+        help="создать самодостаточный HTML из сохранённого JSON-отчёта без браузера",
+    )
+    report.add_argument("report", type=Path, help="JSON-отчёт версии 1 или 2")
+    report.add_argument(
+        "--scenario",
+        type=Path,
+        default=None,
+        help="необязательный JSON-сценарий для подписей шагов",
+    )
+    report.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="путь HTML (по умолчанию <имя-отчёта>.html)",
+    )
     return parser
 
 
@@ -281,6 +300,25 @@ def _paired_log_path(artifact: Path) -> Path:
     if artifact.suffix == ".log":
         return artifact.with_suffix(".diag.log")
     return artifact.with_suffix(".log")
+
+
+def _pretty_report(args: argparse.Namespace) -> int:
+    report_path: Path = args.report
+    scenario_path: Path | None = args.scenario
+    try:
+        report = parse_report(report_path.read_bytes())
+    except UnicodeDecodeError as exc:
+        raise ReportValidationError(f"отчёт не в UTF-8: {exc}") from exc
+    scenario = parse_scenario(scenario_path.read_bytes()) if scenario_path is not None else None
+    output: Path = args.output if args.output is not None else report_path.with_suffix(".html")
+    sources = (report_path,) if scenario_path is None else (report_path, scenario_path)
+    same_path = any(output.resolve() == source.resolve() for source in sources)
+    same_file = output.exists() and any(output.samefile(source) for source in sources)
+    if same_path or same_file:
+        raise OSError("путь HTML-отчёта не должен совпадать с входным JSON")
+    write_pretty_report(report, output, scenario)
+    print(f"HTML-отчёт: {output}")
+    return 0
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -605,6 +643,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "record":
             return _record(args)
+        if args.command == "report":
+            return _pretty_report(args)
         return _run(args)
     except ContractValidationError as exc:
         print(f"Контракт отклонён: {exc}", file=sys.stderr)
@@ -615,7 +655,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SessionError as exc:
         print(f"Сессия: {exc}", file=sys.stderr)
         return 1
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"Файлы: {exc}", file=sys.stderr)
         return 2
 
