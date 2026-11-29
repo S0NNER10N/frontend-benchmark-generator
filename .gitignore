@@ -22,6 +22,7 @@ _bmad/
 # Testing and debug output
 fbg-report*.json
 fbg-report*.log
+fbg-report*.html
 hitl-scenario*.json
 hitl-scenario*.log
 
