@@ -65,6 +65,41 @@ from .targets import (
 _HOVER_STOP_MS: Final[int] = 700
 
 
+def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> bool:
+    """Условие сворачивания быстрого двойного клика с вложенными целями (2.20).
+
+    Браузер не дал dblclick-факт (нажатия по разным узлам, оба detail=1): пара
+    быстрых кликов — один жест, только если новый клик несёт тот же непустой
+    текст (сравнение с любой TEXT-целью открытого клика, включая части
+    конкатената и стабилизированный префикс), его css_path — собственное
+    продолжение цепного CSS-кандидата pending (с « > ») через « > » (td → td > a),
+    и обе метки t присутствуют при 0 ≤ дельта ≤ 500 (окно литералом, как у
+    составляющих dblclick). Равные css-пути и обратное вложение (a → td)
+    условию не удовлетворяют — там прежний путь двух шагов.
+    """
+
+    if pending.step_type is not StepType.CLICK:
+        return False
+    text = _fact_str(fact, "text")
+    if text is None or not any(
+        target.kind is TargetKind.TEXT and target.value == text
+        for target in pending.targets
+    ):
+        return False
+    css_path = _fact_str(fact, "css_path")
+    if css_path is None or not any(
+        target.kind is TargetKind.CSS
+        and " > " in target.value
+        and css_path.startswith(target.value + " > ")
+        for target in pending.targets
+    ):
+        return False
+    fact_t = _fact_time_of(fact)
+    if fact_t is None or pending.started_t is None:
+        return False
+    return 0 <= fact_t - pending.started_t <= 500
+
+
 def collect_steps(
     facts: Sequence[Mapping[str, object]], *, stream_from_open: bool = True
 ) -> tuple[Step, ...]:
@@ -160,6 +195,12 @@ def _classify(
     editor_targets: dict[str, tuple[Target, ...]] = {}
     editor_values: dict[str, str] = {}
     active_editor: str | None = None
+    #: Позиция последнего клик-факта (аманд 2.20 итерации 1): составляющая,
+    #: соседняя с dblclick, читается из неё, а не из pending.anchor — свёрнутый
+    #: pending несёт якорь ПЕРВОГО клика пары, а сосед dblclick — второй клик.
+    #: На несвёрнутых потоках совпадает с pending.anchor открытого клика и его
+    #: меткой — семантика dblclick-сворачивания дословно прежняя.
+    last_click_index: int | None = None
 
     def assign_editor(
         targets: tuple[Target, ...], fact: Mapping[str, object]
@@ -321,9 +362,15 @@ def _classify(
         if pending is not None:
             if pending.step_type is StepType.CLICK and pending.targets == targets:
                 started_t = pending.started_t
-                if finished:
+                if finished and last_click_index is not None:
                     previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
-                    detail = facts[pending.anchor].get("detail")
+                    # Составляющая, соседняя с dblclick, — ПОСЛЕДНИЙ клик-факт
+                    # (аманд 2.20): на свёрнутой паре pending.anchor адресует
+                    # первый клик пары, а не соседа dblclick; посторонний ранний
+                    # клик не должен удовлетворять смежности и удаляться.
+                    constituent = facts[last_click_index]
+                    detail = constituent.get("detail")
+                    constituent_t = _fact_time_of(constituent)
                     if (
                         previous_step.type is StepType.CLICK
                         and previous_step.targets == targets
@@ -333,10 +380,10 @@ def _classify(
                             type(detail) is int and detail > 1
                         ) or (
                             detail is None
-                            and previous_anchor + 1 == pending.anchor
-                            and pending.started_t is not None
+                            and previous_anchor + 1 == last_click_index
+                            and constituent_t is not None
                             and previous_t is not None
-                            and 0 <= pending.started_t - previous_t <= 500
+                            and 0 <= constituent_t - previous_t <= 500
                         )
                         if remove_previous:
                             if previous_started_t is not None and (
@@ -474,6 +521,18 @@ def _classify(
                 # Серия прокрутки закрывается кликом всегда: scroll ложится
                 # перед кликом и чужой исход границы после клика не получает.
                 close_scroll_series(Transition.NONE)
+                # Сворачивание быстрого двойного клика с вложенными целями
+                # (2.20): пара жестовых кликов без dblclick-факта — один шаг.
+                # Открытый CLICK отбрасывается без материализации; переживший
+                # шаг несёт цели второго клика, якорь и начало жеста — первого,
+                # конец — второго. Исход между нажатиями уже закрыл бы pending,
+                # поэтому атрибуция AD-5 ниже не меняется.
+                click_anchor = index
+                click_started_t = _fact_time_of(fact)
+                if pending is not None and _is_fast_nested_click(pending, fact):
+                    click_anchor = pending.anchor
+                    click_started_t = pending.started_t
+                    pending = None
                 close_pending()  # исходов не наблюдалось — остаётся none
                 choice_value = _fact_str(fact, "choice_value")
                 choice_before = _fact_str(fact, "choice_before")
@@ -504,10 +563,11 @@ def _classify(
                     value=choice_value if active_editor is not None else None,
                     before_value=before_value,
                     editor=active_editor if choice_value is not None else None,
-                    anchor=index,
-                    started_t=_fact_time_of(fact),
+                    anchor=click_anchor,
+                    started_t=click_started_t,
                     ended_t=_fact_time_of(fact),
                 )
+                last_click_index = index
             # клик без единого кандидата цели пропускается: шага из него не
             # собрать, открытые серии и шаги им не тронуты
         elif fact_type == _FACT_DOUBLE_CLICK:
