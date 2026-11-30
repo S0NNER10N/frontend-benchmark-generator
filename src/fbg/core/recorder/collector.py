@@ -1,0 +1,767 @@
+"""Автомат записи: классификация потока фактов в шаги (коалесинг, исходы, navigate)."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Final
+
+from fbg.models.scenario import (
+    Coords,
+    Step,
+    StepType,
+    Target,
+    TargetKind,
+    Transition,
+    WheelCoords,
+    WheelEvent,
+)
+
+from .facts import (
+    _CONTROL_KEYS,
+    _FACT_ACTION_TYPES,
+    _FACT_CLICK,
+    _FACT_DIAGNOSTIC_TYPES,
+    _FACT_DIALOG_RESULT,
+    _FACT_DOC_START,
+    _FACT_DOCUMENT_BOUNDARY,
+    _FACT_DOUBLE_CLICK,
+    _FACT_DRAG,
+    _FACT_FIELD_END,
+    _FACT_FIELD_FOCUS,
+    _FACT_FIELD_INPUT,
+    _FACT_HOVER,
+    _FACT_KEY,
+    _FACT_READY,
+    _FACT_SCROLL,
+    _FACT_SELECT,
+    _FACT_SPA,
+    _FACT_WHEEL,
+    _drag_coords_of,
+    _epoch_of,
+    _fact_str,
+    _fact_time_of,
+    _utf8_clean,
+    _wheel_event_of,
+)
+from .state import CollectionResult, _FocusPeriod, _fresh_step, _PendingStep
+from .targets import (
+    _FIELD_TARGET_PRIORITY,
+    _SELECT_TARGET_PRIORITY,
+    _interaction_targets,
+    _targets_of,
+)
+
+#: Порог выраженной остановки наведения (follow-up D-2(iii), решение владельца
+#: 2026-11-21): серия наведений, закрытая чужим действием, материализуется,
+#: только если пауза от метки t последнего её факта до этого действия не меньше
+#: порога (метки t событий ставит страница, event.timeStamp, мс); меньшая дельта
+#: — транзитный пролет над контентом, серия отбрасывается молча. Факты без метки
+#: (старые сегменты) материализуются как прежде; граница документов и конец
+#: потока серию материализуют всегда. Значение стартовое — калибруется по живым
+#: сессиям позже и конфигурационной ручкой сознательно не делается (AD-10:
+#: одна точка чтения, изменений без пересмотра решения нет).
+_HOVER_STOP_MS: Final[int] = 700
+
+
+def collect_steps(
+    facts: Sequence[Mapping[str, object]], *, stream_from_open: bool = True
+) -> tuple[Step, ...]:
+    """Собирает шаги из упорядоченного потока фактов записи; чистая функция.
+
+    Правила классификации исходов, коалесинга ввода, синтеза navigate и окно
+    потока (stream_from_open) — в _classify; эта обёртка возвращает только
+    шаги.
+    """
+
+    return _classify(facts, stream_from_open=stream_from_open).steps
+
+
+def collect_result(
+    facts: Sequence[Mapping[str, object]], *, stream_from_open: bool = True
+) -> CollectionResult:
+    """Как collect_steps, плюс диагностика для журнала записи: число SPA-фактов
+    без открытого шага-владельца."""
+
+    return _classify(facts, stream_from_open=stream_from_open)
+
+
+def _classify(
+    facts: Sequence[Mapping[str, object]], *, stream_from_open: bool
+) -> CollectionResult:
+    """Единый классификатор потока записи — единственный источник правил.
+
+    Каждый неклассифицированный клик, keypress, select или drag ждёт первый
+    наблюдаемый исход после себя: SPA-факт — spa, граница документов — full;
+    исхода не было — none. Исход относится к последнему открытому шагу; более
+    ранний открытый шаг (клик, предшествовавший вводу в поле) закрывается тем
+    же исходом. Период фокуса открывается field_focus и коалесцирует снимки
+    значения в один шаг type; закрывается field_end, управляющей клавишей,
+    границей документов или концом потока. Серии hover и нативной прокрутки
+    сворачиваются к последнему факту, wheel-серия хранит каждое событие; своё событие
+    закрытия — чужое действие с исходом none: клик/select/drag несут метку t и
+    материализуют серию лишь при выраженной остановке — дельта от метки t
+    последнего её факта до чужого действия ≥ _HOVER_STOP_MS, иначе транзит
+    отбрасывается молча; keypress метки не несёт и закрывает серию как
+    прежде всегда (follow-up D-2(iii)); факт без метки t с любой стороны
+    (старые сегменты, страница не дала) — прежнее поведение. Граница документов (full, без поглощения — серии не действия)
+    и конец потока (none) материализуют серию всегда, без порога; SPA и
+    диагностические факты, факты другой серии и field_focus серии не рвут —
+    в живом Chrome focusin всегда предшествует клику по фокусируемому
+    элементу, поэтому закрытие серий на нём сломало бы правило значимости.
+    Хронология шагов восстанавливается якорями фактов, открывших/обновивших
+    состояние: материализации собираются с якорем и сортируются перед
+    возвратом, поэтому порядок шагов повторяет порядок действий даже когда
+    несколько состояний закрываются одним событием.
+
+    Navigate-синтез соотнесён со сменой документа: поглощение границы открытым
+    действием (любой граничный факт или скачок эпохи) ставит absorb_pending —
+    «переход outbound уже представлен действиями»; парный doc_start той же
+    смены дубля не даёт и гасит pending ОДНОКРАТНО, так что следующая
+    ownerless-смена документа синтезирует navigate на общих основаниях; любой
+    факт действия сбрасывает pending. Анонс стартового документа подавляется
+    только в окне «поток с открытия сессии» (stream_from_open=True): первый
+    doc_start такого потока — начало записи, navigate не даёт; в окне «сегмент
+    после CLI-слива на start» (stream_from_open=False) позиционного правила
+    нет — ведущий doc_start сегмента всегда настоящая навигация. Navigate
+    даёт только doc_start (не epoch_end и не скачок эпохи) с путём формы схемы
+    v1. Диагностические факты (диалог/скачивание/вкладка) и SPA без открытого
+    шага шагов не создают; последний считается в orphan_spa для журнала
+    записи. Идентификаторы шагов — свежие UUIDv4, уникальные в пределах
+    сценария.
+    """
+
+    #: Материализации с якорями (позиция факта, открывшего/обновившего
+    #: состояние): сортировка по якорю перед возвратом восстанавливает
+    #: хронологию действий при общем событии закрытия.
+    finished: list[tuple[int, Step, int | None, int | None]] = []
+    pending: _PendingStep | None = None
+    period: _FocusPeriod | None = None
+    hover_targets: tuple[Target, ...] | None = None
+    scroll_coords: Coords | WheelCoords | None = None
+    scroll_targets: tuple[Target, ...] = ()
+    hover_anchor = 0
+    scroll_anchor = 0
+    #: Метка t последнего факта открытой серии наведений (D-2(iii)): точка
+    #: отсчёта паузы до закрывающего действия; None — метки нет (старые сегменты).
+    hover_stopped_t: int | None = None
+    hover_started_t: int | None = None
+    scroll_started_t: int | None = None
+    scroll_stopped_t: int | None = None
+    last_epoch: int | None = None
+    orphan_spa = 0
+    #: Был ли уже хоть один факт потока (позиция внутри потока).
+    seen_fact = False
+    #: «Переход представлен действием»: последняя граница поглотила открытые
+    #: шаги; парный doc_start той же смены дубля не даёт и гасит признак.
+    absorb_pending = False
+    editor_ids: dict[tuple[str, str], str] = {}
+    editor_targets: dict[str, tuple[Target, ...]] = {}
+    editor_values: dict[str, str] = {}
+    active_editor: str | None = None
+
+    def assign_editor(
+        targets: tuple[Target, ...], fact: Mapping[str, object]
+    ) -> str | None:
+        editor_path = fact.get("editor_css_path")
+        stable = (
+            Target(TargetKind.CSS, editor_path)
+            if isinstance(editor_path, str) and editor_path
+            else next(
+                (
+                    target
+                    for target in reversed(targets)
+                    if target.kind is TargetKind.CSS and " > " in target.value
+                ),
+                None,
+            )
+        )
+        if stable is None:
+            stable = next(
+                (
+                    target
+                    for target in targets
+                    if target.kind
+                    in {TargetKind.TEST_ID, TargetKind.LABEL, TargetKind.PLACEHOLDER, TargetKind.CSS}
+                ),
+                None,
+            )
+        if stable is None:
+            return None
+        key = (stable.kind.value, stable.value)
+        if key not in editor_ids:
+            digest = hashlib.sha256(f"{key[0]}\0{key[1]}".encode()).hexdigest()[:16]
+            editor_ids[key] = f"editor-{digest}"
+            editor_targets[editor_ids[key]] = (stable,)
+        return editor_ids[key]
+
+    def close_pending(transition: Transition | None = None) -> None:
+        """Закрывает открытый клик/keypress/select/drag: с наблюдённым исходом
+        (full/spa), а без исхода — остаётся none (разрешение конфликта открытых
+        шагов: исход достанется последнему открытому)."""
+
+        nonlocal pending
+        if pending is None:
+            return
+        if transition is not None and pending.transition is Transition.NONE:
+            pending.transition = transition
+        finished.append(
+            (pending.anchor, pending.materialize(), pending.started_t, pending.ended_t)
+        )
+        pending = None
+
+    def close_period(transition: Transition) -> None:
+        """Закрывает период фокуса: клик до ввода — раньше шага type.
+
+        Поле без единого кандидата цели или без значения шага type не даёт.
+        """
+
+        nonlocal period
+        if period is None:
+            return
+        close_pending()
+        if period.editor is not None and period.value is not None:
+            before = period.before_value
+            if before is None:
+                before = editor_values.get(period.editor, period.value)
+            editor_values[period.editor] = period.value
+            if period.before_value is not None:
+                period.before_value = before
+        if period.targets and period.value is not None:
+            finished.append(
+                (
+                    period.anchor,
+                    _fresh_step(
+                        StepType.TYPE,
+                        targets=period.targets,
+                        value=_utf8_clean(period.value),
+                        before_value=(
+                            _utf8_clean(period.before_value)
+                            if period.before_value is not None
+                            else None
+                        ),
+                        editor=period.editor,
+                        transition=transition,
+                    ),
+                    period.started_t,
+                    period.ended_t,
+                )
+            )
+        period = None
+
+    def close_hover_series(transition: Transition, closing_t: int | None = None) -> None:
+        """Материализует серию наведений последними целями её последнего факта
+        и закрывает её.
+
+        closing_t — метка t чужого действия, закрывающего серию (клик/select/
+        drag); с ней серия материализуется лишь при выраженной остановке —
+        дельта до метки последнего факта серии ≥ _HOVER_STOP_MS (D-2(iii)),
+        иначе транзит отбрасывается молча. Keypress метки не несёт и закрывает
+        серию без closing_t как прежде всегда. Без меток с обеих сторон
+        (закрытие границей документов или концом потока — closing_t не
+        передаётся; факт без t с любой стороны: старые сегменты, страница
+        не дала) — прежнее поведение: материализация.
+        """
+
+        nonlocal hover_targets, hover_stopped_t
+        if hover_targets is None:
+            return
+        stopped_t = hover_stopped_t
+        if (
+            closing_t is not None
+            and stopped_t is not None
+            and closing_t - stopped_t < _HOVER_STOP_MS
+        ):
+            hover_targets = None
+            hover_stopped_t = None
+            return
+        finished.append(
+            (
+                hover_anchor,
+                _fresh_step(StepType.HOVER, targets=hover_targets, transition=transition),
+                hover_started_t,
+                stopped_t,
+            )
+        )
+        hover_targets = None
+        hover_stopped_t = None
+
+    def close_scroll_series(transition: Transition) -> None:
+        """Материализует нативную прокрутку или серию wheel-событий."""
+
+        nonlocal scroll_coords, scroll_targets
+        if scroll_coords is None:
+            return
+        finished.append(
+            (
+                scroll_anchor,
+                _fresh_step(
+                    StepType.SCROLL,
+                    targets=scroll_targets,
+                    coords=scroll_coords,
+                    transition=transition,
+                ),
+                scroll_started_t,
+                scroll_stopped_t,
+            )
+        )
+        scroll_coords = None
+        scroll_targets = ()
+
+    def discard_constituent_clicks(
+        targets: tuple[Target, ...],
+    ) -> tuple[int | None, Transition]:
+        """Сворачивает составляющие и возвращает начало жеста и его исход."""
+
+        nonlocal pending
+        started_t: int | None = None
+        transition = Transition.NONE
+        remove_previous = False
+        if pending is not None:
+            if pending.step_type is StepType.CLICK and pending.targets == targets:
+                started_t = pending.started_t
+                if finished:
+                    previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+                    detail = facts[pending.anchor].get("detail")
+                    if (
+                        previous_step.type is StepType.CLICK
+                        and previous_step.targets == targets
+                        and previous_step.transition is not Transition.FULL
+                    ):
+                        remove_previous = (
+                            type(detail) is int and detail > 1
+                        ) or (
+                            detail is None
+                            and previous_anchor + 1 == pending.anchor
+                            and pending.started_t is not None
+                            and previous_t is not None
+                            and 0 <= pending.started_t - previous_t <= 500
+                        )
+                        if remove_previous:
+                            if previous_started_t is not None and (
+                                started_t is None or previous_started_t < started_t
+                            ):
+                                started_t = previous_started_t
+                            transition = previous_step.transition
+                pending = None
+            else:
+                close_pending()
+        elif finished:
+            _previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+            current_t = _fact_time_of(fact)
+            if (
+                previous_step.type is StepType.CLICK
+                and previous_step.targets == targets
+                and previous_step.transition is Transition.SPA
+                and (
+                    current_t is None
+                    or previous_t is None
+                    or 0 <= current_t - previous_t <= 500
+                )
+            ):
+                remove_previous = True
+                started_t = previous_started_t
+                transition = Transition.SPA
+        if remove_previous:
+            finished.pop()
+        return started_t, transition
+
+    def absorb_open_steps_full() -> bool:
+        """Закрывает открытые шаги, период фокуса и серии полным переходом;
+        возвращает, было ли открыто ДЕЙСТВИЕ (селект/драг/клик/клавиша) —
+        только оно поглощает границу как владелец перехода. Период фокуса и
+        серии hover/scroll — состояния ввода и курсора, а не действия: они
+        закрываются full (AD-5), но за поглощение не отвечают — смена документа
+        без действия-владельца вправе дать navigate (урок 2.3 раунда 2:
+        «навёл/прокрутил и ушёл в адресную строку» — обиходный поток)."""
+
+        had_action = pending is not None
+        close_pending(Transition.FULL)
+        close_period(Transition.FULL)
+        close_scroll_series(Transition.FULL)
+        close_hover_series(Transition.FULL)
+        return had_action
+
+    for index, fact in enumerate(facts):
+        fact_type = fact.get("type")
+        epoch = _epoch_of(fact)
+        epoch_jump = epoch is not None and last_epoch is not None and epoch != last_epoch
+        if epoch is not None:
+            last_epoch = epoch
+        is_boundary = fact_type in _FACT_DOCUMENT_BOUNDARY
+        if is_boundary or epoch_jump:
+            # Граница документов закрывает все открытые шаги full: они относятся
+            # к документу до границы; период фокуса — последний открытый
+            # (страховка без маркеров — скачок эпохи между фактами — тот же путь).
+            if absorb_open_steps_full():
+                absorb_pending = True
+            active_editor = None
+        if is_boundary:
+            if fact_type == _FACT_DOC_START:
+                if stream_from_open and not seen_fact:
+                    # Первый doc_start окна «поток с открытия сессии» — анонс
+                    # стартового документа (начало записи): navigate не даёт.
+                    pass
+                elif not absorb_pending:
+                    # Неучтённая смена документа без действия-владельца:
+                    # адресная строка, назад/вперёд, ссылка до первого действия
+                    # — синтез navigate (переход=full, целей нет). Сколько бы
+                    # ownerless-смен подряд ни было — каждая даёт свой navigate;
+                    # путь не формы схемы v1 шаг не даёт.
+                    path = fact.get("path")
+                    if isinstance(path, str) and path.startswith("/"):
+                        finished.append(
+                            (
+                                index,
+                                _fresh_step(
+                                    StepType.NAVIGATE,
+                                    value=_utf8_clean(path),
+                                    transition=Transition.FULL,
+                                ),
+                                _fact_time_of(fact),
+                                _fact_time_of(fact),
+                            )
+                        )
+                # Парный приход той же смены: поглощение гасится однократно
+                # (дубль «epoch_end поглотил клик + doc_start» не возникает).
+                absorb_pending = False
+            seen_fact = True
+            continue
+        if fact_type == _FACT_READY:
+            seen_fact = True
+            continue
+        if fact_type in _FACT_DIAGNOSTIC_TYPES:
+            # Диагностический факт (диалог/скачивание/вкладка): шага не даёт,
+            # открытые шаги и атрибуцию переходов не трогает; сводку таких
+            # событий печатает cli по потреблённому потоку.
+            seen_fact = True
+            continue
+        if fact_type == _FACT_SPA:
+            if pending is None:
+                orphan_spa += 1  # SPA без действия-владельца — для журнала записи
+            close_pending(Transition.SPA)
+            # SPA не рвёт период фокуса: границы — только конец фокуса,
+            # управляющая клавиша и документ. SPA без открытого шага шага не
+            # даёт (схема v1 не имеет представления); атрибуцию переходов
+            # (pending поглощения) он не меняет.
+        elif fact_type == _FACT_CLICK:
+            targets = _interaction_targets(fact)
+            if targets:
+                # Правило значимости наведения перед кликом (решение
+                # CHECKPOINT-опроса 2026-11-20, вариант «в»): серия к тем же
+                # целям отбрасывается — клик сам достигает hover-состояния при
+                # реплее; другие цели — серия материализуется своим событием
+                # закрытия (исхода между наведением и кликом не было — none),
+                # а не чужой границей после клика. Сравнение — по виду целей
+                # без учёта счётчика совпадений текста и текстовых частей:
+                # hover-факт ни того, ни другого не несёт (подсчёт на
+                # mouseover-потоке недопустим), и равенство кортежей при
+                # демотации клика должно сохраняться (follow-up D-1/D-2,
+                # ревью; части — D-1(4)). Правило применено
+                # до порога остановки и независимо от меток t (D-2(iii)):
+                # равные цели отбрасываются при любой дельте. Для иных целей
+                # серия закрывается порогом транзита (метка клика против
+                # метки последнего наведения серии).
+                hover_view = _interaction_targets(
+                    {**fact, "text_matches": None, "text_parts": None}
+                )
+                if hover_targets is not None and hover_targets == hover_view:
+                    hover_targets = None
+                    hover_stopped_t = None
+                else:
+                    close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
+                # Серия прокрутки закрывается кликом всегда: scroll ложится
+                # перед кликом и чужой исход границы после клика не получает.
+                close_scroll_series(Transition.NONE)
+                close_pending()  # исходов не наблюдалось — остаётся none
+                choice_value = _fact_str(fact, "choice_value")
+                choice_before = _fact_str(fact, "choice_before")
+                own_editor = (
+                    assign_editor(targets, fact)
+                    if isinstance(fact.get("editor_css_path"), str)
+                    else None
+                )
+                if own_editor is not None:
+                    active_editor = own_editor
+                elif choice_value is None and fact.get("choice_list") is not True:
+                    active_editor = None
+                editor_value = fact.get("editor_value")
+                if active_editor is not None and isinstance(editor_value, str):
+                    editor_values[active_editor] = editor_value
+                before_value: str | None = None
+                if choice_value is not None and active_editor is not None:
+                    before_value = (
+                        choice_before
+                        if choice_before is not None
+                        else editor_values.get(active_editor, choice_value)
+                    )
+                    editor_values[active_editor] = choice_value
+                pending = _PendingStep(
+                    step_type=StepType.CLICK,
+                    targets=targets,
+                    key=None,
+                    value=choice_value if active_editor is not None else None,
+                    before_value=before_value,
+                    editor=active_editor if choice_value is not None else None,
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
+            # клик без единого кандидата цели пропускается: шага из него не
+            # собрать, открытые серии и шаги им не тронуты
+        elif fact_type == _FACT_DOUBLE_CLICK:
+            targets = _interaction_targets(fact)
+            if targets:
+                hover_view = _interaction_targets(
+                    {**fact, "text_matches": None, "text_parts": None}
+                )
+                if hover_targets is not None and hover_targets == hover_view:
+                    hover_targets = None
+                    hover_stopped_t = None
+                else:
+                    close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
+                close_scroll_series(Transition.NONE)
+                constituent_t, constituent_transition = discard_constituent_clicks(targets)
+                active_editor = (
+                    assign_editor(targets, fact)
+                    if isinstance(fact.get("editor_css_path"), str)
+                    else None
+                )
+                editor_value = fact.get("editor_value")
+                if active_editor is not None and isinstance(editor_value, str):
+                    editor_values[active_editor] = editor_value
+                pending = _PendingStep(
+                    step_type=StepType.DOUBLE_CLICK,
+                    targets=targets,
+                    key=None,
+                    anchor=index,
+                    started_t=(
+                        constituent_t if constituent_t is not None else _fact_time_of(fact)
+                    ),
+                    ended_t=_fact_time_of(fact),
+                    transition=constituent_transition,
+                )
+        elif fact_type == _FACT_DIALOG_RESULT:
+            accepted = fact.get("accepted")
+            raw_value = fact.get("value")
+            if type(accepted) is bool:
+                close_period(Transition.NONE)
+                close_hover_series(Transition.NONE)
+                close_scroll_series(Transition.NONE)
+                close_pending()
+                pending = _PendingStep(
+                    step_type=StepType.DIALOG,
+                    targets=(),
+                    key="Enter" if accepted else "Escape",
+                    value=_utf8_clean(raw_value) if isinstance(raw_value, str) else None,
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
+        elif fact_type == _FACT_SELECT:
+            select_targets = _targets_of(fact, _SELECT_TARGET_PRIORITY)
+            raw_value = fact.get("value")
+            if select_targets and isinstance(raw_value, str) and raw_value:
+                # Открытый select ждёт исхода как клик/клавиша (AD-5); value —
+                # element.value дословно (значение опции, контракт схемы v1).
+                # Select без единого кандидата цели или с пустым значением
+                # форму схемы v1 не проходит — факт пропускается, остальные
+                # факты не затронуты. Серия наведений закрывается порогом
+                # транзита (D-2(iii): метка select против метки последнего
+                # наведения серии).
+                close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
+                close_scroll_series(Transition.NONE)
+                close_pending()
+                editor = assign_editor(select_targets, fact)
+                raw_before = fact.get("before_value")
+                before_value = (
+                    raw_before
+                    if isinstance(raw_before, str)
+                    else editor_values.get(editor, raw_value) if editor is not None else None
+                )
+                if editor is not None:
+                    editor_values[editor] = raw_value
+                pending = _PendingStep(
+                    step_type=StepType.SELECT_OPTION,
+                    targets=select_targets,
+                    key=None,
+                    value=_utf8_clean(raw_value),
+                    before_value=before_value,
+                    editor=editor,
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
+        elif fact_type == _FACT_DRAG:
+            drag_coords = _drag_coords_of(fact)
+            if drag_coords is not None:
+                # Пара dragstart/dragend уже свернута страницей в один факт;
+                # открытый drag ждёт исхода как действие (AD-5). Битый факт
+                # (координаты — не четверка целых) пропускается молча. Серия
+                # наведений закрывается порогом транзита (D-2(iii)).
+                close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
+                close_scroll_series(Transition.NONE)
+                close_pending()
+                pending = _PendingStep(
+                    step_type=StepType.DRAG_AND_DROP,
+                    targets=(),
+                    key=None,
+                    coords=drag_coords,
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
+        elif fact_type == _FACT_HOVER:
+            hover_candidates = _interaction_targets(fact)
+            if hover_candidates:
+                # Серия наведений сворачивается к последним целям: якорь
+                # освежается каждым фактом серии; факт без единого кандидата
+                # пропускается молча, сери не мешая. Метка t серии — метка
+                # ПОСЛЕДНЕГО её факта (D-2(iii)): порог меряет паузу после
+                # последнего наведения до чужого действия.
+                if hover_targets is None:
+                    hover_started_t = _fact_time_of(fact)
+                hover_targets = hover_candidates
+                hover_anchor = index
+                hover_stopped_t = _fact_time_of(fact)
+        elif fact_type == _FACT_WHEEL:
+            wheel_event = _wheel_event_of(fact)
+            if wheel_event is not None:
+                targets = _interaction_targets(fact)
+                events: tuple[WheelEvent, ...] = ()
+                if isinstance(scroll_coords, WheelCoords):
+                    events = scroll_coords.events
+                else:
+                    close_scroll_series(Transition.NONE)
+                if scroll_coords is None:
+                    scroll_started_t = _fact_time_of(fact)
+                scroll_coords = WheelCoords(events=events + (wheel_event,))
+                scroll_targets = targets
+                scroll_anchor = index
+                scroll_stopped_t = _fact_time_of(fact)
+        elif fact_type == _FACT_SCROLL:
+            point_x = fact.get("x")
+            point_y = fact.get("y")
+            if type(point_x) is int and type(point_y) is int:
+                targets = _interaction_targets(fact)
+                if scroll_coords is not None and (
+                    not isinstance(scroll_coords, Coords) or targets != scroll_targets
+                ):
+                    close_scroll_series(Transition.NONE)
+                if scroll_coords is None:
+                    scroll_started_t = _fact_time_of(fact)
+                scroll_coords = Coords(x=point_x, y=point_y)
+                scroll_targets = targets
+                scroll_anchor = index
+                scroll_stopped_t = _fact_time_of(fact)
+        elif fact_type == _FACT_FIELD_FOCUS:
+            # Повторное открытие поверх открытого периода отбрасывает старый:
+            # штатно focusout всегда предшествует следующему focusin. Серии
+            # hover/scroll focusin НЕ закрывает: в живом Chrome focusin всегда
+            # предшествует клику по фокусируемому элементу, и закрытие здесь
+            # лишило бы правило значимости наведения перед кликом шанса
+            # сравнить цели (поток hover(X), field_focus, click(X) обиходен).
+            initial_value = fact.get("value")
+            targets = _targets_of(fact, _FIELD_TARGET_PRIORITY)
+            period = _FocusPeriod(
+                targets=targets,
+                anchor=index,
+                started_t=_fact_time_of(fact),
+                ended_t=_fact_time_of(fact),
+                before_value=initial_value if isinstance(initial_value, str) else None,
+                editor=assign_editor(targets, fact),
+            )
+            if isinstance(fact.get("editor_css_path"), str):
+                active_editor = period.editor
+        elif fact_type == _FACT_FIELD_INPUT:
+            value = fact.get("value")
+            if isinstance(value, str):
+                if period is None:
+                    # Неявный период: фокус старше потока (автофокус до старта
+                    # записи, возобновление stop→start, продолжение после
+                    # управляющей клавиши) — факты field_focus могли не дожить;
+                    # снимок самодостаточен и открывает период своим дескриптором.
+                    targets = _targets_of(fact, _FIELD_TARGET_PRIORITY)
+                    period = _FocusPeriod(
+                        targets=targets,
+                        anchor=index,
+                        started_t=_fact_time_of(fact),
+                        ended_t=_fact_time_of(fact),
+                        editor=assign_editor(targets, fact),
+                    )
+                    if isinstance(fact.get("editor_css_path"), str):
+                        active_editor = period.editor
+                else:
+                    period.anchor = index  # снимок несёт позицию периода
+                period.value = value  # последний снимок до границы
+                fact_t = _fact_time_of(fact)
+                if fact_t is not None:
+                    period.ended_t = fact_t
+        elif fact_type == _FACT_FIELD_END:
+            fact_t = _fact_time_of(fact)
+            if period is not None and fact_t is not None:
+                period.ended_t = fact_t
+            close_period(Transition.NONE)
+        elif fact_type == _FACT_KEY:
+            key_value = fact.get("key")
+            if isinstance(key_value, str) and key_value and key_value in _CONTROL_KEYS:
+                # Управляющая клавиша рвёт период фокуса и даёт отдельный
+                # keypress, ожидающий своего исхода; открытые серии — её
+                # событие закрытия (исходов между ними не было).
+                close_period(Transition.NONE)
+                close_hover_series(Transition.NONE)
+                close_scroll_series(Transition.NONE)
+                close_pending()
+                active_editor = None
+                pending = _PendingStep(
+                    step_type=StepType.KEYPRESS,
+                    targets=(),
+                    key=_utf8_clean(key_value),
+                    anchor=index,
+                    started_t=_fact_time_of(fact),
+                    ended_t=_fact_time_of(fact),
+                )
+            # прочие клавиши (буквы, стрелки) коалесинг не рвут и шагов не дают
+        # Диагностические факты (диалог/скачивание/вкладка) сюда не доходят ни
+        # по одной ветке — шагов не создают; факт действия показывает, что
+        # поглощённый переход относится к прошлой смене документа: следующий
+        # doc_start вправе синтезировать navigate на общих основаниях.
+        if fact_type in _FACT_ACTION_TYPES:
+            absorb_pending = False
+        seen_fact = True
+    close_pending()
+    close_period(Transition.NONE)
+    close_scroll_series(Transition.NONE)
+    close_hover_series(Transition.NONE)
+    ready_times = [
+        value
+        for fact in facts
+        if fact.get("type") == _FACT_READY
+        if (value := _fact_time_of(fact)) is not None
+    ]
+    steps: list[Step] = []
+    for anchor, step, started_t, ended_t in sorted(finished, key=lambda item: item[0]):
+        if step.type is not StepType.NAVIGATE and step.transition is Transition.FULL:
+            boundary_t = next(
+                (
+                    value
+                    for fact in facts[anchor + 1 :]
+                    if fact.get("type") == _FACT_DOC_START
+                    if (value := _fact_time_of(fact)) is not None
+                ),
+                None,
+            )
+            if boundary_t is not None:
+                ended_t = max(ended_t or boundary_t, boundary_t)
+        ready_t = next(
+            (value for value in ready_times if ended_t is not None and value >= ended_t),
+            None,
+        )
+        duration_ms = (
+            float(max(0, ready_t - started_t))
+            if started_t is not None and ready_t is not None
+            else None
+        )
+        steps.append(replace(step, duration_ms=duration_ms))
+    return CollectionResult(tuple(steps), orphan_spa, tuple(editor_targets.items()))
