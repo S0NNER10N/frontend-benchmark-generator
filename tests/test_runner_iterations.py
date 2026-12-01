@@ -423,6 +423,45 @@ def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
     assert second.aborted_iterations == 0
 
 
+def test_overhead_property_during_second_run_abort_has_no_stale_wall(tmp_path: Path) -> None:
+    """Сброс _wall_ms в начале run(): свойство inter_iteration_overhead_ms,
+    прочитанное во время срыва повторного прогона (observer on_abort), не
+    наследует стену завершённого первого прогона — итерации нового ещё пусты."""
+
+    _site(tmp_path)
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step("keypress", key="Tab"),
+                _step("click", targets=[{"kind": "css", "value": "#btn"}]),
+            ]
+        )
+    )
+    gateway = SwitchableClickGateway(tmp_path)
+    gateway.fail = False
+    reads: list[float] = []
+
+    class OverheadReader(RecordingObserver):
+        runner_ref: BenchmarkRunner | None = None
+
+        def on_abort(self, reason: str) -> None:
+            super().on_abort(reason)
+            if self.runner_ref is not None:
+                reads.append(self.runner_ref.inter_iteration_overhead_ms)
+
+    observer = OverheadReader()
+    runner = _runner(gateway, tmp_path, repeat=1, warmup=0, observer=observer)
+    observer.runner_ref = runner
+    first = runner.run(scenario)
+    assert first.outcome is Outcome.COMPLETED
+    assert first.wall_time_ms > 0.0
+
+    gateway.fail = True
+    second = runner.run(scenario)
+    assert second.outcome is Outcome.FAILED
+    assert reads and reads[-1] == 0.0
+
+
 # ------------------------------------------------------------- Ctrl+C (AD-8)
 
 

@@ -156,6 +156,7 @@ class BenchmarkRunner:
         self._harness_overhead_ms = 0.0
         self._partial_steps = ()
         self._partial_wall_ms = 0.0
+        self._wall_ms = 0.0
         started_at = datetime.now(UTC).isoformat()
         try:
             for index in range(self._warmup):
