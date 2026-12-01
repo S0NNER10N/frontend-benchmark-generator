@@ -2,7 +2,7 @@
 # Обязательный ключ — portal_url; остальные ключи опциональны: ignore_https_errors, repeat, warmup,
 # report_path, step_delay_budget_ms, step_timeout_ms, portal_profile, css_path_max_depth, css_path_max_chars.
 # Ожидание полной загрузки и отрисовки страницы единое и не настраивается.
-portal_url = "https://seaf-archtool-26-11-24-1438-d3b875.archtool.cicd-01.seaf.infra/"
+portal_url = "https://seaf-archtool-26-12-01-0934-b7f0bd.archtool.cicd-01.seaf.infra/"
 ignore_https_errors = true
 css_path_max_depth = 100
 css_path_max_chars = 2000

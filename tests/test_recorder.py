@@ -2362,6 +2362,198 @@ def test_double_click_without_constituent_facts_is_single_step() -> None:
     assert [step.type for step in steps] == [StepType.DOUBLE_CLICK]
 
 
+def test_fast_nested_click_pair_folds_into_one_step() -> None:
+    """Матрица 2.20 «Инцидент»: быстрый двойной клик по строке списка (td, затем
+    вложенная a, ~120 мс, оба detail=1, dblclick-факта нет) — один CLICK с целями
+    второго клика, началом жеста первого и исходом spa по AD-5."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(css_path=td_path + " > a", text=text, t=1119),
+            {"type": "spa"},
+            {"type": "ready", "t": 1300},
+        ]
+    )
+
+    (step,) = steps
+    assert step.type is StepType.CLICK
+    assert step.targets == (
+        Target(TargetKind.TEXT, text),
+        Target(TargetKind.CSS, td_path + " > a"),
+    )
+    assert step.transition is Transition.SPA
+    assert step.duration_ms == 300.0  # начало жеста — первый клик (t=1000)
+
+
+def test_slow_nested_click_pair_stays_two_steps() -> None:
+    """Матрица 2.20 «Медленная пара»: дельта > 500 — два CLICK с прежними
+    transition/duration (исход достаётся последнему открытому)."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(css_path=td_path + " > a", text=text, t=1600),
+            {"type": "spa"},
+            {"type": "ready", "t": 1800},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
+    assert [step.transition for step in steps] == [Transition.NONE, Transition.SPA]
+    assert steps[0].targets == (
+        Target(TargetKind.TEXT, text),
+        Target(TargetKind.CSS, td_path),
+    )
+    assert steps[1].targets == (
+        Target(TargetKind.TEXT, text),
+        Target(TargetKind.CSS, td_path + " > a"),
+    )
+    assert [step.duration_ms for step in steps] == [800.0, 200.0]
+
+
+def test_nested_click_pair_without_timestamps_stays_two_steps() -> None:
+    """Матрица 2.20 «Без меток»: t=None у любого клика пары — прежнее поведение
+    «страница не дала», два CLICK."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    for first_t, second_t in ((None, 1119), (1000, None), (None, None)):
+        steps = collect_steps(
+            [
+                _click_fact(css_path=td_path, text=text, t=first_t),
+                _click_fact(css_path=td_path + " > a", text=text, t=second_t),
+            ]
+        )
+        assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
+
+
+def test_nested_click_pair_with_different_text_or_css_stays_two_steps() -> None:
+    """Матрица 2.20 «Разный текст / не вложенный css»: условия строгие —
+    раздельные намеренные клики не сливаются; обратное вложение (a → td)
+    тоже вне объёма."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    different_text = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(css_path=td_path + " > a", text="Другая строка", t=1119),
+        ]
+    )
+    assert [step.type for step in different_text] == [StepType.CLICK, StepType.CLICK]
+
+    sibling_css = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(
+                css_path="body > table > tr:nth-child(3) > td:nth-child(2) > a",
+                text=text,
+                t=1119,
+            ),
+        ]
+    )
+    assert [step.type for step in sibling_css] == [StepType.CLICK, StepType.CLICK]
+
+    reverse_nesting = collect_steps(
+        [
+            _click_fact(css_path=td_path + " > a", text=text, t=1000),
+            _click_fact(css_path=td_path, text=text, t=1119),
+        ]
+    )
+    assert [step.type for step in reverse_nesting] == [StepType.CLICK, StepType.CLICK]
+
+
+def test_fast_clicks_on_equal_css_paths_stay_two_steps() -> None:
+    """Матрица 2.20 «Равные css-пути»: оба клика по одному элементу без
+    dblclick-факта — вне объёма сворачивания, два CLICK."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(css_path=td_path, text=text, t=1119),
+        ]
+    )
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
+
+
+def test_outcome_between_nested_clicks_closes_pending_before_fold() -> None:
+    """Матрица 2.20 «Исход между кликами»: spa закрыл pending первого клика —
+    сворачивание невозможно, два шага с прежней атрибуцией исхода."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            {"type": "spa"},
+            _click_fact(css_path=td_path + " > a", text=text, t=1119),
+            {"type": "ready", "t": 1300},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
+    assert [step.transition for step in steps] == [Transition.SPA, Transition.NONE]
+    assert [step.duration_ms for step in steps] == [300.0, 181.0]
+
+
+def test_folded_click_keeps_first_click_anchor_in_chronology() -> None:
+    """Свёрнутый шаг наследует якорь первого клика: прокрутка между нажатиями
+    материализуется своим якорем, и хронология шагов повторяет порядок действий
+    (жест начался до прокрутки), а не порядок закрытия состояний."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _scroll_fact(x=0, y=120, t=1050),
+            _click_fact(css_path=td_path + " > a", text=text, t=1119),
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.SCROLL]
+    assert steps[0].targets == (
+        Target(TargetKind.TEXT, text),
+        Target(TargetKind.CSS, td_path + " > a"),
+    )
+
+
+def test_double_click_after_folded_pair_keeps_unrelated_earlier_click() -> None:
+    """Композитный поток (аманд итерации 1): клик ссылка → клик td → клик ссылка
+    (свёрнутая пара) → dblclick ссылка. Составляющая, соседняя с dblclick, —
+    второй клик пары (last_click_index), а не якорь свёрнутого pending:
+    посторонний ранний CLICK(t=500) не удовлетворяет смежности и сохраняется;
+    DOUBLE_CLICK датируется началом жеста свёрнутой пары (t=1000)."""
+
+    td_path = "body > table > tr:nth-child(3) > td:nth-child(1)"
+    link_path = td_path + " > a"
+    text = "Handok.business_objects.mails"
+    steps = collect_steps(
+        [
+            _click_fact(css_path=link_path, text=text, t=500),
+            _click_fact(css_path=td_path, text=text, t=1000),
+            _click_fact(css_path=link_path, text=text, t=1119),
+            _double_click_fact(css_path=link_path, text=text, t=1200),
+            {"type": "ready", "t": 1400},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK, StepType.DOUBLE_CLICK]
+    assert steps[0].targets == (
+        Target(TargetKind.TEXT, text),
+        Target(TargetKind.CSS, link_path),
+    )
+    assert steps[0].duration_ms == 900.0  # посторонний клик t=500 сохранён
+    assert steps[1].duration_ms == 400.0  # начало жеста — первый клик пары t=1000
+
+
 def test_field_css_path_is_last_edit_target() -> None:
     (step,) = collect_steps(
         [
