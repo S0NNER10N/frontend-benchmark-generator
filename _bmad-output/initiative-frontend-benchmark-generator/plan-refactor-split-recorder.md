@@ -8,9 +8,9 @@ baseline_revision: 'dd4cb36a765ad0416a41492f810afe99470d42c0'
 route: full
 route_source: auto
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
+review: thorough
+review_source: auto
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: []
 ---
@@ -90,3 +90,30 @@ context: []
 
 **Manual checks:**
 - Все исходные символы перемещены один раз; facade содержит только документацию и реэкспорты; потребители и тестовые ожидания не изменены.
+
+## Code Review
+
+### 2026-12-01
+
+Ревью диапазона dd4cb36..8972fdb (рефакторинг соло, выбор владельца): 4 линзы (blind-hunter, edge-case-hunter, verification-gap, intent-alignment); edge-case и verification-gap — без находок. Итог: 0 decision-needed, 2 patch, 3 defer, 13 rejected.
+
+- [x] [Review][Patch] Facade без карты навигации по новым модулям [src/fbg/core/recorder/__init__.py:1] — docstring не сообщает, где живёт каждая ответственность (facts/state/targets/collector/scenario); исходная проблема плана — навигация. Применён 2026-12-01: абзац «Карта модулей пакета» в docstring facade.
+- [x] [Review][Patch] Метаданные жизненного цикла плана не заполнены [plan-refactor-split-recorder.md:1] — review/review_source/lenses_ran пусты при завершённых задачах; status не трогать (гейт владельца). Применён 2026-12-01: review thorough, lenses_ran заполнены.
+- [x] [Review][Defer] Окно 500 мс — безымянный литерал в нескольких ветках [src/fbg/core/recorder/collector.py] — deferred: pre-existing (литералы монолита перенесены дословно по frozen-границе; третий внесён фиксом d63c887 вне диапазона).
+- [x] [Review][Defer] Запись tickets.toml id=20 отстаёт от листа тикета [tickets/epic-recorder/tickets/tickets.toml] — deferred: фикс правит ticket-файл; не вызвано рефакторингом (PO-артефакт).
+- [x] [Review][Defer] Notes тикета 2.20 устарели, исход hitl не зафиксирован [tickets/epic-recorder/tickets/bug-fast-double-click-two-steps.md] — deferred: фикс правит ticket-файл; не вызвано рефакторингом.
+
+**Rejected:**
+- R1 false — фикс 2.20 отсутствует в диффе: он в HEAD (d63c887), диапазон намеренно его исключает; AC закрыты отдельным изменением + hitl 2026-12-01.
+- R2 false — нет тестов: тесты фикса в d63c887 (8 пинов); acceptance рефакторинга — прежние тесты без правок, сломанный реэкспорт валит импорт.
+- R3 false — объём вне границ плана: граница относится к коммиту 8972fdb (только recorder + план); тикет-артефакты — отдельный коммит 478468b в диапазоне.
+- R7 false — улики без путей: голые имена = пути от корня проекта по шаблону; файлы существуют, проверены при валидации тикета.
+- R8 false — полнота реэкспортов не доказана: две линзы независимо инвентаризовали потребителей, все имена покрыты, dynamic-доступа нет.
+- R9 low rejected — ловушка monkeypatch: ни один тест recorder не патчит; фикс (обёртки) запрещён Never плана и сложнее прямой правки.
+- R10 low rejected — нет стража архитектуры: проверено AST и линзами; страж — новая инфраструктура сверх механического переноса.
+- R12 low rejected — замыкание на fact: pre-existing, frozen-граница запрещает разделять замыкания; декомпозиция отложена планом явно.
+- R14 false — test_cli_record.py не потребитель facade: импортирует из .recorder_facts; карта потребителей полна.
+- R15 false — дрейф v1/v6: разные референты (контракт шагов AD-6 vs версия модели Scenario), противоречия нет.
+- R16 false — namespace-сужение: frozen Always закрепляет 12-имённый контракт, прочтение «всё пространство имён» намерением исключено.
+- R17 false — ожидания тикета на иной поверхности: артефакт диапазона, закрыто d63c887 + hitl владельца.
+- R19 false — артефакты вне scope: тот же корень, что R3 (отдельный PO-коммит).
