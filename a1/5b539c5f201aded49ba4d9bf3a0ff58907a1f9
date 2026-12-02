@@ -1,0 +1,48 @@
+tests/test_readiness.py
+  s_a78b173ccf8802::t_d808798700dade 217-247
+  s_a78b173ccf8802::t_807d122fa2cd47 60,64,71-77
+  s_a78b173ccf8802::t_d51e1eb734e8bf 65
+  s_a78b173ccf8802::t_f05b9da4f9e931 61-63,66-70,78-90
+src/fbg/platform/readiness.py
+  s_a78b173ccf8802::t_b6a602f79a257a 361-365
+  s_a78b173ccf8802::t_07ab498208db39 3,16-19,30-32
+  s_a78b173ccf8802::t_ac7abb1c7b2f3c 389-390
+  s_a78b173ccf8802::t_2bb3f936a6ed71 258-260,267-268,274-275,281-283,291-292,300-315,328-334,366-388
+  s_a78b173ccf8802::t_cc55b8e894e3eb 70,75,81,92-98
+  s_a78b173ccf8802::t_2cbe768e82070e 171-194,199
+  s_a78b173ccf8802::t_55e80c4a515b02 337-340
+  s_a78b173ccf8802::t_9b0f3aaf4b5449 198,200
+  s_a78b173ccf8802::t_f288ddb99f0df2 450-462
+  s_a78b173ccf8802::t_17d4ca6c867a6e 76-80
+  s_a78b173ccf8802::t_56c18a062b0e74 99-100
+  s_a78b173ccf8802::t_dbcf3ef06b9cfb 391
+README.md
+  s_a78b173ccf8802::t_a8462446e5a1e9 148-155
+tests/test_record_chrome.py
+  s_a78b173ccf8802::t_742ab2f82dd74e 745
+  s_a78b173ccf8802::t_6a243a76d61ea2 990-1022,1033-1042
+  s_a78b173ccf8802::t_d09ebb2599beb1 746
+  s_a78b173ccf8802::t_37129d29bbf270 179-182
+  s_a78b173ccf8802::t_0c60895a38a22e 143-174
+  s_a78b173ccf8802::t_a55fc1ff88d2b4 175-178,183-203
+  s_a78b173ccf8802::t_cb5c00c9123f7e 935-989
+  s_a78b173ccf8802::t_a160352d409fe5 1023-1032
+tests/test_injection.py
+  s_a78b173ccf8802::t_702f2be201ce3e 575-588
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "a15b539c5f201aded49ba4d9bf3a0ff58907a1f9",
+  "prompts": {},
+  "sessions": {
+    "s_a78b173ccf8802": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "4050f3b6-847a-4dd4-bc99-8287ddf8bdb0",
+        "model": "GLM-5.3-Flash"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
