@@ -399,12 +399,17 @@ class NavigationGateway(Protocol):
         *,
         hint: str | None = None,
         choice: bool = False,
+        expect_texts: Sequence[str] = (),
     ) -> None:
         """Клик по первому доступному кандидату; до подтверждения входа отклоняется гейтом.
 
         hint (follow-up V-3) — записанная позиционная css-цепочка шага
         («тег[:nth-child(k)] > …»): подсказка структурного уточнения при кратных
         видимых клонах кандидата; None — у шага цепочного css-кандидата нет.
+        expect_texts — text-значения того же шага: структурный победитель
+        css-кандидата сверяется с ними, конфликтный по тексту элемент
+        отбрасывается в пользу перебора остальных кандидатов (страховка от
+        тихого клика мимо — регрессия меню ДЗО 2026-12-03).
         """
         ...
 
@@ -681,8 +686,14 @@ class BrowserSession:
         *,
         hint: str | None = None,
         choice: bool = False,
+        expect_texts: Sequence[str] = (),
     ) -> None:
-        """Клик по цели; choice ограничивает вариант записанным popup-контейнером."""
+        """Клик по цели; choice ограничивает вариант записанным popup-контейнером.
+
+        expect_texts — text-значения того же шага: у css-кандидата структурный
+        победитель сверяется с ними, противоречащий текстом элемент отбрасывается
+        (страховка от тихого клика мимо — регрессия меню ДЗО 2026-12-03).
+        """
 
         self._element_action(
             target,
@@ -690,6 +701,7 @@ class BrowserSession:
             lambda face, action_timeout: face.click(timeout=action_timeout),
             hint=hint,
             choice_option=choice,
+            expect_texts=expect_texts,
         )
 
     def double_click(
@@ -1286,6 +1298,7 @@ class BrowserSession:
         hint: str | None = None,
         editable_cell: bool = False,
         choice_option: bool = False,
+        expect_texts: Sequence[str] = (),
     ) -> object:
         """Действие над целью с автоожиданием готовности Playwright (R7).
 
@@ -1360,6 +1373,7 @@ class BrowserSession:
                 anchor,
                 semantic=target.kind is not TargetKind.CSS,
                 allow_first_semantic=target.kind is not TargetKind.LABEL,
+                expect_texts=tuple(expect_texts),
             )
         )
         face = _visible_choice_control(page, face, anchor)
@@ -1710,6 +1724,50 @@ def _covered_editable_cell(face: ElementFace) -> ElementFace:
     return cell
 
 
+_FACE_TEXT_JS: Final[str] = """(element) => {
+    // fbg-face-text
+    const raw = element.innerText || element.textContent || '';
+    return String(raw).replace(/\\s+/g, ' ').trim();
+}"""
+
+
+def _face_text_conflicts(face: ElementFace, expect_texts: tuple[str, ...]) -> bool:
+    """Семантическая сверка структурного победителя с записанным текстом шага.
+
+    Регрессия HITL 2026-12-03 (меню переключения ДЗО): css-класс общий для всех
+    строк меню, позиционный якорь указал на соседнюю строку — клик исполнился
+    «успешно», а переход ушёл в чужую организацию. Структурный победитель у
+    css-кандидата обязан согласовываться с записанной семантикой шага: текст
+    найденного элемента сравнивается с text-целями того же шага (нормализация
+    пробелов, регистронезависимо, совпадение в любую сторону подстрокой);
+    ни одна text-цель не относится к элементу — конфликт. Отказ чтения текста,
+    пустой текст или отсутствие ожиданий — конфликта нет (прежний путь):
+    проверка страховочная, а не источник новых отказов.
+    """
+
+    if not expect_texts:
+        return False
+    evaluate = getattr(face, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        raw: object = evaluate(_FACE_TEXT_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+    except Exception:
+        return False
+    if not isinstance(raw, str):
+        return False
+    text = " ".join(raw.split()).casefold()
+    if not text:
+        return False
+    expected_normalized = tuple(
+        " ".join(item.split()).casefold() for item in expect_texts
+    )
+    return not any(
+        expected and (expected in text or text in expected)
+        for expected in expected_normalized
+    )
+
+
 _CHOICE_VALUE_JS: Final[str] = """(element) => {
     // fbg-choice-value
     const clean = value => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim();
@@ -2003,6 +2061,7 @@ def _resolve_single_visible(
     *,
     semantic: bool = True,
     allow_first_semantic: bool = True,
+    expect_texts: tuple[str, ...] = (),
 ) -> ElementFace:
     """Дизамбигуация кандидата: лестница видимости и структурного уточнения
     (follow-up V-2, расширена follow-up V-3, родокандидатная fallback —
@@ -2043,6 +2102,16 @@ def _resolve_single_visible(
         return face.nth(visible[0])
     if len(visible) >= 2 and anchor is not None:
         winner = _select_structural_clone(face, visible, anchor)
+        if (
+            winner is not None
+            and not semantic
+            and _face_text_conflicts(face.nth(winner), expect_texts)
+        ):
+            _resolve_debug_log(
+                f"лестница: структурный победитель nth({winner}) противоречит "
+                "записанному тексту шага → прежний строгий путь"
+            )
+            winner = None
         if winner is not None:
             _resolve_debug_log(f"лестница: структурный победитель → nth({winner}) из {total}")
             return face.nth(winner)

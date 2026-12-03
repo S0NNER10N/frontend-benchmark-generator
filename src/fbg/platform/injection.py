@@ -275,7 +275,22 @@ _RECORD_SOURCE: Final[str] = """(() => {
       },
     });
     while (walker.nextNode()) {
-      const raw = walker.currentNode.textContent;
+      const node = walker.currentNode;
+      // Учитываются только видимые элементы (регрессия HITL 2026-12-03:
+      // скрытый клон оверлея меню портит счётчик — записанный текст строки
+      // демотируется ниже class-css, и реплей кликает по позиции, уходя на
+      // соседнюю строку; невидимый элемент реплеем кликнут быть не может,
+      // поэтому в уникальности семантической цели он участия не принимает).
+      // Проверка повторяет политику готовности страницы (checkOpacity +
+      // visibility); API недоступен или отказ — элемент считается видимым
+      // (прежнее поведение, занижение безопасно).
+      if (
+        typeof node.checkVisibility !== 'function' ||
+        !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      ) {
+        continue;
+      }
+      const raw = node.textContent;
       if (typeof raw !== 'string' || raw.length === 0) continue;
       if (raw.replace(/\\s+/g, ' ').trim().toLowerCase() === wanted) {
         count += 1;

@@ -226,6 +226,26 @@ def test_record_source_carries_disambiguators_d1_d2() -> None:
     assert normalized.count("css: cssOf(element),") == 2
 
 
+def test_record_source_text_matches_counts_visible_elements_only() -> None:
+    """textMatches учитывает только видимые элементы (регрессия меню ДЗО
+    2026-12-03): скрытый клон оверлея меню делал записанный текст строки
+    неуникальным — часть demотировалась ниже class-css, реплей кликал по
+    позиционному якорю и уходил на соседнюю строку. Проверка повторяет политику
+    готовности страницы (checkOpacity + visibility); без API или при отказе
+    элемент считается видимым — прежнее поведение, занижение безопасно."""
+
+    source = source_for(InjectionMode.RECORD)
+    normalized = " ".join(source.split())
+    # Видимость узла проверяется до подсчёта совпадения; политика повторяет
+    # readiness (opacity + visibility).
+    assert (
+        "!node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })"
+        in normalized
+    )
+    # Отказ механики (API нет) — элемент считается видимым, прежний путь.
+    assert "typeof node.checkVisibility !== 'function'" in normalized
+
+
 def test_css_path_limit_defaults_are_pinned() -> None:
     """Дефолты пределов css-пути — константы injection (follow-up D-2(v)):
     владелец механики пути; cli/config реэкспортирует их без дублирования
@@ -753,3 +773,38 @@ def test_chrome_waits_for_delayed_request_and_render_without_history(
     assert result.steps[0].ready_wait_ms >= 650.0
     assert _evaluate(session, "() => document.getElementById('result').textContent") == "rendered"
     assert _evaluate(session, "() => document.getElementById('result').style.width") == "240px"
+
+
+def test_chrome_text_matches_counts_visible_elements_only(
+    browser_site: tuple[str, BrowserSession],
+) -> None:
+    """Счётчик textMatches в живом Chrome учитывает только видимые элементы
+    (регрессия меню ДЗО 2026-12-03): видимая строка и её скрытый клон с тем же
+    текстом дают счётчик 1 (уникально), а не 2 (демотация ниже class-css).
+    Функция извлекается из реального источника RECORD и исполняется на странице
+    с подложенным DOM — ровно та механика, что ставит text_matches в факты."""
+
+    _origin, session = browser_site
+    source = source_for(InjectionMode.RECORD)
+    start = source.index("const textMatches = (needle) => {")
+    end = source.index("\n  };", start) + len("\n  };")
+    snippet = source[start:end]
+    needle = "уникРЯД42-строка"
+    expression = (
+        "(() => {\n"
+        "  const probe = document.createElement('div');\n"
+        "  probe.id = 'fbg-text-matches-probe';\n"
+        f"  probe.innerHTML = '<div class=\"row\">{needle}</div>' +\n"
+        f"    '<div class=\"row\" style=\"display:none\">{needle}</div>';\n"
+        "  document.body.appendChild(probe);\n"
+        "  try {\n"
+        f"    {snippet}\n"
+        f"    return String(textMatches('{needle}'));\n"
+        "  } finally {\n"
+        "    probe.remove();\n"
+        "  }\n"
+        "})()"
+    )
+
+    # Видимая строка + скрытый клон → уникально; прежний код дал бы 2.
+    assert _evaluate(session, expression) == "1"

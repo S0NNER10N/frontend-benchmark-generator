@@ -1459,6 +1459,191 @@ def test_label_candidate_without_winner_uses_strict_path() -> None:
     assert page.actions == []
 
 
+# ------- семантическая сверка структурного победителя с записанным текстом
+# (регрессия меню ДЗО 2026-12-03): css-класс общий для всех строк меню,
+# позиционный якорь указал на соседнюю строку — тихий клик мимо уходит в
+# чужую организацию. Победитель css-кандидата с чужим текстом отбрасывается,
+# перебор продолжается; text-ожидания идут из targets[] шага (replayer).
+
+#: Ожидание шага 9 сценария menu-for-each-dzo — полная запись текста строки.
+_MENU_ROW_TEXT = "МинскинтеркапсБелоруссиябанк СахамедпромРеспублика"
+
+
+def test_css_winner_with_foreign_text_rejected_to_strict_path() -> None:
+    """Структурный победитель css-цели называет чужой текст — победитель
+    отброшен, грань дословно прежняя (strict path → StrictAmbiguity, кликов
+    нет): перебор дойдёт до записанного text-кандидата, тихий клик мимо
+    невозможен."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"css:.arch-switcher-menu__name": 2}
+    page.match_visibility = {"css:.arch-switcher-menu__name": (True, True)}
+    page.match_chains = {
+        "css:.arch-switcher-menu__name": (
+            ("span:nth-child(1)", "button:nth-child(8)"),  # глубина 2
+            # глубина 3 — строгий argmax-победитель
+            ("span:nth-child(1)", "button:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    page.face_texts = {
+        "css:.arch-switcher-menu__name[0]": _MENU_ROW_TEXT,
+        "css:.arch-switcher-menu__name[1]": "Чужая организация",
+    }
+    page.error_messages = {
+        "css:.arch-switcher-menu__name": "strict mode violation: 2 rows"
+    }
+    session = _confirmed_session(page)
+
+    with pytest.raises(StrictAmbiguity):
+        session.click(
+            Target(TargetKind.CSS, ".arch-switcher-menu__name"),
+            5000,
+            hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
+            expect_texts=(_MENU_ROW_TEXT,),
+        )
+
+    assert page.actions == []
+
+
+def test_css_winner_with_expected_text_executes() -> None:
+    """Текст структурного победителя согласован с записанным шагом (вложение
+    любой стороны) — здоровая ветка не затронута: клик над победителем."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"css:.arch-switcher-menu__name": 2}
+    page.match_visibility = {"css:.arch-switcher-menu__name": (True, True)}
+    page.match_chains = {
+        "css:.arch-switcher-menu__name": (
+            ("span:nth-child(1)", "button:nth-child(8)"),  # глубина 2
+            # глубина 3 — строгий argmax-победитель
+            ("span:nth-child(1)", "button:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    page.face_texts = {
+        "css:.arch-switcher-menu__name[0]": "Соседняя организация",
+        # Нормализация: лишние пробелы и регистр не мешают согласованию.
+        "css:.arch-switcher-menu__name[1]": f"  {' '.join(_MENU_ROW_TEXT.upper().split())} ",
+    }
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.CSS, ".arch-switcher-menu__name"),
+        5000,
+        hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
+        expect_texts=(_MENU_ROW_TEXT,),
+    )
+
+    assert page.actions == [
+        ("click", "css:.arch-switcher-menu__name[1]", "", 5000.0)
+    ]
+
+
+def test_css_winner_without_expect_texts_unchanged() -> None:
+    """Вызовы без ожиданий (прежние сценарии, hover/ввод) — сверка не запускается
+    вовсе, победитель исполняется как прежде (страховка не даёт новых отказов)."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"css:.arch-switcher-menu__name": 2}
+    page.match_visibility = {"css:.arch-switcher-menu__name": (True, True)}
+    page.match_chains = {
+        "css:.arch-switcher-menu__name": (
+            ("span:nth-child(1)", "button:nth-child(8)"),  # глубина 2
+            # глубина 3 — строгий argmax-победитель
+            ("span:nth-child(1)", "button:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    page.face_texts = {"css:.arch-switcher-menu__name[1]": "Чужая организация"}
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.CSS, ".arch-switcher-menu__name"),
+        5000,
+        hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
+    )
+
+    assert page.actions == [("click", "css:.arch-switcher-menu__name[1]", "", 5000.0)]
+
+
+def test_semantic_kind_winner_ignores_text_conflict() -> None:
+    """Сверка действует только на structural-кандидатов css-вида: семантическому
+    (text) победителю конфликт не приписывается — текстовые дубли
+    взаимозаменяемы, узкое правило nth(0) остаётся прежним."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:банк": 2}
+    page.match_visibility = {"text:банк": (True, True)}
+    page.match_chains = {
+        "text:банк": (
+            ("span:nth-child(8)", "div:nth-child(4)"),
+            ("span:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    page.face_texts = {"text:банк[0]": "совсем не банк"}
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.TEXT, "банк"), 5000, expect_texts=("совсем другой банк",)
+    )
+
+    assert page.actions == [("click", "text:банк[0]", "", 5000.0)]
+
+
+def test_css_winner_unreadable_text_keeps_structural_choice() -> None:
+    """Отказ чтения текста победителя — конфликта нет (страховка best-effort):
+    структурный выбор исполняется, новых отказов сверка не даёт."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"css:.row": 2}
+    page.match_visibility = {"css:.row": (True, True)}
+    page.match_chains = {
+        "css:.row": (
+            ("span:nth-child(1)", "button:nth-child(8)"),
+            ("span:nth-child(1)", "button:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    # face_texts пуст — evaluate(fbg-face-text) отвечает None («не читается»).
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.CSS, ".row"),
+        5000,
+        hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
+        expect_texts=(_MENU_ROW_TEXT,),
+    )
+
+    assert page.actions == [("click", "css:.row[1]", "", 5000.0)]
+
+
+def test_css_winner_partial_match_text_accepted() -> None:
+    """Совпадение подстрокой в любую сторону — согласовано: у части конкатената
+    (D-1(4)) как text-цели шага достаточно вхождения в полный innerText."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"css:.arch-switcher-menu__name": 2}
+    page.match_visibility = {"css:.arch-switcher-menu__name": (True, True)}
+    page.match_chains = {
+        "css:.arch-switcher-menu__name": (
+            ("span:nth-child(1)", "button:nth-child(8)"),  # глубина 2
+            # глубина 3 — строгий argmax-победитель
+            ("span:nth-child(1)", "button:nth-child(8)", "div:nth-child(4)"),
+        )
+    }
+    page.face_texts = {
+        "css:.arch-switcher-menu__name[0]": "Другой банк",
+        "css:.arch-switcher-menu__name[1]": f"ББ {_MENU_ROW_TEXT}",
+    }
+    session = _confirmed_session(page)
+
+    session.click(
+        Target(TargetKind.CSS, ".arch-switcher-menu__name"),
+        5000,
+        hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
+        expect_texts=("минскинтеркапс",),  # часть записанного текста
+    )
+
+    assert page.actions == [("click", "css:.arch-switcher-menu__name[1]", "", 5000.0)]
+
+
 def test_container_label_target_is_skipped_before_action() -> None:
     """Контейнерная aria-label (nav «Меню») не исполняется (HITL IFT
     2026-11-25): метка описывает область, а не кликнутый узел — клик по
