@@ -1,0 +1,61 @@
+src/fbg/platform/session.py
+  s_a78b173ccf8802::t_a50e243b7048ec 402,409-412
+  s_a78b173ccf8802::t_4679a752ad765f 1727-1770
+  s_a78b173ccf8802::t_c7677a65e72c9a 689,691-696,704
+  s_a78b173ccf8802::t_dfef6860de0fa8 1301
+  s_a78b173ccf8802::t_289ed0eb68df52 1376
+  s_a78b173ccf8802::t_86912a99214592 2064
+  s_a78b173ccf8802::t_9df2acafaf726a 2105-2114
+tests/test_session_gate.py
+  s_a78b173ccf8802::t_e1f9bacd776ad3 1483-1485
+  s_a78b173ccf8802::t_42e5be88fb9837 1462-1482,1486-1516,1520-1549,1553-1599,1602-1625,1629-1646
+  s_a78b173ccf8802::t_01b973f11ee831 1517-1519,1550-1552,1626-1628
+  s_a78b173ccf8802::t_b48e7a9f681c68 1600-1601
+tests/test_record_chrome.py
+  s_a78b173ccf8802::t_582d09eb35a845 620-654
+  s_a78b173ccf8802::t_ddd030164051e3 740
+  s_a78b173ccf8802::t_7a4a6b519f7cf8 2791-2842
+src/fbg/core/replayer/replayer.py
+  s_a78b173ccf8802::t_b6025c1855fa77 351-358,370
+  s_a78b173ccf8802::t_b25f55a6dee091 789,805-809
+  s_a78b173ccf8802::t_9d27e48467d444 793-799
+  s_a78b173ccf8802::t_52a47d1aa9ee69 792,800-802
+  s_a78b173ccf8802::t_82ca44be64217e 810
+src/fbg/platform/injection.py
+  s_a78b173ccf8802::t_ece91bbb5a2698 278-293
+tests/conftest.py
+  s_a78b173ccf8802::t_6665b126ad22e1 481-484
+  s_a78b173ccf8802::t_8758ab900b759a 516,519
+  s_a78b173ccf8802::t_56e31a38863fcc 132
+  s_a78b173ccf8802::t_3292c3e46223f5 131
+  s_a78b173ccf8802::t_baadfdf3bda591 312
+  s_a78b173ccf8802::t_27be223dccd197 307-311
+tests/test_injection.py
+  s_a78b173ccf8802::t_5302e062f9f81f 229-248
+  s_a78b173ccf8802::t_1f418c6b600c1a 776-810
+tests/test_replay_steps.py
+  s_a78b173ccf8802::t_418fad21f00701 953-959
+  s_a78b173ccf8802::t_d302b6e9148bd8 1157-1159
+  s_a78b173ccf8802::t_d8d71e9d04a93a 1173,1178-1184,1187,1191-1193,1200
+  s_a78b173ccf8802::t_271c6b109f8b67 1186
+  s_a78b173ccf8802::t_2b72a636d56eb8 1168-1169,1171,1174-1177,1185,1188,1190,1194-1195,1197
+  s_a78b173ccf8802::t_2cadf24c473ca9 1263-1270
+  s_a78b173ccf8802::t_7f5844604e6756 993-999
+  s_a78b173ccf8802::t_44405b237be82b 1128-1156,1160-1167,1170,1172,1189,1196,1198-1199,1201-1203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "8094820b0e228932afacb4478ed9ed702f64b9de",
+  "prompts": {},
+  "sessions": {
+    "s_a78b173ccf8802": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "4050f3b6-847a-4dd4-bc99-8287ddf8bdb0",
+        "model": "GLM-5.3-Flash"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
