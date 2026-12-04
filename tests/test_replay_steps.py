@@ -950,7 +950,13 @@ def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class AmbiguousClickGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        def click(
+            self,
+            target: Target,
+            timeout_ms: int,
+            *,
+            expect_texts: tuple[str, ...] = (),
+        ) -> None:
             if target.kind is TargetKind.TEXT and target.value == "Кнопка":
                 raise StrictAmbiguity(
                     "действие над целью text='Кнопка' не удалось: "
@@ -984,7 +990,13 @@ def test_strict_violation_exhaustion_aborts_with_full_list(tmp_path: Path) -> No
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class AllStrictGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        def click(
+            self,
+            target: Target,
+            timeout_ms: int,
+            *,
+            expect_texts: tuple[str, ...] = (),
+        ) -> None:
             raise StrictAmbiguity(
                 f"действие над целью {target.kind.value}={target.value!r} "
                 "не удалось: strict mode violation"
@@ -1113,6 +1125,82 @@ def test_step_without_css_chain_sends_no_hint(tmp_path: Path) -> None:
     assert gateway.keys_pressed == ["Enter"]
 
 
+# ----- ожидания семантической сверки в диспатче клика (регрессия меню ДЗО
+# 2026-12-03)
+
+
+def test_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
+    """text-значения шага доезжают до гейта ожиданиями expect_texts (регрессия
+    меню ДЗО): и на обычном клике (шаг 9 сценария — не choice), и после
+    строгого отказа css-кандидата на переборе; ожидания собираются из всех
+    text-целей шага единым кортежем для каждого вызова кандидата."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"css:.row-name"})
+    raw = _raw(
+        [
+            _step(
+                "click",
+                targets=[
+                    {"kind": "css", "value": ".row-name"},
+                    {"kind": "text", "value": "Вторая строка"},
+                    {"kind": "text", "value": "алиас-2"},
+                ],
+            ),
+            _step("click", targets=[{"kind": "css", "value": "#btn"}]),
+        ]
+    )
+
+    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+
+    # Исполненный кандидат первого шага несёт ожидания всех text-целей; второй
+    # шаг без text-целей — пустой кортеж (прежний вид вызова). Отвергнутый
+    # css-кандидат в журнал не попадает: гейт отклонил его до вызова.
+    assert gateway.click_expectations == [
+        ("text:Вторая строка", ("Вторая строка", "алиас-2")),
+        ("css:#btn", ()),
+    ]
+
+
+def test_choice_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
+    """Choice-клик несёт ожидания тем же каналом: редактор выбрал вариант,
+    choice_step содержит text-значение варианта (label-цель в ожидания не
+    входит — сверка текстовая) — они идут в гейт вместе с choice=True."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#flavor"] = "ванильное"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "шоколадное"},
+                        {"kind": "css", "value": "body > div > label:nth-child(2) > span"},
+                    ],
+                    value="шоколадное",
+                    editor="editor-choice",
+                )
+            ],
+            schema_version=5,
+        )
+    )
+    raw["editors"] = {
+        "editor-choice": {
+            "targets": [{"kind": "css", "value": "#flavor"}],
+            "values": ["шоколадное", "ванильное"],
+        }
+    }
+
+    _replayer(gateway, tmp_path).run_iteration(parse_scenario(json.dumps(raw)))
+
+    assert gateway.click_expectations == [
+        ("text:шоколадное", ("шоколадное",)),
+    ]
+
+
 # ------------------- хвост-аудит исчерпания кандидатов (follow-up V-2)
 
 
@@ -1172,7 +1260,14 @@ def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: P
     прежний перечень кандидатов сохранён дословно."""
 
     class AllStrictGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        def click(
+            self,
+            target: Target,
+            timeout_ms: int,
+            *,
+            hint: str | None = None,
+            expect_texts: tuple[str, ...] = (),
+        ) -> None:
             raise StrictAmbiguity(
                 f"действие над целью {target.kind.value}={target.value!r} "
                 "не удалось: strict mode violation"

@@ -111,3 +111,14 @@ covers = []
 after = [2, 3, 4, 5, 6, 7, 8, 9]
 hitl = false
 risk = "low"
+
+[[entry]]
+id = 11
+type = "bug"
+title = "run() не сбрасывает _wall_ms — отчёт повторного прогона наследует стену предыдущего"
+description = "Открытый хвост deferred-work (запись refactor-sweep), подтверждён кодом 2026-12-01: блок сброса состояния в начале run() (runner.py:151–158) очищает _iteration_ms/_iterations/_harness_overhead_ms/_partial_steps/_partial_wall_ms, но не _wall_ms; _wall_ms ставится только в __init__ (:83) и в конце успешного прогона (:246). При повторном run() на том же экземпляре (публичный API рассчитан на переиспользование — блок сброса существует для этого), abort-отчёт второго прогона строится до :246 и наследует стену первого: wall_time_ms и inter_iteration_overhead_ms (= _wall_ms − Σ итераций − partial) молча неверны. Заведён решением владельца 2026-12-01 («остальные заведи»)."
+verify = "Юнит-пин: после completed-прогона ранний abort второго прогона на том же экземпляре даёт wall_time_ms/inter_iteration_overhead_ms только текущего прогона (неотрицательный overhead, согласованный с итерациями); смежные — успешный второй прогон обновляет стену, abort в прогреве; тройка pytest / mypy --strict / ruff чистая."
+covers = ["R9"]
+after = [10]
+hitl = false
+risk = "medium"

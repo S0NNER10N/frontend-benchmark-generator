@@ -348,6 +348,14 @@ class Replayer:
                     choice = self._next_choice(step, editor)
                     action_s += time.perf_counter() - choice_started
                 choice_step = choice[0] if choice is not None else step
+                # Ожидания семантической сверки структурного победителя
+                # (регрессия меню ДЗО 2026-12-03): записанные text-значения
+                # шага, какими видели элемент при записи.
+                expected_texts = tuple(
+                    target.value
+                    for target in choice_step.targets
+                    if target.kind is TargetKind.TEXT
+                )
                 click_started = time.perf_counter()
                 try:
                     self._execute_targeted(
@@ -359,6 +367,7 @@ class Replayer:
                             timeout,
                             choice=choice is not None,
                             hint=hint,
+                            expect_texts=expected_texts or None,
                         ),
                         hint_override=_chain_hint(step),
                     )
@@ -777,9 +786,27 @@ def _dispatch_choice(
     *,
     choice: bool,
     hint: str | None,
+    expect_texts: Sequence[str] | None = None,
 ) -> None:
     if not choice:
+        # Обычный клик с записанным текстом шага (шаг 9 сценария — не choice):
+        # гейт получает те же ожидания, что и на choice-пути. Форма вызова
+        # повторяет _dispatch_candidate: без якоря вызов минимальный — подмены
+        # гейта старых пинов (клик из двух аргументов) живы; ожидания передаются
+        # только непустые.
+        if expect_texts and hint is None:
+            call(target, timeout_ms, expect_texts=expect_texts)
+            return
+        if expect_texts:
+            call(target, timeout_ms, hint=hint, expect_texts=expect_texts)
+            return
         _dispatch_candidate(call, target, timeout_ms, hint=hint)
+        return
+    if expect_texts:
+        # Семантическая сверка структурного победителя (регрессия меню ДЗО
+        # 2026-12-03): text-значения шага передаются гейту только когда есть;
+        # подмены гейта прежней сигнатуры без текстов не затронуты.
+        call(target, timeout_ms, hint=hint, choice=True, expect_texts=expect_texts)
         return
     call(target, timeout_ms, hint=hint, choice=True)
 

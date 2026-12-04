@@ -617,6 +617,41 @@ _SWITCHER_PAGE: Final[str] = """<!doctype html>
 """
 
 
+#: Страница дрейфа строк меню ДЗО (регрессия HITL 2026-12-03): скрытый клон
+#: оверлея перед первой строкой сдвигает nth-child позиции кнопок — записанный
+#: позиционный якорь второй строки на реплее совпадает с первой, и структурный
+#: победитель «успешно» кликнул бы чужую строку (тихий промах, переход ушёл в
+#: чужую организацию). Классовый css общий для обеих строк; записанный текст
+#: шага различает их — семантическая сверка отбрасывает победителя-чужака.
+_MENU_DRIFT_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <div id="menu" style="display:block; width:320px;">
+    <div class="overlay-clone" style="display:none;"></div>
+    <button class="switcher-row" style="display:block;width:300px;height:36px;padding:0;border:0;">
+      <span class="name" style="pointer-events:none;">Первая строка</span><span class="alias" style="pointer-events:none;">алиас-1</span>
+    </button>
+    <button class="switcher-row" style="display:block;width:300px;height:36px;padding:0;border:0;">
+      <span class="name" style="pointer-events:none;">Вторая строка</span><span class="alias" style="pointer-events:none;">алиас-2</span>
+    </button>
+  </div>
+  <div id="result" data-clicks="0"></div>
+  <script>
+    document.getElementById('menu').addEventListener('click', (event) => {
+      const row = event.target.closest('.switcher-row');
+      if (!row) return;
+      const name = row.querySelector('.name');
+      const result = document.getElementById('result');
+      result.textContent = name ? name.textContent : '';
+      result.dataset.clicks = String(parseInt(result.dataset.clicks || '0', 10) + 1);
+    });
+  </script>
+</body>
+</html>
+"""
+
+
 #: Страница нативного select (закрепление ревью D-1(4)): дети select —
 #: option'ы с непустыми метками; без фильтра textPartsOf они стали бы
 #: мусорными text-кандидатами клика, сжигающими таймаут готовности скрытых
@@ -702,6 +737,7 @@ def record_site(
     (root / "zoom.html").write_text(_ZOOM_PAGE, encoding="utf-8")
     (root / "targets.html").write_text(_TARGETS_PAGE, encoding="utf-8")
     (root / "switcher.html").write_text(_SWITCHER_PAGE, encoding="utf-8")
+    (root / "menu-drift.html").write_text(_MENU_DRIFT_PAGE, encoding="utf-8")
     (root / "select.html").write_text(_SELECT_PAGE, encoding="utf-8")
     (root / "nav-label.html").write_text(_NAV_LABEL_PAGE, encoding="utf-8")
     _SiteHandler.root = root
@@ -2750,5 +2786,57 @@ def test_chrome_click_on_native_select_writes_no_text_parts(
         texts = [value for kind, value in kinds_values if kind == "text"]
         assert texts == ["Первая опция Вторая опция"], kinds_values
         assert ("css", "select.native-select") in kinds_values
+    finally:
+        session.close()
+
+
+def test_chrome_menu_row_drift_clicks_recorded_row(
+    record_site: tuple[str, Path],
+) -> None:
+    """Регрессия меню ДЗО (HITL 2026-12-03) на живом реплее: скрытый клон
+    оверлея сдвигает nth-child позиции строк — записанный якорь второй строки
+    совпадает с первой, структурный победитель-чужак отвергается семантической
+    сверкой с записанным текстом шага (уровень 2), строгий отказ уводит перебор
+    к записанному text-кандидату, и клик исполняется по записанной строке
+    ровно один раз. Порядок целей повторяет демотацию записи: классовый css
+    (общий обеим строкам) впереди записанного текста."""
+
+    origin, _root = record_site
+    session = _open_replay_session(f"{origin}/menu-drift.html")
+    try:
+        page = session._page
+        assert page is not None
+        scenario = build_scenario(
+            "/menu-drift.html",
+            Viewport(width=1280, height=800),
+            [
+                Step(
+                    id="7c1f5a4e-1111-4111-8111-3f2b9a1d5e01",
+                    type=StepType.CLICK,
+                    targets=(
+                        Target(TargetKind.CSS, ".switcher-row .name"),
+                        Target(TargetKind.TEXT, "Вторая строка"),
+                        Target(
+                            TargetKind.CSS,
+                            "body > div:nth-child(1) > button:nth-child(2)"
+                            " > span:nth-child(1)",
+                        ),
+                    ),
+                    transition=Transition.NONE,
+                ),
+            ],
+        )
+
+        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+
+        # Клик дошёл до записанной строки, а не до структурного победителя-чужака.
+        assert (
+            page.evaluate("() => document.getElementById('result').textContent")
+            == "Вторая строка"
+        )
+        assert (
+            page.evaluate("() => document.getElementById('result').dataset.clicks")
+            == "1"
+        )
     finally:
         session.close()

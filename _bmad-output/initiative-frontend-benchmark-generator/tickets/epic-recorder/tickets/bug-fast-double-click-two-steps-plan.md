@@ -3,7 +3,7 @@ title: 'Сворачивание быстрого двойного клика с
 type: bugfix
 ticket: '20'
 created: '2026-11-30'
-status: built
+status: done
 baseline_revision: '8972fdbea637c078cece8af13055d245ed5c3719'
 route: full
 route_source: auto

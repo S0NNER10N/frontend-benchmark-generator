@@ -128,6 +128,8 @@ class FakeLocator:
             return None
         if "fbg-covered-editable-cell" in script:
             return self.description in self._page.editable_covers
+        if "fbg-face-text" in script:
+            return self._page.face_texts.get(self._action_label)
         if "fbg-choice-value" in script:
             return self._page.choice_values.get(self.description)
         if "labels.some" in script:
@@ -302,6 +304,12 @@ class FakePortalPage:
         #: пропуска контейнерных меток при реплее, HITL IFT 2026-11-25):
         #: FakeLocator.evaluate отвечает True для этих описаний.
         self.container_label_descriptions: frozenset[str] = frozenset()
+        #: Тексты элементов по меткам клонов (метка действия → innerText):
+        #: механика семантической сверки структурного победителя с записанным
+        #: текстом шага (регрессия меню ДЗО 2026-12-03); нет записи — текст не
+        #: читается (конфликта нет, прежний путь). Ключ — метка действия
+        #: («описание» или «описание[i]»), как у face.nth(i).evaluate.
+        self.face_texts: dict[str, str] = {}
 
     def close(self) -> None:
         self.closed = True
@@ -470,6 +478,10 @@ class FakeGateway:
         #: отсутствующих целей (каждая попытка перебора); None — шаг без
         #: цепочного css-кандидата, вызов дословно прежнего вида.
         self.hint_calls: list[tuple[str, str | None]] = []
+        #: Ожидания семантической сверки клика (регрессия меню ДЗО 2026-12-03):
+        #: (маркер цели, кортеж записанных text-значений) на каждый вызов click;
+        #: пустой кортеж — вызов без ожиданий (шаг без text-целей).
+        self.click_expectations: list[tuple[str, tuple[str, ...]]] = []
         self.dialog_arms: list[tuple[bool, str | None]] = []
         self.dialog_consumes = 0
         self.dialog_timeouts: list[int] = []
@@ -501,8 +513,10 @@ class FakeGateway:
         *,
         hint: str | None = None,
         choice: bool = False,
+        expect_texts: Sequence[str] = (),
     ) -> None:
         self._target_action("click", target, "", timeout_ms, hint)
+        self.click_expectations.append((self._marker(target), tuple(expect_texts)))
         marker = self._marker(target)
         if target.kind in {TargetKind.TEXT, TargetKind.LABEL}:
             self.choice_values[marker] = target.value

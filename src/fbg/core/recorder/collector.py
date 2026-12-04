@@ -64,6 +64,10 @@ from .targets import (
 #: одна точка чтения, изменений без пересмотра решения нет).
 _HOVER_STOP_MS: Final[int] = 700
 
+#: Окно жеста двойного клика (мс) — общее для сворачивания пары быстрых
+#: вложенных кликов и составляющих dblclick (порог браузера для detail=2).
+_FAST_CLICK_WINDOW_MS: Final[int] = 500
+
 
 def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> bool:
     """Условие сворачивания быстрого двойного клика с вложенными целями (2.20).
@@ -73,8 +77,8 @@ def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> 
     текст (сравнение с любой TEXT-целью открытого клика, включая части
     конкатената и стабилизированный префикс), его css_path — собственное
     продолжение цепного CSS-кандидата pending (с « > ») через « > » (td → td > a),
-    и обе метки t присутствуют при 0 ≤ дельта ≤ 500 (окно литералом, как у
-    составляющих dblclick). Равные css-пути и обратное вложение (a → td)
+    и обе метки t присутствуют при 0 ≤ дельта ≤ _FAST_CLICK_WINDOW_MS (окно
+    общее с составляющими dblclick). Равные css-пути и обратное вложение (a → td)
     условию не удовлетворяют — там прежний путь двух шагов.
     """
 
@@ -97,7 +101,7 @@ def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> 
     fact_t = _fact_time_of(fact)
     if fact_t is None or pending.started_t is None:
         return False
-    return 0 <= fact_t - pending.started_t <= 500
+    return 0 <= fact_t - pending.started_t <= _FAST_CLICK_WINDOW_MS
 
 
 def collect_steps(
@@ -383,7 +387,7 @@ def _classify(
                             and previous_anchor + 1 == last_click_index
                             and constituent_t is not None
                             and previous_t is not None
-                            and 0 <= constituent_t - previous_t <= 500
+                            and 0 <= constituent_t - previous_t <= _FAST_CLICK_WINDOW_MS
                         )
                         if remove_previous:
                             if previous_started_t is not None and (
@@ -404,7 +408,7 @@ def _classify(
                 and (
                     current_t is None
                     or previous_t is None
-                    or 0 <= current_t - previous_t <= 500
+                    or 0 <= current_t - previous_t <= _FAST_CLICK_WINDOW_MS
                 )
             ):
                 remove_previous = True
