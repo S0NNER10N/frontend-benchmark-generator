@@ -1,0 +1,58 @@
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-untitled-plan.md
+  s_a78b173ccf8802::t_d966e9b5b9adfb 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/bug-runner-wall-ms-not-reset-plan.md
+  s_a78b173ccf8802::t_62b76347d3b9d7 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/epic-recorder.md
+  s_a78b173ccf8802::t_fb5934826e84b5 11
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-targets-plan.md
+  s_a78b173ccf8802::t_937ed03d9fdeb1 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-fast-click-window-constant-plan.md
+  s_a78b173ccf8802::t_3677f19e592769 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-refactor-sweep-recorder-plan.md
+  s_a78b173ccf8802::t_50dc682852225f 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-2-iii-plan.md
+  s_a78b173ccf8802::t_65077a28011ee0 6
+_bmad-output/backlog/feature-window-size-parameterization.md
+  s_a78b173ccf8802::t_54eca7a204b070 1-66
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-pointer-plan.md
+  s_a78b173ccf8802::t_b5630b8c42e266 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-1-d-2-strict-violation-plan.md
+  s_a78b173ccf8802::t_2cf2ce782c6b23 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-hitl-2-plan.md
+  s_a78b173ccf8802::t_1cdc962f655831 6
+README.md
+  s_a78b173ccf8802::t_8ed106235cd949 11,13-16
+  s_a78b173ccf8802::t_9bbc283b41d9f2 333-335
+  s_a78b173ccf8802::t_81673fb328679a 170,177
+  s_a78b173ccf8802::t_8e411092ed7475 495-496
+  s_a78b173ccf8802::t_7461e87a3b2fb7 468-474
+  s_a78b173ccf8802::t_f320afe3ef4207 314-318
+  s_a78b173ccf8802::t_0c44a7a7f309df 450-452
+  s_a78b173ccf8802::t_67cd35492a112f 236-245
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-ticket-2-20-registry-hygiene-plan.md
+  s_a78b173ccf8802::t_f0600e20986647 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-end-to-end-plan.md
+  s_a78b173ccf8802::t_af3f4d35bac179 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-follow-up-d-2-iv-plan.md
+  s_a78b173ccf8802::t_63d9320113ec52 6
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-spa-v1-plan.md
+  s_a78b173ccf8802::t_6afd549176407a 6
+_bmad-output/backlog/feature-html-report-charts.md
+  s_a78b173ccf8802::t_6d73a2966c1ed7 1-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "df777b24f70512786e03222c6f0fba023cb53456",
+  "prompts": {},
+  "sessions": {
+    "s_a78b173ccf8802": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "4050f3b6-847a-4dd4-bc99-8287ddf8bdb0",
+        "model": "GLM-5.3-Flash"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
