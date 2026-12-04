@@ -3,7 +3,7 @@ title: 'Навигации, SPA-классификация и диалоги в�
 type: feature
 ticket: '3'
 created: '2026-11-20'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto

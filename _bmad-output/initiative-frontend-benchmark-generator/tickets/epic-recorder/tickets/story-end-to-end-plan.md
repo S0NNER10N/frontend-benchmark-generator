@@ -3,7 +3,7 @@ title: 'Пуля записи: клик перед навигацией end-to-e
 type: feature
 ticket: '1'
 created: '2026-11-20'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto

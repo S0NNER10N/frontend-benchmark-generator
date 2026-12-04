@@ -8,6 +8,7 @@ companions:
   - _bmad-output/initiative-frontend-benchmark-generator/architecture-frontend-benchmark-generator/architecture-frontend-benchmark-generator.md
 after: ["epic-benchmark-run"]
 refined: false
+status: done
 risk: high
 ---
 

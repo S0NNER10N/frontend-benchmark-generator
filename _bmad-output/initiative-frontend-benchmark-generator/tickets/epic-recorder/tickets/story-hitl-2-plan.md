@@ -3,7 +3,7 @@ title: 'Hitl-э2э: запись и прогон на живом портале'
 type: feature
 ticket: '6'
 created: '2026-11-21'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: oneshot
 route_source: auto

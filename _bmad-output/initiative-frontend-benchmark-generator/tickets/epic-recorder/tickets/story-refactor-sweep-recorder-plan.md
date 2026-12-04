@@ -3,7 +3,7 @@ title: 'Refactor sweep эпика recorder'
 type: refactor
 ticket: '7'
 created: '2026-11-21'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: oneshot
 route_source: auto

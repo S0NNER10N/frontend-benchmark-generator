@@ -3,7 +3,7 @@ title: 'Гигиена реестра тикета 2.20: синхронизац�
 type: chore
 ticket: '22'
 created: '2026-12-01'
-status: built
+status: done
 baseline_revision: 'ac379b25f03d296423130b7afdc274bf956d6d7c'
 route: oneshot
 route_source: auto

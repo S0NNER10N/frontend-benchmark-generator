@@ -3,7 +3,7 @@ title: 'Follow-up D-1/D-2: устойчивость локаторов запи�
 type: bugfix
 ticket: '8'
 created: '2026-11-21'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto
