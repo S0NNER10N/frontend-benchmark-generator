@@ -3,7 +3,7 @@ title: 'targets[]: упорядоченные резервные селекто�
 type: feature
 ticket: '5'
 created: '2026-11-21'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto

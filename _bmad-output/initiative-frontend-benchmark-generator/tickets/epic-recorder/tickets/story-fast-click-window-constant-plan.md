@@ -3,7 +3,7 @@ title: 'Именованная константа окна сворачиван�
 type: chore
 ticket: '21'
 created: '2026-12-01'
-status: built
+status: done
 baseline_revision: 'ac379b25f03d296423130b7afdc274bf956d6d7c'
 route: oneshot
 route_source: auto

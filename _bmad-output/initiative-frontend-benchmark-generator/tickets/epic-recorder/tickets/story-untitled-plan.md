@@ -3,7 +3,7 @@ title: 'Коалесцированный ввод и маскирование'
 type: feature
 ticket: '2'
 created: '2026-11-20'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto

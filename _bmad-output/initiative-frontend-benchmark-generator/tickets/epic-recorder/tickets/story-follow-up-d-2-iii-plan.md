@@ -3,7 +3,7 @@ title: 'Follow-up D-2(iii): семантика транзитных наведе
 type: bugfix
 ticket: '9'
 created: '2026-11-21'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto

@@ -3,7 +3,7 @@ title: 'Follow-up D-2(iv): устойчивость однокандидатны
 type: bugfix
 ticket: '10'
 created: '2026-11-22'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: oneshot
 route_source: auto

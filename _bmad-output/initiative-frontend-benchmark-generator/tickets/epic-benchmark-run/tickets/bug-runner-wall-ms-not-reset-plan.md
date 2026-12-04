@@ -3,7 +3,7 @@ title: 'Сброс _wall_ms в начале run(): свойство overhead н�
 type: bugfix
 ticket: '11'
 created: '2026-12-01'
-status: built
+status: done
 baseline_revision: 'ac379b25f03d296423130b7afdc274bf956d6d7c'
 route: oneshot
 route_source: auto

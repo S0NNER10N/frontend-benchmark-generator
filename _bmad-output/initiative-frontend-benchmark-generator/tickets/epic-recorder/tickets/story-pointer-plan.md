@@ -3,7 +3,7 @@ title: 'Pointer-линия записи: select_option, hover, scroll, drag_and_
 type: feature
 ticket: '4'
 created: '2026-11-20'
-status: built
+status: done
 baseline_revision: 'NO_VCS'
 route: full
 route_source: auto
