@@ -73,10 +73,6 @@ _LOGIN_PROMPT = "Войдите в портал в открывшемся окн
 #: (AD-10: значение по умолчанию в одной точке).
 PORTAL_PROBE_TIMEOUT_S: Final[float] = 5.0
 
-#: Viewport сценария записи: применяется при создании контекста сессии один раз
-#: (R-8) и попадает в сохраняемый файл; единая точка дефолта записи (AD-10).
-_RECORD_VIEWPORT: Final[Viewport] = Viewport(width=1280, height=800)
-
 #: Список команд цикла записи для подсказок консоли.
 _RECORD_COMMANDS: Final[str] = "start | stop | save | quit"
 _RECORD_POLL_INTERVAL_S: Final[float] = 0.02
@@ -418,20 +414,25 @@ def _record(args: argparse.Namespace) -> int:
 
     config = load_config(args.config)
     _probe_portal(config.portal_url, ignore_https_errors=config.ignore_https_errors)
+    # Окно записи и viewport сохраняемого сценария — одно значение из config
+    # (ключи window_width/window_height, дефолты в config.py, AD-10); применяется
+    # при создании контекста сессии один раз (R-8). Прогон всегда открывает окно
+    # по viewport самого сценария — ключи записи на него не влияют (тикет 23).
+    viewport = Viewport(width=config.window_width, height=config.window_height)
     print(f"Открываю портал {config.portal_url} ...")
     session = BrowserSession(
         config.portal_url, ignore_https_errors=config.ignore_https_errors
     )
     try:
         session.open(
-            viewport=_RECORD_VIEWPORT,
+            viewport=viewport,
             injection_mode=InjectionMode.RECORD,
             css_path_max_depth=config.css_path_max_depth,
             css_path_max_chars=config.css_path_max_chars,
         )
         _await_login_confirmation()
         session.confirm_login()
-        return _record_loop(session, args.output)
+        return _record_loop(session, args.output, viewport)
     finally:
         session.close()
 
@@ -480,14 +481,16 @@ def _capture_ready_facts(
         facts.append({"type": FACT_READY, "t": session.record_timestamp()})
 
 
-def _record_loop(session: BrowserSession, output: Path) -> int:
+def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> int:
     """Строчный цикл start/stop/save/quit (матрица I/O истории).
 
     Шаги собирает только core.recorder; файл пишется через serialize_scenario —
-    строгий parse_scenario принимает его без правок. EOF и Ctrl+C завершают
-    без сохранения с кодом 1; quit — штатный выход с кодом 0; save продолжает
-    цикл (можно записать ещё и перезаписать файл). Автолог записи (follow-up
-    V-4): на входе открывается журнал рядом со сценарием (<сценарий>.json →
+    строгий parse_scenario принимает его без правок. Viewport записи приходит
+    из config тем же значением, что открыло окно сессии, и попадает в
+    сохраняемый сценарий (тикет 23). EOF и Ctrl+C завершают без сохранения с
+    кодом 1; quit — штатный выход с кодом 0; save продолжает цикл (можно
+    записать ещё и перезаписать файл). Автолог записи (follow-up V-4): на
+    входе открывается журнал рядом со сценарием (<сценарий>.json →
     <сценарий>.log), каждая строка цикла печати идёт tee — stdout дословно
     прежний, та же строка дописывается в журнал; журнал закрывается на всех
     выходах.
@@ -602,7 +605,7 @@ def _record_loop(session: BrowserSession, output: Path) -> int:
                     continue
                 scenario = build_scenario(
                     start_path,
-                    _RECORD_VIEWPORT,
+                    viewport,
                     steps,
                     editor_targets=editor_targets,
                 )

@@ -1019,7 +1019,8 @@ def test_chrome_record_loop_and_replay_report_duration_comparison(
 
         monkeypatch.setattr("builtins.input", fake_input)
         output = tmp_path / "timed.json"
-        assert _record_loop(session, output) == 0
+        # Viewport прежнего дефолта записи: цикл получает его явно (тикет 23).
+        assert _record_loop(session, output, Viewport(width=1280, height=800)) == 0
         scenario = parse_scenario(output.read_bytes())
         assert scenario.duration_ms is not None and scenario.duration_ms > 0
         recorded = scenario.steps[0].duration_ms

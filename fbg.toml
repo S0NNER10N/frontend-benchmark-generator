@@ -1,9 +1,12 @@
 # Конфигурация fbg 
 # Обязательный ключ — portal_url; остальные ключи опциональны: ignore_https_errors, repeat, warmup,
-# report_path, step_delay_budget_ms, step_timeout_ms, portal_profile, css_path_max_depth, css_path_max_chars.
+# report_path, step_delay_budget_ms, step_timeout_ms, portal_profile, css_path_max_depth, css_path_max_chars,
+# window_width, window_height.
 # Ожидание полной загрузки и отрисовки страницы единое и не настраивается.
-portal_url = "https://awesome.web.portal.infra/"
+portal_url = " https://example.portal.ru"
 ignore_https_errors = false
 css_path_max_depth = 100
 css_path_max_chars = 2000
 step_timeout_ms = 15000
+window_width = 1920
+window_height = 900
