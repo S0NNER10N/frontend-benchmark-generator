@@ -34,6 +34,13 @@ DEFAULT_STEP_DELAY_BUDGET_MS: Final[int] = 30
 #: Свободная метка профиля портала для отчёта (R-10): без ключа — «unspecified»;
 #: пишется в отчёт дословно, интерпретации значения нет.
 DEFAULT_PORTAL_PROFILE: Final[str] = "unspecified"
+#: Ширина окна записи по умолчанию, px (тикет 23): окно записи и viewport
+#: сохраняемого сценария — одно значение; прогон берёт viewport самого сценария.
+DEFAULT_WINDOW_WIDTH: Final[int] = 1920
+#: Высота окна записи по умолчанию, px (тикет 23); пара с window_width.
+#: 900 — область содержимого помещается на монитор 1920×1080 с учётом
+#: панелей браузера (~100 px) и панели задач ОС (~48 px).
+DEFAULT_WINDOW_HEIGHT: Final[int] = 900
 
 #: Распознаваемые ключи верхнего уровня; имена фиксированы, лишние отвергаются.
 _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
@@ -49,6 +56,8 @@ _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
         "css_path_max_depth",
         "css_path_max_chars",
         "materialize_probe_max_ms",
+        "window_width",
+        "window_height",
     }
 )
 
@@ -75,6 +84,8 @@ class Config:
     css_path_max_depth: int
     css_path_max_chars: int
     materialize_probe_max_ms: int
+    window_width: int
+    window_height: int
 
 
 def load_config(path: Path) -> Config:
@@ -91,6 +102,7 @@ def load_config(path: Path) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"некорректный TOML в {path}: {exc}") from exc
     _reject_unknown_keys(raw)
+    _reject_lone_window_key(raw)
     return Config(
         portal_url=_read_portal_url(raw),
         ignore_https_errors=_read_bool(
@@ -116,6 +128,8 @@ def load_config(path: Path) -> Config:
         materialize_probe_max_ms=_read_int(
             raw, "materialize_probe_max_ms", DEFAULT_MATERIALIZE_PROBE_MAX_MS, minimum=0
         ),
+        window_width=_read_int(raw, "window_width", DEFAULT_WINDOW_WIDTH, minimum=1),
+        window_height=_read_int(raw, "window_height", DEFAULT_WINDOW_HEIGHT, minimum=1),
     )
 
 
@@ -126,6 +140,24 @@ def _reject_unknown_keys(raw: Mapping[str, object]) -> None:
     if unknown:
         named = ", ".join(f"'{name}'" for name in unknown)
         raise ConfigError(f"неизвестные ключи конфигурации: {named}")
+
+
+def _reject_lone_window_key(raw: Mapping[str, object]) -> None:
+    """Пара window_width/window_height задаётся вместе или не задаётся вовсе.
+
+    Presence-проверка до чтения значений (тикет 23): «ровно один из пары» —
+    отдельный класс отказа, который _read_int с дефолтом не различает — молча
+    подставил бы дефолт отсутствующего второго ключа. Отказ до браузера.
+    """
+
+    has_width = "window_width" in raw
+    has_height = "window_height" in raw
+    if has_width != has_height:
+        missing = "window_height" if has_width else "window_width"
+        raise ConfigError(
+            f"ключ '{missing}' отсутствует: window_width/window_height "
+            "задавайте оба ключа пары или ни одного (целые >= 1)"
+        )
 
 
 def _read_portal_url(raw: Mapping[str, object]) -> str:

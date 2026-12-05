@@ -20,7 +20,7 @@ import pytest
 
 from fbg import diaglog
 from fbg.cli import main as cli_main
-from fbg.cli.config import ConfigError
+from fbg.cli.config import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, ConfigError
 from fbg.models.scenario import (
     MASKED_VALUE,
     Coords,
@@ -249,11 +249,12 @@ def test_happy_path_saves_click_before_navigation(
     out = capsys.readouterr().out
     assert code == 0
     session: FakeRecordSession = captured["session"]
-    # Сессия открыта в режиме record с viewport записи (AD-4, R-8).
+    # Сессия открыта в режиме record с дефолтным окном записи 1920×900
+    # (тикет 23: осознанная смена дефолта; AD-4, R-8).
     assert session.opened_with is not None
     mode = session.opened_with["injection_mode"]
     assert isinstance(mode, InjectionMode) and mode is InjectionMode.RECORD
-    assert session.opened_with["viewport"] == Viewport(width=1280, height=800)
+    assert session.opened_with["viewport"] == Viewport(width=1920, height=900)
     assert session.closed is True  # окно закрыто в finally
     # Двойной слив: очистка до старта и слив при stop; каждому предшествует readiness.
     assert session.consumed_calls == 2
@@ -305,7 +306,7 @@ def test_saved_file_is_pure_schema_canon(
     assert serialize_scenario(parse_scenario(serialize_scenario(scenario))) == (
         serialize_scenario(scenario)
     )
-    assert scenario.viewport == Viewport(width=1280, height=800)
+    assert scenario.viewport == Viewport(width=1920, height=900)  # дефолт тикета 23
 
 
 def test_typing_two_fields_saves_type_steps_and_masked_password(
@@ -922,6 +923,76 @@ def test_css_path_limits_default_reaches_session_open(
     assert session.opened_with is not None
     assert session.opened_with["css_path_max_depth"] == DEFAULT_CSS_PATH_MAX_DEPTH
     assert session.opened_with["css_path_max_chars"] == DEFAULT_CSS_PATH_MAX_CHARS
+
+
+# ------------------- проброс размера окна записи из конфига (тикет 23, AD-10)
+
+
+def test_window_size_flows_from_toml_to_record_window_and_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """TOML-пара window_width/window_height задаёт окно записи и viewport
+    сохраняемого сценария одним значением (тикет 23); поток по образцу
+    css_path_max_depth/css_path_max_chars."""
+
+    (tmp_path / "fbg.toml").write_text(
+        MINIMAL + "window_width = 1600\nwindow_height = 900\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    captured = _install_fakes(monkeypatch, [(), NAVIGATION_FACTS])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "save", "quit"])
+    assert cli_main.main(["record", "recorded.json"]) == 0
+    session: FakeRecordSession = captured["session"]
+    assert session.opened_with is not None
+    assert session.opened_with["viewport"] == Viewport(width=1600, height=900)
+    scenario = parse_scenario((tmp_path / "recorded.json").read_bytes())
+    assert scenario.viewport == Viewport(width=1600, height=900)
+
+
+def test_window_size_default_reaches_record_window_and_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Без ключей TOML окно записи и viewport сценария — дефолты config.py
+    1920×900: единственная точка дефолта (AD-10), окно и файл не расходятся."""
+
+    (tmp_path / "fbg.toml").write_text(MINIMAL, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    captured = _install_fakes(monkeypatch, [(), NAVIGATION_FACTS])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "save", "quit"])
+    assert cli_main.main(["record", "recorded.json"]) == 0
+    session: FakeRecordSession = captured["session"]
+    assert session.opened_with is not None
+    assert session.opened_with["viewport"] == Viewport(
+        width=DEFAULT_WINDOW_WIDTH, height=DEFAULT_WINDOW_HEIGHT
+    )
+    scenario = parse_scenario((tmp_path / "recorded.json").read_bytes())
+    assert scenario.viewport == Viewport(
+        width=DEFAULT_WINDOW_WIDTH, height=DEFAULT_WINDOW_HEIGHT
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        MINIMAL + "window_width = 1600\n",  # одна из пары
+        MINIMAL + "window_height = 900\n",  # одна из пары
+        MINIMAL + "window_width = 0\nwindow_height = 900\n",
+        MINIMAL + "window_width = 1600\nwindow_height = 1.5\n",
+        MINIMAL + "window_width = true\nwindow_height = 900\n",  # bool не int
+    ],
+)
+def test_invalid_window_size_fails_before_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body: str
+) -> None:
+    """Невалидные ключи размера окна: код 2 до создания сессии — load_config
+    отвергает конфигурацию раньше браузера (тикет 23)."""
+
+    (tmp_path / "fbg.toml").write_text(body, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    captured = _install_fakes(monkeypatch, [])
+    _feed_stdin(monkeypatch, [""])
+    assert cli_main.main(["record", "recorded.json"]) == 2
+    assert captured["sessions"] == []  # сессия не создавалась
 
 
 # ------------------------------------------ автолог записи (follow-up V-4)

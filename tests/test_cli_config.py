@@ -34,6 +34,8 @@ from fbg.cli.config import (
     DEFAULT_STEP_DELAY_BUDGET_MS,
     DEFAULT_STEP_TIMEOUT_MS,
     DEFAULT_WARMUP,
+    DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH,
     Config,
     ConfigError,
     load_config,
@@ -45,7 +47,7 @@ from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import Replayer
 from fbg.core.reporting.render import write_report as render_write_report
 from fbg.models.report import EnvProfile, ReportV1
-from fbg.models.scenario import StepType
+from fbg.models.scenario import StepType, Viewport
 from fbg.platform import injection as platform_injection
 from fbg.platform.session import BrowserSession, NavigationFailed, NavigationGateway
 
@@ -97,6 +99,8 @@ def test_default_constants_are_pinned() -> None:
     assert DEFAULT_PORTAL_PROFILE == "unspecified"
     assert DEFAULT_CSS_PATH_MAX_DEPTH == 100
     assert DEFAULT_CSS_PATH_MAX_CHARS == 2000
+    assert DEFAULT_WINDOW_WIDTH == 1920  # тикет 23: дефолт окна записи
+    assert DEFAULT_WINDOW_HEIGHT == 900
 
 
 def test_css_path_defaults_reexported_without_duplication() -> None:
@@ -132,6 +136,8 @@ def test_minimal_config_applies_all_defaults(tmp_path: Path) -> None:
         css_path_max_depth=DEFAULT_CSS_PATH_MAX_DEPTH,
         css_path_max_chars=DEFAULT_CSS_PATH_MAX_CHARS,
         materialize_probe_max_ms=DEFAULT_MATERIALIZE_PROBE_MAX_MS,
+        window_width=DEFAULT_WINDOW_WIDTH,
+        window_height=DEFAULT_WINDOW_HEIGHT,
     )
 
 
@@ -147,6 +153,8 @@ portal_profile = "prod"
 css_path_max_depth = 25
 css_path_max_chars = 600
 materialize_probe_max_ms = 900
+window_width = 1600
+window_height = 900
 """
 
 
@@ -166,6 +174,8 @@ def test_full_config_resolves_all_keys(tmp_path: Path) -> None:
     assert config.css_path_max_depth == 25
     assert config.css_path_max_chars == 600
     assert config.materialize_probe_max_ms == 900
+    assert config.window_width == 1600
+    assert config.window_height == 900
 
 
 # --- Отказы до старта браузера ------------------------------------------------
@@ -214,6 +224,15 @@ def test_removed_wait_keys_are_rejected(tmp_path: Path, key: str) -> None:
         (MINIMAL + "css_path_max_chars = 1.5\n", "css_path_max_chars"),
         (MINIMAL + "css_path_max_chars = true\n", "css_path_max_chars"),  # bool не int
         (MINIMAL + 'css_path_max_chars = "x"\n', "css_path_max_chars"),
+        # Окно записи (тикет 23): пара задана целиком, невалидно одно значение.
+        (MINIMAL + "window_width = 1.5\nwindow_height = 900\n", "window_width"),
+        (MINIMAL + "window_width = 0\nwindow_height = 900\n", "window_width"),
+        (MINIMAL + "window_width = -1\nwindow_height = 900\n", "window_width"),
+        (MINIMAL + "window_width = true\nwindow_height = 900\n", "window_width"),
+        (MINIMAL + "window_width = 1600\nwindow_height = 1.5\n", "window_height"),
+        (MINIMAL + "window_width = 1600\nwindow_height = 0\n", "window_height"),
+        (MINIMAL + "window_width = 1600\nwindow_height = -1\n", "window_height"),
+        (MINIMAL + "window_width = 1600\nwindow_height = true\n", "window_height"),
     ],
 )
 def test_invalid_values_rejected(tmp_path: Path, body: str, key: str) -> None:
@@ -221,6 +240,36 @@ def test_invalid_values_rejected(tmp_path: Path, body: str, key: str) -> None:
 
     with pytest.raises(ConfigError, match=key):
         load_config(_write_config(tmp_path, body))
+
+
+def test_window_size_pair_resolves_from_toml(tmp_path: Path) -> None:
+    """Валидная пара window_width/window_height (тикет 23): целые >= 1 доходят
+    до Config как есть — окно записи и viewport сохраняемого сценария записи."""
+
+    config = load_config(
+        _write_config(tmp_path, MINIMAL + "window_width = 1600\nwindow_height = 900\n")
+    )
+    assert config.window_width == 1600
+    assert config.window_height == 900
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        (MINIMAL + "window_width = 1600\n", "window_height"),
+        (MINIMAL + "window_height = 900\n", "window_width"),
+        # Presence-проверка раньше чтения значений: даже невалидное значение
+        # одиночного ключа даёт отказ пары, а не молчаливый дефолт второго.
+        (MINIMAL + "window_width = 0\n", "window_height"),
+    ],
+)
+def test_lone_window_key_rejected_with_pair_demand(tmp_path: Path, body: str, missing: str) -> None:
+    """Ровно один из пары — отдельный класс отказа (тикет 23): ConfigError
+    называет отсутствующий ключ и требует оба; дефолт второго не подставляется."""
+
+    with pytest.raises(ConfigError, match="задавайте оба ключа пары") as excinfo:
+        load_config(_write_config(tmp_path, body))
+    assert missing in str(excinfo.value)
 
 
 def test_portal_profile_kept_verbatim(tmp_path: Path) -> None:
@@ -281,6 +330,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
         def open(self, *, viewport: object, injection_mode: object = None) -> None:
             captured["opened"] = True
+            captured["opened_viewport"] = viewport
 
         def confirm_login(self) -> None:
             captured["login_confirmed"] = True
@@ -572,6 +622,20 @@ def test_ignore_https_errors_flows_to_run_probe_and_session(
     assert _run_cli(str(_scenario_file(tmp_path))) == 0
     assert captured["probe_ignore_https_errors"] is True
     assert captured["session_ignore_https_errors"] is True
+
+
+def test_run_window_comes_from_scenario_viewport_not_window_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ключи window_width/window_height действуют только на запись (тикет 23):
+    прогон открывает окно по viewport самого сценария при любых ключах TOML."""
+
+    _write_config(tmp_path, MINIMAL + "window_width = 1600\nwindow_height = 900\n")
+    monkeypatch.chdir(tmp_path)
+    captured = _install_fakes(monkeypatch)
+    code = _run_cli(str(_scenario_file(tmp_path)))
+    assert code == 0
+    assert captured["opened_viewport"] == Viewport(width=800, height=600)
 
 
 def test_warmup_and_step_delay_flow_from_toml_to_services(
