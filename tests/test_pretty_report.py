@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -395,3 +396,183 @@ def test_writer_creates_parents_and_writes_utf8_without_changing_dto(tmp_path: P
     assert not data.startswith(b"\xef\xbb\xbf")
     assert "text: Открыть документ" in data.decode("utf-8")
     assert serialize_report(report) == before
+
+
+def _stats_section(rendered: str) -> str:
+    return rendered.split('<section aria-labelledby="iteration-stats-heading">')[1].split(
+        "</section>"
+    )[0]
+
+
+def _aggregates_section(rendered: str) -> str:
+    return rendered.split('<section aria-labelledby="aggregates-heading">')[1].split(
+        "</section>"
+    )[0]
+
+
+def _svg(section: str) -> str:
+    return section.split("<svg", 1)[1].split("</svg>", 1)[0]
+
+
+def _walls_report(walls: list[float]) -> ReportV1:
+    iterations = tuple(
+        IterationReport(wall_ms=wall, return_start_ms=0.0, steps=()) for wall in walls
+    )
+    return replace(_report(), iterations=iterations, step_aggregates=())
+
+
+def test_histogram_bins_use_sqrt_edges_and_last_bin_includes_max() -> None:
+    rendered = render_pretty_report(_walls_report([10.0, 10.0, 10.0, 20.0]))
+
+    section = _stats_section(rendered)
+    assert section.count('<rect class="chart-bar"') == 2  # ceil(sqrt(4)) = 2 бина
+    assert "wall_ms итерации, мс" in section
+    assert "Включает межшаговые задержки и возврат на start." in section
+    for edge in ("10.0", "15.0", "20.0"):
+        assert f'text-anchor="middle">{edge}</text>' in section
+    assert 'text-anchor="middle">3</text>' in section  # счётчик первого бина (не пик оси)
+    assert 'text-anchor="middle">1</text>' in section  # max попал в последний бин
+
+
+def test_histogram_bin_count_is_clamped_to_twelve() -> None:
+    rendered = render_pretty_report(_walls_report([float(wall) for wall in range(1, 1001)]))
+
+    section = _stats_section(rendered)
+    assert section.count('<rect class="chart-bar"') == 12
+
+
+def test_histogram_equal_walls_render_single_bin_without_zero_division() -> None:
+    rendered = render_pretty_report(_walls_report([50.0, 50.0, 50.0]))
+
+    section = _stats_section(rendered)
+    assert section.count('<rect class="chart-bar"') == 1
+    assert 'text-anchor="middle">3</text>' in section  # счётчик единственного бина (не пик оси)
+    assert section.count(">50.0</text>") == 1
+
+
+@pytest.mark.parametrize("walls", [[], [120.0]])
+def test_histogram_without_two_iterations_shows_missing_instead_of_axes(
+    walls: list[float],
+) -> None:
+    rendered = render_pretty_report(_walls_report(walls))
+
+    section = _stats_section(rendered)
+    assert "<svg" not in section
+    assert '<span class="missing">нет данных</span>' in section
+
+
+def _aggregate(number: int, median: float) -> StepAggregate:
+    return StepAggregate(
+        step_number=number,
+        step_type="click",
+        observations=2,
+        min_ms=median - 5.0,
+        median_ms=median,
+        p95_ms=median + 10.0,
+    )
+
+
+def test_aggregates_chart_sorts_descending_and_truncates_to_twenty() -> None:
+    aggregates = tuple(_aggregate(number, float(number)) for number in range(1, 26))
+    report = replace(_report(), step_aggregates=aggregates)
+
+    rendered = render_pretty_report(report)
+
+    section = _aggregates_section(rendered)
+    svg = _svg(section)
+    assert svg.count('<rect class="chart-bar"') == 20
+    assert svg.index("Шаг 25 · click") < svg.index("Шаг 24 · click") < svg.index("Шаг 6 · click")
+    assert "Шаг 5 · click" not in svg  # усечён из диаграммы
+    assert "скрыто шагов: 5" in section
+    assert section.count('class="chart-whisker"') == 60  # линия + 2 уса на шаг
+    assert ">25.0</text>" in svg  # медиана самого медленного шага подписана
+    assert "<td>Шаг 5 · click</td>" in section  # таблица сохраняет все шаги
+
+
+def test_aggregates_chart_whiskers_span_min_to_p95_under_median_bar() -> None:
+    aggregate = StepAggregate(
+        step_number=1,
+        step_type="click",
+        observations=3,
+        min_ms=10.0,
+        median_ms=20.0,
+        p95_ms=40.0,
+    )
+
+    rendered = render_pretty_report(replace(_report(), step_aggregates=(aggregate,)))
+
+    svg = _svg(_aggregates_section(rendered))
+    assert '<rect class="chart-bar" x="200" y="14" width="240" height="12"/>' in svg
+    assert '<line class="chart-whisker" x1="320" y1="34" x2="680" y2="34"/>' in svg
+
+
+def test_empty_aggregates_keep_text_without_chart() -> None:
+    rendered = render_pretty_report(replace(_report(), step_aggregates=()))
+
+    section = _aggregates_section(rendered)
+    assert "<svg" not in section
+    assert "В отчёте нет агрегатов завершённых наблюдений шагов." in section
+
+
+def test_chart_step_labels_are_escaped() -> None:
+    hostile = '<script>"&'
+    aggregate = replace(_AGGREGATE, step_type=hostile)
+
+    rendered = render_pretty_report(replace(_report(), step_aggregates=(aggregate,)))
+
+    svg = _svg(_aggregates_section(rendered))
+    assert hostile not in svg
+    assert "Шаг 1 · &lt;script&gt;&quot;&amp;" in svg
+    assert "<script" not in rendered
+
+
+def test_charts_are_embedded_in_their_sections() -> None:
+    iterations = tuple(
+        IterationReport(wall_ms=wall, return_start_ms=0.0, steps=())
+        for wall in (120.0, 140.0, 160.0)
+    )
+
+    rendered = render_pretty_report(replace(_report(), iterations=iterations))
+
+    stats = _stats_section(rendered)
+    aggregates = _aggregates_section(rendered)
+    assert "<svg" in stats
+    assert "wall_ms итерации, мс" in stats
+    assert "<svg" in aggregates
+    assert "Шаг 1 · click" in aggregates
+
+
+def test_no_script_or_external_resources_in_any_rendered_variant() -> None:
+    partial = replace(
+        _report(), outcome=Outcome.FAILED, reason="срыв", aborted_iterations=1
+    )
+    empty = replace(
+        _report(),
+        outcome=Outcome.CANCELLED,
+        reason="interrupted",
+        aborted_iterations=2,
+        iterations=(),
+        step_aggregates=(),
+    )
+    payload = json.loads(serialize_report(_report()))
+    payload["report_version"] = 1
+    for key in ("duration_ms", "recorded_duration_ms", "duration_delta_ms", "page_overrun_ms"):
+        payload.pop(key)
+    iterations = cast(list[object], payload["iterations"])
+    iteration = cast(dict[str, object], iterations[0])
+    for key in ("duration_ms", "recorded_duration_ms", "duration_delta_ms", "page_overrun_ms"):
+        iteration.pop(key)
+    steps = cast(list[object], iteration["steps"])
+    step = cast(dict[str, object], steps[0])
+    for key in ("recorded_duration_ms", "duration_delta_ms", "page_overrun_ms"):
+        step.pop(key)
+    v1 = parse_report(json.dumps(payload))
+
+    for report in (_report(), partial, empty, v1):
+        rendered = render_pretty_report(report)
+        assert "<script" not in rendered
+        assert "src=" not in rendered
+        assert "<link" not in rendered
+        assert "@import" not in rendered
+        assert "url(" not in rendered
+        assert re.search(r"<[^>]*https?://", rendered) is None
