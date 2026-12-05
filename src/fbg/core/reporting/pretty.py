@@ -8,10 +8,12 @@ import statistics
 from pathlib import Path
 
 from fbg.models.errors import ReportValidationError
-from fbg.models.report import IterationReport, ReportV1
+from fbg.models.report import IterationReport, ReportV1, StepAggregate
 from fbg.models.scenario import Scenario, Step, TargetKind
 
 _MISSING = '<span class="missing">нет данных</span>'
+_MAX_BINS = 12
+_MAX_BARS = 20
 
 _STYLE = """
 :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
@@ -40,6 +42,16 @@ td.number, th.number { text-align: right; white-space: nowrap; }
 details.iteration > summary { cursor: pointer; font-weight: 650; }
 details.iteration[open] > summary { margin-bottom: 1rem; }
 .note { color: #4b5563; font-size: .92rem; }
+.chart { margin-top: 1rem; }
+.chart svg { display: block; width: 100%; max-width: 780px; height: auto; }
+.chart-bar { fill: #2563eb; }
+.chart-axis { stroke: #64748b; stroke-width: 1; }
+.chart-grid { stroke: #e2e8f0; stroke-width: 1; }
+.chart-whisker { stroke: #b45309; stroke-width: 2; }
+.chart-label { fill: #475569; font-size: 11px; }
+.chart-step { fill: #17202a; font-size: 12px; }
+.chart-value { fill: #17202a; font-size: 11px; }
+.chart-title { fill: #17202a; font-size: 12px; font-weight: 600; }
 @media (max-width: 640px) {
   main { width: min(100% - 1rem, 1440px); margin: .5rem auto; }
   section, details.iteration { padding: .65rem; }
@@ -146,8 +158,79 @@ def _render_iteration_stats(report: ReportV1) -> str:
         '<section aria-labelledby="iteration-stats-heading">'
         '<h2 id="iteration-stats-heading">Статистика итераций</h2>'
         '<div class="table-wrap"><table><caption>wall_ms сохранённых итераций</caption>'
-        f"<tbody>{rows}</tbody></table></div></section>"
+        f"<tbody>{rows}</tbody></table></div>"
+        f'<div class="chart">{_histogram_svg(walls)}</div>'
+        "</section>"
     )
+
+
+def _histogram_svg(walls: list[float]) -> str:
+    """Гистограмма сырых wall_ms: бины clamp(ceil(sqrt(n)), 1, 12).
+
+    Границы равные от min до max, последний бин включает max; при min==max —
+    один бин без деления на ноль; n<2 — «нет данных» вместо осей.
+    """
+
+    n = len(walls)
+    if n < 2:
+        return _MISSING
+    low = min(walls)
+    high = max(walls)
+    if high == low:
+        counts = [n]
+        edges = [low]
+    else:
+        bin_count = max(1, min(_MAX_BINS, math.ceil(math.sqrt(n))))
+        step = (high - low) / bin_count
+        counts = [0] * bin_count
+        for wall in walls:
+            index = min(bin_count - 1, int((wall - low) / step))
+            counts[index] += 1
+        edges = [low + index * step for index in range(bin_count)] + [high]
+    left, right, top, base = 48, 748, 24, 184
+    plot_width = right - left
+    plot_height = base - top
+    peak = max(counts)
+    bin_width = plot_width / len(counts)
+    parts = [
+        '<svg viewBox="0 0 780 232" role="img" '
+        'aria-label="Гистограмма распределения wall_ms итераций">',
+        f'<line class="chart-grid" x1="{left}" y1="{top}" x2="{right}" y2="{top}"/>',
+        f'<line class="chart-axis" x1="{left}" y1="{top}" x2="{left}" y2="{base}"/>',
+        f'<line class="chart-axis" x1="{left}" y1="{base}" x2="{right}" y2="{base}"/>',
+        f'<text class="chart-label" x="{left - 8}" y="{top + 4}" text-anchor="end">{peak}</text>',
+        f'<text class="chart-label" x="{left - 8}" y="{base + 4}" text-anchor="end">0</text>',
+    ]
+    for index, count in enumerate(counts):
+        x = left + index * bin_width
+        height = plot_height * count / peak
+        y = base - height
+        parts.append(
+            f'<rect class="chart-bar" x="{x + 1:g}" y="{y:g}" '
+            f'width="{bin_width - 2:g}" height="{height:g}"/>'
+        )
+        parts.append(
+            f'<text class="chart-value" x="{x + bin_width / 2:g}" y="{y - 6:g}" '
+            f'text-anchor="middle">{count}</text>'
+        )
+    if len(edges) == 1:
+        parts.append(
+            f'<text class="chart-label" x="{(left + right) / 2:g}" y="{base + 18}" '
+            f'text-anchor="middle">{edges[0]:.1f}</text>'
+        )
+    else:
+        for index, edge in enumerate(edges):
+            parts.append(
+                f'<text class="chart-label" x="{left + index * bin_width:g}" y="{base + 18}" '
+                f'text-anchor="middle">{edge:.1f}</text>'
+            )
+    parts.append(
+        f'<text class="chart-title" x="{(left + right) / 2:g}" y="{base + 40}" '
+        'text-anchor="middle">wall_ms итерации, мс</text>'
+    )
+    parts.append("</svg>")
+    parts.append('<p class="note">Включает межшаговые задержки и возврат на start.</p>')
+    return "".join(parts)
 
 
 def _render_comparison(report: ReportV1) -> str:
@@ -239,12 +322,88 @@ def _render_aggregates(
             '<th class="number">Наблюдения</th><th class="number">Минимум</th>'
             '<th class="number">Медиана</th><th class="number">p95</th></tr></thead>'
             f"<tbody>{rows}</tbody></table></div>"
+            f'<div class="chart">{_aggregates_svg(ordered)}</div>'
         )
     return (
         '<section aria-labelledby="aggregates-heading">'
         '<h2 id="aggregates-heading">Агрегаты шагов</h2>'
         f"{body}</section>"
     )
+
+
+def _aggregates_svg(ordered: list[StepAggregate]) -> str:
+    """Горизонтальные столбики медиан (порядок убывания сохранён), усы min–p95.
+
+    Не более _MAX_BARS столбиков; усечение сопровождается счётчиком скрытых.
+    Агрегаты берутся из отчёта как есть, без пересчёта метрик.
+    """
+
+    if not ordered:
+        return _MISSING
+    shown = ordered[:_MAX_BARS]
+    hidden = len(ordered) - len(shown)
+    row_height = 36
+    plot_left, plot_right, top = 200, 680, 8
+    axis_y = top + len(shown) * row_height + 6
+    height = axis_y + 44
+    plot_width = plot_right - plot_left
+    scale = max(
+        max(aggregate.min_ms, aggregate.median_ms, aggregate.p95_ms) for aggregate in shown
+    )
+    denominator = scale if scale > 0 else 1.0
+    parts = [
+        f'<svg viewBox="0 0 780 {height}" role="img" '
+        'aria-label="Диаграмма агрегатов шагов по убыванию медианы с диапазоном min–p95">'
+    ]
+    for fraction in (0.0, 0.5, 1.0):
+        x = plot_left + plot_width * fraction
+        parts.append(
+            f'<line class="chart-grid" x1="{x:g}" y1="{top}" x2="{x:g}" y2="{axis_y}"/>'
+        )
+        parts.append(
+            f'<text class="chart-label" x="{x:g}" y="{axis_y + 16}" '
+            f'text-anchor="middle">{scale * fraction:.1f}</text>'
+        )
+    parts.append(
+        f'<line class="chart-axis" x1="{plot_left}" y1="{axis_y}" '
+        f'x2="{plot_right}" y2="{axis_y}"/>'
+    )
+    for index, aggregate in enumerate(shown):
+        row_y = top + index * row_height
+        label = f"Шаг {aggregate.step_number} · {aggregate.step_type}"
+        parts.append(
+            f'<text class="chart-label chart-step" x="8" y="{row_y + 16}">{_escape(label)}</text>'
+        )
+        median_x = plot_left + plot_width * aggregate.median_ms / denominator
+        min_x = plot_left + plot_width * aggregate.min_ms / denominator
+        p95_x = plot_left + plot_width * aggregate.p95_ms / denominator
+        bar_y = row_y + 6
+        parts.append(
+            f'<rect class="chart-bar" x="{plot_left}" y="{bar_y}" '
+            f'width="{median_x - plot_left:g}" height="12"/>'
+        )
+        parts.append(
+            f'<text class="chart-value" x="{median_x + 6:g}" y="{bar_y + 10}">'
+            f"{aggregate.median_ms:.1f}</text>"
+        )
+        whisker_y = row_y + 26
+        parts.append(
+            f'<line class="chart-whisker" x1="{min_x:g}" y1="{whisker_y}" '
+            f'x2="{p95_x:g}" y2="{whisker_y}"/>'
+        )
+        for cap_x in (min_x, p95_x):
+            parts.append(
+                f'<line class="chart-whisker" x1="{cap_x:g}" y1="{whisker_y - 4}" '
+                f'x2="{cap_x:g}" y2="{whisker_y + 4}"/>'
+            )
+    parts.append(
+        f'<text class="chart-title" x="{(plot_left + plot_right) / 2:g}" y="{axis_y + 36}" '
+        'text-anchor="middle">Длительность окна шага, мс: столбик — медиана, усы — min–p95</text>'
+    )
+    parts.append("</svg>")
+    if hidden:
+        parts.append(f'<p class="note">скрыто шагов: {hidden}</p>')
+    return "".join(parts)
 
 
 def _render_iterations(
