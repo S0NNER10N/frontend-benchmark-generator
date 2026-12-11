@@ -72,6 +72,16 @@ _VOLATILE_FIELD_CLASSES_RE: Final[re.Pattern[str]] = re.compile(
 )
 _NO_RETRY_RESULT: Final[object] = object()
 
+#: Контейнерные теги data-контекста (таблица/список) в якорной цепи шага
+#: (правка 2026-12-11, регрессия ИФТ): позиция строки/ячейки/пункта в данных
+#: не гарантирует ту же сущность между записью и реплеем — для якорей сквозь
+#: эти теги правило немедленного fallback (schema-v6) не применяется, и
+#: семантическая цель получает полное автоожидание вместо мгновенного
+#: TargetNotFound по присутствующему позиционному css-пути.
+_DATA_CONTEXT_TAGS: Final[frozenset[str]] = frozenset(
+    {"table", "thead", "tbody", "tfoot", "tr", "td", "th", "ul", "ol", "li"}
+)
+
 
 def _resolve_debug_log(message: str) -> None:
     """Диагножурнал разрешения целей (HITL №19→20; закреплён follow-up V-4):
@@ -1317,6 +1327,13 @@ class BrowserSession:
         видимость — грань дословно прежняя. В остальных случаях (count<=1,
         видим 0) операция идёт над исходной гранью дословно прежним путём.
 
+        Правило немедленного fallback (schema-v6): кандидат мгновенно отсутствует,
+        а точный css-path-якорь присутствует → TargetNotFound без ожидания
+        (перебор идёт к позиционному кандидату сразу). Правило НЕ применяется,
+        когда якорная цепь проходит сквозь data-контекст (таблица/список —
+        _DATA_CONTEXT_TAGS): позиция в данных не гарантирует ту же сущность,
+        цель получает полное автоожидание (правка 2026-12-11, регрессия ИФТ).
+
         Таймаут кандидата истёк → TargetNotFound (ядро перебирает следующий
         кандидат targets[]); отказ «strict mode violation» (локатор дал
         несколько элементов) → StrictAmbiguity — типизированный подкласс
@@ -1340,15 +1357,26 @@ class BrowserSession:
             )
         )
         candidate = _locator_for(page, target)
+        # Якорь сквозь data-контекст (таблица/список) не гарантирует ту же
+        # сущность: строка/ячейка/пункт на этой позиции может принадлежать
+        # другому элементу данных (регрессия ИФТ 2026-12-11). Для таких
+        # якорей правило немедленного fallback (schema-v6) не применяется —
+        # семантическая цель получает полное автоожидание.
+        anchor_is_data_context = anchor is not None and any(
+            tag in _DATA_CONTEXT_TAGS for tag, _ in anchor
+        )
         try:
-            exact_fallback_available = (
-                anchor is not None
-                and hint is not None
-                and candidate.count() == 0
-                and page.locator(hint).count() > 0
-            )
+            candidate_absent = candidate.count() == 0
+            hint_present = hint is not None and page.locator(hint).count() > 0
         except Exception:
-            exact_fallback_available = False
+            candidate_absent = False
+            hint_present = False
+        exact_fallback_available = (
+            anchor is not None
+            and candidate_absent
+            and hint_present
+            and not anchor_is_data_context
+        )
         if exact_fallback_available:
             _resolve_debug_log(
                 f"цель {target.kind.value}={target.value!r}: отсутствует, "
@@ -1357,6 +1385,13 @@ class BrowserSession:
             raise TargetNotFound(
                 f"цель {target.kind.value}={target.value!r} отсутствует; "
                 "доступен точный css-path"
+            )
+        if anchor_is_data_context and candidate_absent and hint_present:
+            _resolve_debug_log(
+                f"цель {target.kind.value}={target.value!r}: отсутствует, "
+                "точный css-path доступен, но якорь в data-контексте "
+                "(таблица/список) → немедленный fallback не применяется, "
+                "полное ожидание цели"
             )
         scoped_choice = (
             _choice_in_recorded_popup(candidate, anchor)

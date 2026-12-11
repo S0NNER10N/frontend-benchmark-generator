@@ -8,7 +8,10 @@ TOML сильнее дефолтов — единый мердж в _run. cli н
 KeyboardInterrupt, SIGINT-обработчики не ставятся. Предстартовые проверки
 (конфиг, сценарий, проба доступности портала) завершаются до открытия браузера;
 --verbose включает журнал диагностики итераций и шагов в stderr — один
-экземпляр VerboseJournal получают и реплейер, и раннер. Команда record —
+экземпляр VerboseJournal получают и реплейер, и раннер; без --verbose
+наблюдателем FR-19 служит живая строка прогресса (RunProgress): какая итерация
+из скольких и какой шаг из скольких — stderr, только терминал (stdout остаётся
+каналом результата). Команда record —
 сквозной цикл записи пули (epic-recorder): сессия в режиме record, гейт входа,
 строчные команды консоли start/stop/save/quit; сборка шагов — только
 core.recorder, сериализация — только models.serialize_scenario; диагностические
@@ -35,6 +38,7 @@ from typing import Final
 
 from fbg.cli.config import ConfigError, load_config
 from fbg.cli.journal import VerboseJournal
+from fbg.cli.progress import RunProgress
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.recorder import (
     FACT_DIAGNOSTIC_DIALOG,
@@ -353,25 +357,31 @@ def _run(args: argparse.Namespace) -> int:
             machine=platform.platform(),
             python_version=platform.python_version(),
         )
-        # Verbose-журнал: один экземпляр обоим потребителям событий прогресса
-        # (история 8); без --verbose наблюдателя нет — ни одного вызова.
+        # Наблюдатель прогресса (FR-19) — один экземпляр обоим потребителям
+        # событий: под --verbose это verbose-журнал (история 8), без него —
+        # живая строка прогресса (какая итерация из скольких и какой шаг из
+        # скольких; stderr, печатается только терминалом).
         journal = VerboseJournal() if args.verbose else None
+        observer = (
+            journal
+            if journal is not None
+            else RunProgress(len(scenario.steps), repeat, config.warmup)
+        )
         replayer = Replayer(
             session,
             config.portal_url,
             step_delay_ms=config.step_delay_budget_ms,
             step_timeout_ms=config.step_timeout_ms,
             materialize_probe_max_ms=config.materialize_probe_max_ms,
-            observer=journal,
+            observer=observer,
         )
         runner = BenchmarkRunner(
             replayer,
             repeat=repeat,
             warmup=config.warmup,
             env_profile=env_profile,
-            observer=journal,
+            observer=observer,
         )
-        print(f"Прогон: {repeat} итерации(й), прогрев: {config.warmup}.")
         report = runner.run(scenario)
         write_report(report, report_path)
         print(render_stdout(report))

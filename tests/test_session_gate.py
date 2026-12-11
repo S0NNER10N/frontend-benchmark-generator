@@ -1121,6 +1121,37 @@ def test_absent_candidate_uses_available_exact_fallback_without_action() -> None
     assert page.action_attempts == []
 
 
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "body > div:nth-child(2) > table > tbody > tr:nth-child(6) > td:nth-child(1) > a",
+        "body > div:nth-child(2) > ul:nth-child(3) > li:nth-child(4) > a",
+    ],
+)
+def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint: str) -> None:
+    """Правка 2026-12-11 (регрессия ИФТ): якорь сквозь data-контекст (таблица/
+    список) не запускает правило немедленного fallback — отсутствующий
+    семантический кандидат уходит в полное ожидание операции (таймаут
+    Playwright), а не в мгновенный TargetNotFound по присутствующему
+    позиционному css-пути: позиция строки/пункта может вести к чужой сущности."""
+
+    page = FakePortalPage()
+    page.absent_descriptions = frozenset({"text:старый текст"})
+    page.timeout_descriptions = frozenset({"text:старый текст"})
+    session = _confirmed_session(page)
+
+    with pytest.raises(TargetNotFound, match="не найдена за"):
+        session.click(
+            Target(TargetKind.TEXT, "старый текст"),
+            15000,
+            hint=hint,
+        )
+
+    # операция была испробована с полным таймаутом — не немедленный fallback
+    assert page.actions == []
+    assert page.action_attempts == [("click", "text:старый текст", "", 15000.0)]
+
+
 def test_all_visible_tie_falls_back_to_first_visible() -> None:
     """Матрица «все видимы, ничья»: равная максимальная глубина у двух клонов —
     структурной подсказки недостаточно, узкое правило выбирает первый видимый
