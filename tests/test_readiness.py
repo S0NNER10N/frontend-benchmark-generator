@@ -31,7 +31,7 @@ class _Page:
     def emit(self, event: str, request: _Request) -> None:
         self.handlers[event](request)
 
-    def evaluate(self, script: str, arg: object = None) -> object:
+    async def evaluate(self, script: str, arg: object = None) -> object:
         self.evaluations += 1
         if self.on_evaluate is not None:
             self.on_evaluate()
@@ -50,14 +50,14 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     now = [0.0]
     monkeypatch.setattr("fbg.platform.readiness.time.monotonic", lambda: now[0])
 
-    def sleep(seconds: float) -> None:
+    async def sleep(seconds: float) -> None:
         now[0] += seconds
 
-    monkeypatch.setattr("fbg.platform.readiness.time.sleep", sleep)
+    monkeypatch.setattr("fbg.platform.readiness.asyncio.sleep", sleep)
     return now
 
 
-def test_ready_requires_stable_layout_and_quiet_window(clock: list[float]) -> None:
+async def test_ready_requires_stable_layout_and_quiet_window(clock: list[float]) -> None:
     page = _Page()
     page.snapshots = [
         {"ready": False, "signature": "", "reason": "document is not complete"},
@@ -65,13 +65,13 @@ def test_ready_requires_stable_layout_and_quiet_window(clock: list[float]) -> No
         {"ready": True, "signature": "two", "reason": ""},
     ]
 
-    PageReadiness(page).wait()
+    await PageReadiness(page).wait()
 
     assert page.evaluations > 10
     assert 0.5 <= clock[0] < 1.0
 
 
-def test_pending_request_delays_readiness(clock: list[float]) -> None:
+async def test_pending_request_delays_readiness(clock: list[float]) -> None:
     page = _Page()
     readiness = PageReadiness(page)
     request = _Request()
@@ -85,13 +85,13 @@ def test_pending_request_delays_readiness(clock: list[float]) -> None:
             finished_at = clock[0]
 
     page.on_evaluate = finish_request
-    readiness.wait()
+    await readiness.wait()
 
     assert finished_at > 0.0
     assert clock[0] - finished_at >= 0.5
 
 
-def test_repeated_polling_requests_do_not_block_stable_page(clock: list[float]) -> None:
+async def test_repeated_polling_requests_do_not_block_stable_page(clock: list[float]) -> None:
     page = _Page()
     polls = 0
 
@@ -103,13 +103,13 @@ def test_repeated_polling_requests_do_not_block_stable_page(clock: list[float]) 
         page.emit("requestfinished", request)
 
     page.on_evaluate = poll
-    PageReadiness(page).wait()
+    await PageReadiness(page).wait()
 
     assert polls > 2
     assert clock[0] < 5.0
 
 
-def test_slow_repeated_request_still_delays_readiness(clock: list[float]) -> None:
+async def test_slow_repeated_request_still_delays_readiness(clock: list[float]) -> None:
     page = _Page()
     repeated: _Request | None = None
     finished_at: float | None = None
@@ -128,32 +128,32 @@ def test_slow_repeated_request_still_delays_readiness(clock: list[float]) -> Non
             finished_at = clock[0]
 
     page.on_evaluate = poll
-    PageReadiness(page).wait()
+    await PageReadiness(page).wait()
 
     assert finished_at is not None
     assert clock[0] >= finished_at
 
 
-def test_transient_document_replacement_is_retried(clock: list[float]) -> None:
+async def test_transient_document_replacement_is_retried(clock: list[float]) -> None:
     page = _Page()
     page.transient_failures = 2
 
-    PageReadiness(page).wait()
+    await PageReadiness(page).wait()
 
     assert page.evaluations > 2
 
 
-def test_timeout_reports_unfinished_reason(clock: list[float]) -> None:
+async def test_timeout_reports_unfinished_reason(clock: list[float]) -> None:
     page = _Page()
     page.snapshots = [
         {"ready": False, "signature": "", "reason": "images are loading"},
     ] * 20
 
     with pytest.raises(ReadinessFailed, match="images are loading"):
-        PageReadiness(page).wait(timeout_ms=200)
+        await PageReadiness(page).wait(timeout_ms=200)
 
 
-def test_timeout_identifies_changed_visible_element(clock: list[float]) -> None:
+async def test_timeout_identifies_changed_visible_element(clock: list[float]) -> None:
     page = _Page()
     page.snapshots = [
         {"ready": True, "signature": "stable", "reason": ""},
@@ -172,14 +172,14 @@ def test_timeout_identifies_changed_visible_element(clock: list[float]) -> None:
     ] * 10
 
     with pytest.raises(ReadinessFailed, match="last visible change: div#status"):
-        PageReadiness(page).wait(timeout_ms=1000)
+        await PageReadiness(page).wait(timeout_ms=1000)
 
 
-def test_non_navigation_failure_is_not_retried(clock: list[float]) -> None:
+async def test_non_navigation_failure_is_not_retried(clock: list[float]) -> None:
     page = _Page()
     page.error = RuntimeError("browser crashed")
 
     with pytest.raises(ReadinessFailed, match="browser crashed"):
-        PageReadiness(page).wait()
+        await PageReadiness(page).wait()
 
     assert page.evaluations == 1

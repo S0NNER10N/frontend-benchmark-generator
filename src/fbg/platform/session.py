@@ -9,6 +9,10 @@ login_confirmed; операции прогона до login_confirmed откло
 CDP-исход accept/dismiss; скачивания и новые страницы остаются диагностикой.
 При replay ответ вооружается заранее; неожиданный диалог срывает прогон без
 accept/dismiss и закрывает страницу, чтобы Playwright не завис.
+Сессия асинхронна (playwright.async_api): все операции прогона и записи —
+корутины; единственный event loop принадлежит cli (asyncio.run); обработчики
+событий страницы допустимы и синхронными, и асинхронными (playwright сам
+обёртывает оба).
 Таксономия отказов исполнения прогона (подклассы SessionError): NavigationFailed —
 срыв навигации на странице, TargetNotFound — не найденная за отведённое время цель
 действия, ActionFailed — отказ страницы/браузера исполнить операцию прогона
@@ -23,17 +27,18 @@ playwright-типы не покидают platform (AD-2).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from enum import Enum
 from typing import Final, Protocol, cast
 
-from playwright.sync_api import Browser, BrowserContext, Playwright, sync_playwright
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import Browser, BrowserContext, Playwright, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fbg.diaglog import diag_log
 from fbg.models.scenario import (
@@ -208,29 +213,33 @@ class SessionState(Enum):
 
 
 class ElementFace(Protocol):
-    """Минимальная грань элемента (playwright Locator): действие с автоожиданием."""
+    """Минимальная грань элемента (playwright Locator): действие с автоожиданием.
 
-    def click(self, *, timeout: float) -> None:
+    Асинхронная грань (playwright.async_api): действия и чтения — корутины;
+    locator()/nth() остаются синхронными (у playwright они таковы же).
+    """
+
+    async def click(self, *, timeout: float) -> None:
         """Клик по элементу; ожидание готовности элемента Playwright (R7)."""
         ...
 
-    def dblclick(self, *, timeout: float) -> None:
+    async def dblclick(self, *, timeout: float) -> None:
         """Физический двойной клик по элементу с автоожиданием."""
         ...
 
-    def hover(self, *, timeout: float) -> None:
+    async def hover(self, *, timeout: float) -> None:
         """Наведение курсора; ожидание готовности элемента Playwright."""
         ...
 
-    def fill(self, value: str, *, timeout: float) -> None:
+    async def fill(self, value: str, *, timeout: float) -> None:
         """Коалесцированный ввод текста в поле (замена содержимого целиком)."""
         ...
 
-    def select_option(self, value: str, *, timeout: float) -> None:
+    async def select_option(self, value: str, *, timeout: float) -> None:
         """Выбор опции по значению option."""
         ...
 
-    def evaluate(
+    async def evaluate(
         self, script: str, arg: object = None, *, timeout: float | None = None
     ) -> object:
         """Вычисление JS на найденном элементе с таймаутом ожидания."""
@@ -240,7 +249,7 @@ class ElementFace(Protocol):
         """Относительный локатор для связанного видимого control."""
         ...
 
-    def count(self) -> int:
+    async def count(self) -> int:
         """Число элементов страницы, совпадающих с локатором; без ожидания
         (мгновенная проверка присутствия — пред-проверка зонда материализации).
         """
@@ -252,13 +261,13 @@ class ElementFace(Protocol):
         """
         ...
 
-    def is_visible(self) -> bool:
+    async def is_visible(self) -> bool:
         """Видимость элемента страницы; мгновенная проверка без ожидания
         (механика дизамбигуации и аудита целей — follow-up V-2).
         """
         ...
 
-    def chain(self) -> list[str] | None:
+    async def chain(self) -> list[str] | None:
         """Родословная элемента (follow-up V-3): сегменты «тег[:nth-child(k)]»
         снизу вверх, без html/body — мгновенное чтение по nth-грани без единого
         ожидания; механика недоступна или элемент вне родословной — None
@@ -270,15 +279,15 @@ class ElementFace(Protocol):
 class KeyboardFace(Protocol):
     """Минимальная грань клавиатуры страницы: page-уровневое нажатие."""
 
-    def press(self, key: str) -> None:
+    async def press(self, key: str) -> None:
         """Нажатие клавиши по значению KeyboardEvent.key дословно (AD-6)."""
         ...
 
-    def down(self, key: str) -> None:
+    async def down(self, key: str) -> None:
         """Удержание модификатора для последующих событий мыши."""
         ...
 
-    def up(self, key: str) -> None:
+    async def up(self, key: str) -> None:
         """Отпускание удерживаемого модификатора."""
         ...
 
@@ -286,19 +295,19 @@ class KeyboardFace(Protocol):
 class MouseFace(Protocol):
     """Минимальная грань мыши страницы: координатная механика переноса (R-6)."""
 
-    def move(self, x: float, y: float) -> None:
+    async def move(self, x: float, y: float) -> None:
         """Перемещение курсора в точку страницы (page-координаты, px)."""
         ...
 
-    def wheel(self, delta_x: float, delta_y: float) -> None:
+    async def wheel(self, delta_x: float, delta_y: float) -> None:
         """Событие колёсика мыши с дельтами в пикселях."""
         ...
 
-    def down(self) -> None:
+    async def down(self) -> None:
         """Нажатие основной кнопки мыши."""
         ...
 
-    def up(self) -> None:
+    async def up(self) -> None:
         """Отпускание основной кнопки мыши."""
         ...
 
@@ -306,10 +315,10 @@ class MouseFace(Protocol):
 class CdpFace(Protocol):
     """Узкая CDP-грань записи исходов нативных диалогов Chromium."""
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
+    def on(self, event: str, f: Callable[..., object]) -> None:
         ...
 
-    def send(self, method: str, params: dict[str, object] | None = None) -> object:
+    async def send(self, method: str, params: dict[str, object] | None = None) -> object:
         ...
 
 
@@ -318,11 +327,13 @@ class PortalContext(Protocol):
     подписка на события уровня контекста — новые страницы, открытые кем угодно
     (записываемой страницей или пользователем headed-окна)."""
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
-        """Подписка на событие контекста ('page'); объект передаётся обработчику."""
+    def on(self, event: str, f: Callable[..., object]) -> None:
+        """Подписка на событие контекста ('page'); объект передаётся обработчику.
+        Обработчик может быть async-функцией: playwright.async_api запускает
+        вернувшуюся корутину как задачу (event_emitter, awaitable-listener)."""
         ...
 
-    def new_cdp_session(self, page: PortalPage) -> CdpFace:
+    async def new_cdp_session(self, page: PortalPage) -> CdpFace:
         """CDP-канал страницы для Page.javascriptDialogClosed."""
         ...
 
@@ -330,21 +341,25 @@ class PortalContext(Protocol):
 class PortalPage(Protocol):
     """Минимальная грань страницы, необходимая сессии; подменяется фейками в тестах."""
 
-    def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+    async def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
         """Начало перехода по URL с wait_until=commit и таймаутом в мс."""
         ...
 
-    def add_init_script(self, script: str) -> None:
-        """Регистрация скрипта инициализации (доставка инъекции, AD-4)."""
+    async def add_init_script(self, script: str) -> None:
+        """Регистрация скрипта инициализации (доставка инъекции, AD-4);
+        в playwright.async_api — корутина."""
         ...
 
-    def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
-        """Регистрация биндинга доставки (механика инъекции, AD-4/AD-5)."""
+    async def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
+        """Регистрация биндинга доставки (механика инъекции, AD-4/AD-5);
+        в playwright.async_api — корутина."""
         ...
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
+    def on(self, event: str, f: Callable[..., object]) -> None:
         """Подписка на событие страницы (нативные диалоги и скачивания записи);
-        объект события передаётся обработчику аргументом."""
+        объект события передаётся обработчику аргументом. Обработчик может быть
+        async-функцией: playwright.async_api запускает вернувшуюся корутину как
+        задачу на следующей итерации цикла событий (event_emitter)."""
         ...
 
     @property
@@ -382,7 +397,7 @@ class PortalPage(Protocol):
         """Мышь страницы для координатных действий."""
         ...
 
-    def evaluate(self, script: str, arg: object = None) -> object:
+    async def evaluate(self, script: str, arg: object = None) -> object:
         """Вычисление JS на странице (внутренняя механика platform, AD-2)."""
         ...
 
@@ -398,11 +413,11 @@ class NavigationGateway(Protocol):
     (отказ исполнить действие).
     """
 
-    def goto(self, url: str) -> None:
+    async def goto(self, url: str) -> None:
         """Переход и ожидание полной готовности страницы."""
         ...
 
-    def click(
+    async def click(
         self,
         target: Target,
         timeout_ms: int,
@@ -423,19 +438,19 @@ class NavigationGateway(Protocol):
         """
         ...
 
-    def double_click(
+    async def double_click(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> None:
         """Двойной клик по цели с обычными fallback и готовностью элемента."""
         ...
 
-    def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
+    async def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
         """Наведение на цель; перебор кандидатов — забота core (порядок targets[]).
         hint — структурный якорь шага (follow-up V-3), как у click.
         """
         ...
 
-    def enter_text(
+    async def enter_text(
         self,
         target: Target,
         value: str,
@@ -449,13 +464,13 @@ class NavigationGateway(Protocol):
         """Ввод value/before_value или обратного перехода истории редактора."""
         ...
 
-    def read_value(
+    async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> str | None:
         """Текущее значение редактора через уже разрешённую цель."""
         ...
 
-    def select_option(
+    async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
     ) -> None:
         """Выбор опции по значению в выпадающем списке цели.
@@ -463,17 +478,17 @@ class NavigationGateway(Protocol):
         """
         ...
 
-    def press_key(self, key: str) -> None:
+    async def press_key(self, key: str) -> None:
         """Page-уровневое нажатие клавиши KeyboardEvent.key дословно, без цели;
         отказ исполнения — ActionFailed (кандидат в срыв шага, AD-8)."""
         ...
 
-    def scroll_to(self, x: int, y: int) -> None:
+    async def scroll_to(self, x: int, y: int) -> None:
         """Прокрутка окна к точке страницы {x, y} (page-координаты, px);
         отказ исполнения — ActionFailed."""
         ...
 
-    def scroll_target_to(
+    async def scroll_target_to(
         self,
         target: Target,
         x: int,
@@ -485,17 +500,17 @@ class NavigationGateway(Protocol):
         """Прокрутка найденного элемента к его scrollLeft/scrollTop."""
         ...
 
-    def wheel(self, events: Sequence[WheelEvent]) -> None:
+    async def wheel(self, events: Sequence[WheelEvent]) -> None:
         """Серия событий колёсика в записанных viewport-координатах."""
         ...
 
-    def targets_present(self, targets: Sequence[Target]) -> bool:
+    async def targets_present(self, targets: Sequence[Target]) -> bool:
         """Есть ли в DOM хоть одна из целей: мгновенная проверка count() без
         ожидания — пред-проверка зонда материализации (follow-up V-1); отказ
         проверки одной цели трактуется как её отсутствие (best-effort)."""
         ...
 
-    def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
+    async def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
         """Ограниченный зонд материализации (follow-up V-1): пошаговая прокрутка
         внутренних прокручиваемых контейнеров страницы (не окна, R1) с проверкой
         появления целей между раундами; True — какая-то цель появилась в DOM до
@@ -504,7 +519,7 @@ class NavigationGateway(Protocol):
         кандидатов продолжается как прежде)."""
         ...
 
-    def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
+    async def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
         """Мгновенный аудит целей (follow-up V-2): по каждой цели вердикт без
         единого ожидания — «нет в DOM», «1 совпадение, видим», «1 совпадение,
         не видим», «N совпадений, видимы M»; порядок результатов соответствует
@@ -514,20 +529,20 @@ class NavigationGateway(Protocol):
         """
         ...
 
-    def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
+    async def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
         """Перенос координатной механикой мыши: move → down → move → up (R-6);
         отказ исполнения — ActionFailed."""
         ...
 
-    def wait_ready(self) -> None:
+    async def wait_ready(self) -> None:
         """Ожидание загрузки ресурсов и стабильной отрисовки текущей страницы."""
         ...
 
-    def arm_dialog(self, accept: bool, value: str | None) -> None:
+    async def arm_dialog(self, accept: bool, value: str | None) -> None:
         """Вооружает единственный ответ до действия-триггера диалога."""
         ...
 
-    def consume_dialog_response(self, timeout_ms: int) -> None:
+    async def consume_dialog_response(self, timeout_ms: int) -> None:
         """Ждёт фактический диалог в пределах step timeout."""
         ...
 
@@ -597,7 +612,7 @@ class BrowserSession:
 
         return "headless" if self._headless else "headed"
 
-    def open(
+    async def open(
         self,
         viewport: Viewport | None = None,
         injection_mode: InjectionMode = InjectionMode.OFF,
@@ -619,7 +634,7 @@ class BrowserSession:
             raise SessionError(f"сессия уже открыта (состояние: {self._state.value})")
         page = self._page
         if page is None:
-            page = self._launch_page(viewport)
+            page = await self._launch_page(viewport)
             self._page = page
             if self._readiness is None:
                 self._readiness = PageReadiness(page)
@@ -629,7 +644,7 @@ class BrowserSession:
                 css_path_max_chars=css_path_max_chars,
             )
             injection.set_mode(injection_mode)
-            injection.mount(
+            await injection.mount(
                 page,
                 on_transition=self._receive_transition,
                 on_events=self._receive_record_batch,
@@ -638,20 +653,20 @@ class BrowserSession:
             self._injection_mode = injection_mode
             page.on("dialog", self._on_dialog)
             if injection_mode is InjectionMode.RECORD:
-                cdp = page.context.new_cdp_session(page)
-                cdp.send("Page.enable")
+                cdp = await page.context.new_cdp_session(page)
+                await cdp.send("Page.enable")
                 cdp.on("Page.javascriptDialogClosed", self._on_record_dialog_closed)
                 self._record_cdp = cdp
                 page.on("download", self._on_record_download)
                 page.context.on("page", self._on_record_page)
         try:
-            page.goto(
+            await page.goto(
                 self._portal_url,
                 wait_until="commit",
                 timeout=_NAVIGATION_TIMEOUT_MS,
             )
             if self._readiness is not None:
-                self._readiness.wait()
+                await self._readiness.wait()
         except Exception as exc:
             raise SessionError(f"портал {self._portal_url} не открылся: {exc}") from exc
         self._state = SessionState.OPENED
@@ -665,13 +680,13 @@ class BrowserSession:
             )
         self._state = SessionState.LOGIN_CONFIRMED
 
-    def goto(self, url: str) -> None:
+    async def goto(self, url: str) -> None:
         """Начинает переход по commit и ждёт полной готовности итогового документа."""
 
         page = self._require_run_state()
         for attempt in range(_NAVIGATION_MAX_ATTEMPTS):
             try:
-                page.goto(url, wait_until="commit", timeout=_NAVIGATION_TIMEOUT_MS)
+                await page.goto(url, wait_until="commit", timeout=_NAVIGATION_TIMEOUT_MS)
             except Exception as exc:
                 if self._dialog_error is not None:
                     raise ActionFailed(self._dialog_error) from exc
@@ -679,17 +694,17 @@ class BrowserSession:
                 if not interrupted or attempt == _NAVIGATION_MAX_ATTEMPTS - 1:
                     raise NavigationFailed(f"переход на {url} не удался: {exc}") from exc
                 try:
-                    self.wait_ready()
+                    await self.wait_ready()
                 except NavigationFailed as wait_exc:
                     raise NavigationFailed(
                         f"переход на {url} не удался: {exc}; "
                         f"ожидание параллельного перехода не удалось: {wait_exc}"
                     ) from wait_exc
             else:
-                self.wait_ready()
+                await self.wait_ready()
                 return
 
-    def click(
+    async def click(
         self,
         target: Target,
         timeout_ms: int,
@@ -705,7 +720,7 @@ class BrowserSession:
         (страховка от тихого клика мимо — регрессия меню ДЗО 2026-12-03).
         """
 
-        self._element_action(
+        await self._element_action(
             target,
             timeout_ms,
             lambda face, action_timeout: face.click(timeout=action_timeout),
@@ -714,12 +729,12 @@ class BrowserSession:
             expect_texts=expect_texts,
         )
 
-    def double_click(
+    async def double_click(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> None:
         """Двойной клик по ячейке, даже если её псевдоэлемент закрывает textarea."""
 
-        self._element_action(
+        await self._element_action(
             target,
             timeout_ms,
             lambda face, action_timeout: face.dblclick(timeout=action_timeout),
@@ -727,17 +742,17 @@ class BrowserSession:
             editable_cell=True,
         )
 
-    def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
+    async def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
         """Наведение на цель с автоожиданием готовности; hint — якорь шага (V-3)."""
 
-        self._element_action(
+        await self._element_action(
             target,
             timeout_ms,
             lambda face, action_timeout: face.hover(timeout=action_timeout),
             hint=hint,
         )
 
-    def enter_text(
+    async def enter_text(
         self,
         target: Target,
         value: str,
@@ -750,14 +765,14 @@ class BrowserSession:
     ) -> int | None:
         """Ввод значения с сохранением позиции обратной истории редактора."""
 
-        def _fill(face: ElementFace, action_timeout: float) -> int | None:
-            cell = _covered_editable_cell(face)
+        async def _fill(face: ElementFace, action_timeout: float) -> int | None:
+            cell = await _covered_editable_cell(face)
             if cell is not face:
-                cell.dblclick(timeout=action_timeout)
+                await cell.dblclick(timeout=action_timeout)
             selected = value
             next_cursor: int | None = None
             if editor_history is not None or before_value is not None:
-                current = face.evaluate(
+                current = await face.evaluate(
                     """(element) => {
                         if (element instanceof HTMLInputElement ||
                             element instanceof HTMLTextAreaElement ||
@@ -774,18 +789,18 @@ class BrowserSession:
                     )
                 elif current == value and before_value is not None:
                     selected = before_value
-            face.fill(selected, timeout=action_timeout)
+            await face.fill(selected, timeout=action_timeout)
             return next_cursor
 
-        result = self._element_action(target, timeout_ms, _fill, hint=hint)
+        result = await self._element_action(target, timeout_ms, _fill, hint=hint)
         return cast("int | None", result)
 
-    def read_value(
+    async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> str | None:
         """Читает значение resolved-контрола или подпись выбранной radio-группы."""
 
-        result = self._element_action(
+        result = await self._element_action(
             target,
             timeout_ms,
             lambda face, action_timeout: face.evaluate(
@@ -795,35 +810,35 @@ class BrowserSession:
         )
         return result if isinstance(result, str) else None
 
-    def select_option(
+    async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
     ) -> None:
         """Выбор опции по значению в списке цели с автоожиданием; hint — якорь шага (V-3)."""
 
-        self._element_action(
+        await self._element_action(
             target,
             timeout_ms,
             lambda face, action_timeout: face.select_option(value, timeout=action_timeout),
             hint=hint,
         )
 
-    def press_key(self, key: str) -> None:
+    async def press_key(self, key: str) -> None:
         """Page-уровневое нажатие клавиши без цели (фокус управляется шагами ввода)."""
 
-        self._page_action(
+        await self._page_action(
             lambda page: page.keyboard.press(key),
             f"нажатие клавиши {key!r} не удалось",
         )
 
-    def scroll_to(self, x: int, y: int) -> None:
+    async def scroll_to(self, x: int, y: int) -> None:
         """Прокрутка окна к точке страницы {x, y} (page-координаты, px)."""
 
-        def _scroll(page: PortalPage) -> None:
-            page.evaluate("([x, y]) => window.scrollTo(x, y)", [x, y])
+        async def _scroll(page: PortalPage) -> None:
+            await page.evaluate("([x, y]) => window.scrollTo(x, y)", [x, y])
 
-        self._page_action(_scroll, f"прокрутка к ({x}, {y}) не удалась")
+        await self._page_action(_scroll, f"прокрутка к ({x}, {y}) не удалась")
 
-    def scroll_target_to(
+    async def scroll_target_to(
         self,
         target: Target,
         x: int,
@@ -834,24 +849,24 @@ class BrowserSession:
     ) -> None:
         """Прокрутка элемента к записанным горизонтальному и вертикальному смещениям."""
 
-        def _scroll(face: ElementFace, action_timeout: float) -> None:
-            face.evaluate(
+        async def _scroll(face: ElementFace, action_timeout: float) -> None:
+            await face.evaluate(
                 "(element, [x, y]) => { element.scrollLeft = x; element.scrollTop = y; }",
                 [x, y],
                 timeout=action_timeout,
             )
 
-        self._element_action(target, timeout_ms, _scroll, hint=hint)
+        await self._element_action(target, timeout_ms, _scroll, hint=hint)
 
-    def wheel(self, events: Sequence[WheelEvent]) -> None:
+    async def wheel(self, events: Sequence[WheelEvent]) -> None:
         """Воспроизведение записанных событий колёсика без целевого селектора."""
 
-        self._page_action(
+        await self._page_action(
             lambda page: _dispatch_wheel(page, events),
             "события колёсика мыши не удались",
         )
 
-    def targets_present(self, targets: Sequence[Target]) -> bool:
+    async def targets_present(self, targets: Sequence[Target]) -> bool:
         """Проверка присутствия целей в DOM без ожидания (реализация
         NavigationGateway, follow-up V-1): пред-проверка зонда материализации —
         цели есть, зонд не запускается вовсе. Playwright-механика count() без
@@ -860,9 +875,9 @@ class BrowserSession:
         """
 
         page = self._require_run_state()
-        return _targets_in_dom(page, targets)
+        return await _targets_in_dom(page, targets)
 
-    def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
+    async def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
         """Ограниченный зонд материализации (реализация NavigationGateway,
         follow-up V-1): раундами прокручивает внутренние прокручиваемые
         контейнеры страницы и между раундами проверяет появление целей.
@@ -888,19 +903,19 @@ class BrowserSession:
         deadline = time.monotonic() + max_ms / 1000.0
         while time.monotonic() < deadline:
             try:
-                moved = page.evaluate(_PROBE_SCROLL_ROUND_JS)
+                moved = await page.evaluate(_PROBE_SCROLL_ROUND_JS)
                 if not moved:
                     # Прокручиваемых контейнеров нет — зонд завершается немедленно
                     # (матрица follow-up V-1); дальнейшие раунды нечего двигать.
                     return False
-                time.sleep(_PROBE_RENDER_PAUSE_S)
-                if _targets_in_dom(page, targets):
+                await asyncio.sleep(_PROBE_RENDER_PAUSE_S)
+                if await _targets_in_dom(page, targets):
                     return True
             except Exception:
                 return False  # механика зонда недоступна — перебор продолжится как прежде
         return False
 
-    def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
+    async def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
         """Мгновенный аудит целей (реализация NavigationGateway, follow-up V-2):
         по каждой цели счётчик совпадений и видимость без единого ожидания —
         хвост-аудит причины исчерпания кандидатов делает класс отказа
@@ -912,18 +927,18 @@ class BrowserSession:
         """
 
         page = self._require_run_state()
-        return [_target_diagnosis(page, target) for target in targets]
+        return [await _target_diagnosis(page, target) for target in targets]
 
-    def diagnose_page(self) -> str:
+    async def diagnose_page(self) -> str:
         """Счётчики DOM и состояние документа без текстового содержимого страницы."""
 
         page = self._require_run_state()
-        state = page.evaluate(_PAGE_STATE_JS)
+        state = await page.evaluate(_PAGE_STATE_JS)
         if not isinstance(state, dict):
             raise SessionError("диагностика страницы вернула неверный формат")
         return json.dumps(state, ensure_ascii=False, sort_keys=True)
 
-    def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
+    async def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
         """Перенос координатной механикой мыши: move → down → move → up (R-6).
 
         Схема v1 задаёт coords в page-координатах документа; мышь Playwright
@@ -931,24 +946,24 @@ class BrowserSession:
         текущая прокрутка страницы.
         """
 
-        def _drag(page: PortalPage) -> None:
+        async def _drag(page: PortalPage) -> None:
             scroll = cast(
                 "tuple[float, float]",
-                page.evaluate("() => [window.scrollX, window.scrollY]"),
+                await page.evaluate("() => [window.scrollX, window.scrollY]"),
             )
             scroll_x, scroll_y = scroll
             mouse = page.mouse
-            mouse.move(float(from_x) - scroll_x, float(from_y) - scroll_y)
-            mouse.down()
-            mouse.move(float(to_x) - scroll_x, float(to_y) - scroll_y)
-            mouse.up()
+            await mouse.move(float(from_x) - scroll_x, float(from_y) - scroll_y)
+            await mouse.down()
+            await mouse.move(float(to_x) - scroll_x, float(to_y) - scroll_y)
+            await mouse.up()
 
-        self._page_action(
+        await self._page_action(
             _drag,
             f"перенос ({from_x}, {from_y}) → ({to_x}, {to_y}) не удался",
         )
 
-    def arm_dialog(self, accept: bool, value: str | None) -> None:
+    async def arm_dialog(self, accept: bool, value: str | None) -> None:
         """Вооружает ответ до trigger; неожиданные диалоги не разрешает."""
 
         self._require_run_state()
@@ -958,7 +973,7 @@ class BrowserSession:
         self._dialog_response = (accept, value)
         self._dialog_consumed = False
 
-    def consume_dialog_response(self, timeout_ms: int) -> None:
+    async def consume_dialog_response(self, timeout_ms: int) -> None:
         """Ждёт асинхронный диалог до configured step timeout."""
 
         page = self._require_run_state()
@@ -975,20 +990,22 @@ class BrowserSession:
                         f"ожидаемый нативный диалог не открылся за {timeout_ms} мс"
                     )
                 try:
-                    page.evaluate("() => 0")
+                    await page.evaluate("() => 0")
                 except Exception as exc:
                     if self._dialog_error is not None:
                         raise ActionFailed(self._dialog_error) from exc
                     raise ActionFailed(f"ожидание нативного диалога не удалось: {exc}") from exc
                 self._raise_dialog_error()
                 if not self._dialog_consumed:
-                    time.sleep(min(_DIALOG_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+                    await asyncio.sleep(
+                        min(_DIALOG_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic()))
+                    )
             self._dialog_error = None
         finally:
             self._dialog_response = None
             self._dialog_consumed = False
 
-    def wait_ready(self) -> None:
+    async def wait_ready(self) -> None:
         """Ждёт загрузки ресурсов и стабильной отрисовки текущей страницы."""
 
         self._require_run_state()
@@ -996,26 +1013,28 @@ class BrowserSession:
         if self._readiness is None:
             return
         try:
-            self._readiness.wait()
+            await self._readiness.wait()
         except ReadinessFailed as exc:
             if self._dialog_error is not None:
                 raise ActionFailed(self._dialog_error) from exc
             raise NavigationFailed(str(exc)) from exc
         self._raise_dialog_error()
 
-    def record_timestamp(self) -> int:
+    async def record_timestamp(self) -> int:
         """Абсолютная метка timeOrigin + performance.now для action-to-ready замера."""
 
         page = self._require_run_state()
         try:
-            value = page.evaluate("() => Math.round(performance.timeOrigin + performance.now())")
+            value = await page.evaluate(
+                "() => Math.round(performance.timeOrigin + performance.now())"
+            )
         except Exception as exc:
             raise SessionError(f"не удалось прочитать часы страницы: {exc}") from exc
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise SessionError("часы страницы вернули нечисловое значение")
         return int(value)
 
-    def consume_record_facts(self) -> tuple[dict[str, object], ...]:
+    async def consume_record_facts(self) -> tuple[dict[str, object], ...]:
         """Факты записи, накопленные с прошлого чтения; чтение обнуляет
         накопитель (реализация приёмника записи, AD-4).
 
@@ -1040,7 +1059,7 @@ class BrowserSession:
         if self._injection_mode is InjectionMode.RECORD:
             for attempt in range(_RECORD_BARRIER_MAX_ATTEMPTS):
                 try:
-                    page.evaluate("() => 0")
+                    await page.evaluate("() => 0")
                 except Exception as exc:
                     context_destroyed = _NAVIGATION_CONTEXT_DESTROYED in str(exc).lower()
                     if (
@@ -1050,7 +1069,7 @@ class BrowserSession:
                         raise SessionError(
                             f"синхронизация доставки биндинга не удалась: {exc}"
                         ) from exc
-                    time.sleep(_RECORD_BARRIER_RETRY_DELAY_S)
+                    await asyncio.sleep(_RECORD_BARRIER_RETRY_DELAY_S)
                 else:
                     break
         facts = tuple(self._record_facts)
@@ -1071,7 +1090,7 @@ class BrowserSession:
             raise SessionError("URL текущей страницы не получен")
         return url
 
-    def current_path(self) -> str:
+    async def current_path(self) -> str:
         """Путь и query текущего документа без хоста — аксессор cli для
         start_path сценария на момент start; NavigationGateway не расширяет
         (службам core путь не нужен), как browser_version (AD-9). Query может
@@ -1080,7 +1099,7 @@ class BrowserSession:
 
         page = self._require_run_state()
         try:
-            path = page.evaluate("() => location.pathname + location.search")
+            path = await page.evaluate("() => location.pathname + location.search")
         except Exception as exc:
             raise SessionError(f"текущий путь страницы не получен: {exc}") from exc
         if not isinstance(path, str):
@@ -1090,14 +1109,14 @@ class BrowserSession:
             )
         return path
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """Закрывает браузер; идемпотентно. Операции прогона после close отклоняются."""
 
         if self._browser is not None:
-            self._browser.close()
+            await self._browser.close()
             self._browser = None
         if self._playwright is not None:
-            self._playwright.stop()
+            await self._playwright.stop()
             self._playwright = None
         self._context = None
         self._page = None
@@ -1105,11 +1124,11 @@ class BrowserSession:
         self._dialog_response = None
         self._dialog_consumed = False
 
-    def _on_dialog(self, *payload: object) -> None:
+    async def _on_dialog(self, *payload: object) -> None:
         if self._injection_mode is InjectionMode.RECORD:
             self._on_record_dialog(*payload)
         else:
-            self._on_replay_dialog(*payload)
+            await self._on_replay_dialog(*payload)
 
     def _on_record_dialog(self, *payload: object) -> None:
         """Оставляет диалог пользователю и фиксирует границу action-to-ready."""
@@ -1140,7 +1159,7 @@ class BrowserSession:
             fact["value"] = user_input
         self._record_facts.append(fact)
 
-    def _on_replay_dialog(self, *payload: object) -> None:
+    async def _on_replay_dialog(self, *payload: object) -> None:
         """Применяет только предварительно вооружённый ответ."""
 
         if self._state is not SessionState.LOGIN_CONFIRMED:
@@ -1148,7 +1167,7 @@ class BrowserSession:
         response = self._dialog_response
         if response is None or self._dialog_consumed:
             self._dialog_error = "неожиданный нативный диалог: ответ не вооружён"
-            self._close_page_for_dialog_error()
+            await self._close_page_for_dialog_error()
             return
         accept, value = response
         self._dialog_consumed = True
@@ -1159,23 +1178,23 @@ class BrowserSession:
                 if not callable(accept_dialog):
                     raise RuntimeError("dialog.accept unavailable")
                 if value is None:
-                    accept_dialog()
+                    await accept_dialog()
                 else:
-                    accept_dialog(prompt_text=value)
+                    await accept_dialog(prompt_text=value)
             else:
                 dismiss = getattr(dialog, "dismiss", None)
                 if not callable(dismiss):
                     raise RuntimeError("dialog.dismiss unavailable")
-                dismiss()
+                await dismiss()
         except Exception:
             self._dialog_error = "не удалось применить вооружённый ответ нативному диалогу"
-            self._close_page_for_dialog_error()
+            await self._close_page_for_dialog_error()
 
-    def _close_page_for_dialog_error(self) -> None:
+    async def _close_page_for_dialog_error(self) -> None:
         close = getattr(self._page, "close", None)
         if callable(close):
             try:
-                close()
+                await close()
             except Exception:
                 pass
 
@@ -1194,7 +1213,7 @@ class BrowserSession:
 
         self._record_facts.append({"type": "download"})
 
-    def _on_record_page(self, *payload: object) -> None:
+    async def _on_record_page(self, *payload: object) -> None:
         """Слушатель новых страниц контекста при записи (context.on('page'),
         OQ-3, R8): вторая вкладка/окно — ссылка target=_blank, window.open или
         действие пользователя headed-окна.
@@ -1212,7 +1231,7 @@ class BrowserSession:
         close = getattr(new_page, "close", None)
         if callable(close):
             try:
-                close()
+                await close()
             except Exception:
                 pass  # вкладка могла закрыться сама до команды
 
@@ -1266,15 +1285,15 @@ class BrowserSession:
                 )
             self._record_facts.append(cast("dict[str, object]", item))
 
-    def _launch_page(self, viewport: Viewport | None) -> PortalPage:
+    async def _launch_page(self, viewport: Viewport | None) -> PortalPage:
         """Запускает системный Chrome и открывает страницу (единственное место запуска)."""
 
         try:
-            self._playwright = sync_playwright().start()
-            self._browser = self._playwright.chromium.launch(
+            self._playwright = await async_playwright().start()
+            self._browser = await self._playwright.chromium.launch(
                 channel="chrome", headless=self._headless
             )
-            self._context = _new_context(
+            self._context = await _new_context(
                 self._browser,
                 viewport,
                 ignore_https_errors=self._ignore_https_errors,
@@ -1284,7 +1303,7 @@ class BrowserSession:
             # сигнатуры локаторов, add_init_script и expose_binding у playwright),
             # но контракт соблюдается: наружу передаются строковые значения,
             # позиционный timeout/script/имя биндинга и ElementFace/KeyboardFace/MouseFace.
-            return cast(PortalPage, self._context.new_page())
+            return cast(PortalPage, await self._context.new_page())
         except Exception as exc:
             raise SessionError(
                 f"не удалось открыть окно Chromium (системный Chrome): {exc}"
@@ -1299,11 +1318,11 @@ class BrowserSession:
             )
         return self._require_page()
 
-    def _element_action(
+    async def _element_action(
         self,
         target: Target,
         timeout_ms: int,
-        operation: Callable[[ElementFace, float], object],
+        operation: Callable[[ElementFace, float], Awaitable[object]],
         *,
         hint: str | None = None,
         editable_cell: bool = False,
@@ -1366,8 +1385,8 @@ class BrowserSession:
             tag in _DATA_CONTEXT_TAGS for tag, _ in anchor
         )
         try:
-            candidate_absent = candidate.count() == 0
-            hint_present = hint is not None and page.locator(hint).count() > 0
+            candidate_absent = await candidate.count() == 0
+            hint_present = hint is not None and (await page.locator(hint).count()) > 0
         except Exception:
             candidate_absent = False
             hint_present = False
@@ -1394,7 +1413,7 @@ class BrowserSession:
                 "полное ожидание цели"
             )
         scoped_choice = (
-            _choice_in_recorded_popup(candidate, anchor)
+            await _choice_in_recorded_popup(candidate, anchor)
             if choice_option
             and anchor is not None
             and target.kind in {TargetKind.TEXT, TargetKind.LABEL}
@@ -1403,7 +1422,7 @@ class BrowserSession:
         face = (
             scoped_choice
             if scoped_choice is not None
-            else _resolve_single_visible(
+            else await _resolve_single_visible(
                 candidate,
                 anchor,
                 semantic=target.kind is not TargetKind.CSS,
@@ -1411,12 +1430,12 @@ class BrowserSession:
                 expect_texts=tuple(expect_texts),
             )
         )
-        face = _visible_choice_control(page, face, anchor)
+        face = await _visible_choice_control(page, face, anchor)
         if editable_cell:
-            face = _covered_editable_cell(face)
-        if target.kind is TargetKind.LABEL and _label_owner_is_container(face):
-            if _label_contains_choice(face):
-                face = _resolve_single_visible(
+            face = await _covered_editable_cell(face)
+        if target.kind is TargetKind.LABEL and await _label_owner_is_container(face):
+            if await _label_contains_choice(face):
+                face = await _resolve_single_visible(
                     page.get_by_text(target.value), anchor, semantic=True
                 )
                 _resolve_debug_log(
@@ -1433,16 +1452,16 @@ class BrowserSession:
                     "действие над ним не исполняется"
                 )
         try:
-            result = operation(face, float(timeout_ms))
+            result = await operation(face, float(timeout_ms))
         except PlaywrightTimeoutError as exc:
             if self._dialog_error is not None:
                 raise ActionFailed(self._dialog_error) from exc
             if target.kind is not TargetKind.CSS:
-                retried = _retry_visible_clones(candidate, operation)
+                retried = await _retry_visible_clones(candidate, operation)
                 if retried is not _NO_RETRY_RESULT:
                     self._raise_dialog_error()
                     return retried
-            details = _timeout_details(face, exc)
+            details = await _timeout_details(face, exc)
             message = (
                 f"цель {target.kind.value}={target.value!r} не найдена "
                 f"за {timeout_ms} мс (FR-22)"
@@ -1469,7 +1488,9 @@ class BrowserSession:
         self._raise_dialog_error()
         return result
 
-    def _page_action(self, operation: Callable[[PortalPage], None], message: str) -> None:
+    async def _page_action(
+        self, operation: Callable[[PortalPage], Awaitable[None]], message: str
+    ) -> None:
         """Page-уровневая операция прогона: гейт и таксономия отказов (AD-3/AD-8).
 
         Гейт как у всех операций прогона; отказ исполнения — ActionFailed
@@ -1479,7 +1500,7 @@ class BrowserSession:
 
         page = self._require_run_state()
         try:
-            operation(page)
+            await operation(page)
             self._raise_dialog_error()
         except ActionFailed:
             raise
@@ -1495,21 +1516,21 @@ class BrowserSession:
         return page
 
 
-def _dispatch_wheel(page: PortalPage, events: Sequence[WheelEvent]) -> None:
+async def _dispatch_wheel(page: PortalPage, events: Sequence[WheelEvent]) -> None:
     shift_down = False
     try:
         for event in events:
             if event.shift != shift_down:
                 if event.shift:
-                    page.keyboard.down("Shift")
+                    await page.keyboard.down("Shift")
                 else:
-                    page.keyboard.up("Shift")
+                    await page.keyboard.up("Shift")
                 shift_down = event.shift
-            page.mouse.move(float(event.x), float(event.y))
-            page.mouse.wheel(float(event.delta_x), float(event.delta_y))
+            await page.mouse.move(float(event.x), float(event.y))
+            await page.mouse.wheel(float(event.delta_x), float(event.delta_y))
     finally:
         if shift_down:
-            page.keyboard.up("Shift")
+            await page.keyboard.up("Shift")
 
 
 def _locator_for(page: PortalPage, target: Target) -> ElementFace:
@@ -1530,7 +1551,7 @@ def _locator_for(page: PortalPage, target: Target) -> ElementFace:
     raise SessionError(f"неизвестный вид цели: {kind}")
 
 
-def _targets_in_dom(page: PortalPage, targets: Sequence[Target]) -> bool:
+async def _targets_in_dom(page: PortalPage, targets: Sequence[Target]) -> bool:
     """Есть ли в DOM хоть одна из целей: мгновенный count() по _locator_for,
     без ожидания (механика follow-up V-1). Отказ проверки одной цели
     (локатор/драйвер) трактуется как её отсутствие — best-effort проверка;
@@ -1538,7 +1559,7 @@ def _targets_in_dom(page: PortalPage, targets: Sequence[Target]) -> bool:
 
     for target in targets:
         try:
-            if _locator_for(page, target).count() > 0:
+            if await _locator_for(page, target).count() > 0:
                 return True
         except Exception:
             continue
@@ -1677,7 +1698,7 @@ def _normalized_chain(raw: object) -> list[str] | None:
     return segments
 
 
-def _read_element_chain(face: ElementFace) -> list[str] | None:
+async def _read_element_chain(face: ElementFace) -> list[str] | None:
     """Чтение родословной клона (follow-up V-3) в ограниченном окне.
 
     Грани с собственной механикой chain() (подмены тестов) отвечают сами; живая
@@ -1690,7 +1711,7 @@ def _read_element_chain(face: ElementFace) -> list[str] | None:
     """
 
     try:
-        raw: object = face.chain()
+        raw: object = await face.chain()
     except AttributeError:
         raw = None  # живая грань Playwright без chain(): ниже — evaluate-механика
     except Exception:
@@ -1701,13 +1722,13 @@ def _read_element_chain(face: ElementFace) -> list[str] | None:
     if not callable(evaluate):
         return None
     try:
-        raw = evaluate(_CHAIN_ANCESTRY_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        raw = await evaluate(_CHAIN_ANCESTRY_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
     except Exception:
         return None
     return _normalized_chain(raw)
 
 
-def _label_owner_is_container(face: ElementFace) -> bool:
+async def _label_owner_is_container(face: ElementFace) -> bool:
     """Проверка «метка описывает контейнер» для label-цели (регрессия HITL IFT
     2026-11-25): контейнерные aria-label (nav «Меню», диалоги, списки) не
     описывают кликнутый узел — операция по такому кандидату попадает в центр
@@ -1725,7 +1746,7 @@ def _label_owner_is_container(face: ElementFace) -> bool:
     if not callable(evaluate):
         return False
     try:
-        raw: object = evaluate(_LABEL_CONTAINER_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        raw: object = await evaluate(_LABEL_CONTAINER_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
     except Exception:
         return False
     return raw is True
@@ -1744,9 +1765,11 @@ _COVERED_EDITABLE_CELL_JS: Final[str] = """(element) => {
 }"""
 
 
-def _covered_editable_cell(face: ElementFace) -> ElementFace:
+async def _covered_editable_cell(face: ElementFace) -> ElementFace:
     try:
-        covered = face.evaluate(_COVERED_EDITABLE_CELL_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        covered = await face.evaluate(
+            _COVERED_EDITABLE_CELL_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS
+        )
     except Exception:
         return face
     if covered is not True:
@@ -1766,7 +1789,9 @@ _FACE_TEXT_JS: Final[str] = """(element) => {
 }"""
 
 
-def _face_text_conflicts(face: ElementFace, expect_texts: tuple[str, ...]) -> bool:
+async def _face_text_conflicts(
+    face: ElementFace, expect_texts: tuple[str, ...]
+) -> bool:
     """Семантическая сверка структурного победителя с записанным текстом шага.
 
     Регрессия HITL 2026-12-03 (меню переключения ДЗО): css-класс общий для всех
@@ -1786,7 +1811,7 @@ def _face_text_conflicts(face: ElementFace, expect_texts: tuple[str, ...]) -> bo
     if not callable(evaluate):
         return False
     try:
-        raw: object = evaluate(_FACE_TEXT_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        raw: object = await evaluate(_FACE_TEXT_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
     except Exception:
         return False
     if not isinstance(raw, str):
@@ -1866,11 +1891,11 @@ _HIDDEN_CHOICE_JS: Final[str] = """(element) => {
 }"""
 
 
-def _visible_choice_control(
+async def _visible_choice_control(
     page: PortalPage, face: ElementFace, anchor: tuple[_ChainSegment, ...] | None
 ) -> ElementFace:
     try:
-        raw = face.evaluate(_HIDDEN_CHOICE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        raw = await face.evaluate(_HIDDEN_CHOICE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
     except Exception:
         return face
     if not isinstance(raw, dict):
@@ -1883,12 +1908,12 @@ def _visible_choice_control(
         label = face.locator("xpath=ancestor::label[1]")
     else:
         return face
-    return _resolve_single_visible(label, anchor, semantic=True)
+    return await _resolve_single_visible(label, anchor, semantic=True)
 
 
-def _label_contains_choice(face: ElementFace) -> bool:
+async def _label_contains_choice(face: ElementFace) -> bool:
     try:
-        raw = face.evaluate(
+        raw = await face.evaluate(
             """(element) => Boolean(element.querySelector(
                 'input[type="radio"], input[type="checkbox"]'
             ))""",
@@ -1920,9 +1945,9 @@ _TIMEOUT_STATE_JS: Final[str] = """(element) => {
 }"""
 
 
-def _timeout_details(face: ElementFace, exc: Exception) -> str:
+async def _timeout_details(face: ElementFace, exc: Exception) -> str:
     try:
-        raw = face.evaluate(_TIMEOUT_STATE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
+        raw = await face.evaluate(_TIMEOUT_STATE_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS)
     except Exception:
         raw = None
     markers = [
@@ -1944,12 +1969,12 @@ def _timeout_details(face: ElementFace, exc: Exception) -> str:
     )
 
 
-def _retry_visible_clones(
+async def _retry_visible_clones(
     candidate: ElementFace,
-    operation: Callable[[ElementFace, float], object],
+    operation: Callable[[ElementFace, float], Awaitable[object]],
 ) -> object:
     try:
-        total = candidate.count()
+        total = await candidate.count()
     except Exception:
         return _NO_RETRY_RESULT
     if total <= 1:
@@ -1957,10 +1982,10 @@ def _retry_visible_clones(
     for index in range(total):
         clone = candidate.nth(index)
         try:
-            if not clone.is_visible():
+            if not await clone.is_visible():
                 continue
             _resolve_debug_log(f"повтор видимого семантического кандидата → nth({index})")
-            return operation(clone, _VISIBLE_CLONE_RETRY_TIMEOUT_MS)
+            return await operation(clone, _VISIBLE_CLONE_RETRY_TIMEOUT_MS)
         except PlaywrightTimeoutError:
             continue
         except Exception as exc:
@@ -1999,7 +2024,7 @@ def _common_suffix_depth(
     return depth
 
 
-def _select_structural_clone(
+async def _select_structural_clone(
     face: ElementFace,
     visible: list[int],
     anchor: tuple[_ChainSegment, ...],
@@ -2016,7 +2041,7 @@ def _select_structural_clone(
 
     depths: dict[int, int] = {}
     for index in visible:
-        chain = _read_element_chain(face.nth(index))
+        chain = await _read_element_chain(face.nth(index))
         if chain is None:
             continue  # чтение цепи не удалось — клон вне argmax
         depth = _common_suffix_depth(anchor, chain)
@@ -2048,7 +2073,7 @@ def _select_structural_clone(
     return winners[0]
 
 
-def _choice_in_recorded_popup(
+async def _choice_in_recorded_popup(
     face: ElementFace, anchor: tuple[_ChainSegment, ...]
 ) -> ElementFace | None:
     """Выбирает текстовый вариант только внутри записанного popup-контейнера."""
@@ -2059,12 +2084,15 @@ def _choice_in_recorded_popup(
         return None
     container = segments[offset:]
     try:
-        visible = [index for index in range(face.count()) if face.nth(index).is_visible()]
+        total = await face.count()
+        visible = [
+            index for index in range(total) if await face.nth(index).is_visible()
+        ]
     except Exception:
         return None
     matches: list[int] = []
     for index in visible:
-        chain = _read_element_chain(face.nth(index))
+        chain = await _read_element_chain(face.nth(index))
         if chain is None or len(chain) < len(segments):
             continue
         matched = True
@@ -2090,7 +2118,7 @@ def _choice_in_recorded_popup(
     return face.nth(matches[0])
 
 
-def _resolve_single_visible(
+async def _resolve_single_visible(
     face: ElementFace,
     anchor: tuple[_ChainSegment, ...] | None,
     *,
@@ -2122,11 +2150,13 @@ def _resolve_single_visible(
     """
 
     try:
-        total = face.count()
+        total = await face.count()
         if total <= 1:
             _resolve_debug_log(f"лестница: count={total} → ветка count<=1 (грань дословно)")
             return face
-        visible = [index for index in range(total) if face.nth(index).is_visible()]
+        visible = [
+            index for index in range(total) if await face.nth(index).is_visible()
+        ]
     except Exception:
         _resolve_debug_log("лестница: механика проверки недоступна → грань дословно")
         return face  # механика проверки недоступна — прежний путь операции
@@ -2136,11 +2166,11 @@ def _resolve_single_visible(
         )
         return face.nth(visible[0])
     if len(visible) >= 2 and anchor is not None:
-        winner = _select_structural_clone(face, visible, anchor)
+        winner = await _select_structural_clone(face, visible, anchor)
         if (
             winner is not None
             and not semantic
-            and _face_text_conflicts(face.nth(winner), expect_texts)
+            and await _face_text_conflicts(face.nth(winner), expect_texts)
         ):
             _resolve_debug_log(
                 f"лестница: структурный победитель nth({winner}) противоречит "
@@ -2172,7 +2202,7 @@ def _resolve_single_visible(
     return face
 
 
-def _target_diagnosis(page: PortalPage, target: Target) -> str:
+async def _target_diagnosis(page: PortalPage, target: Target) -> str:
     """Вердикт аудита одной цели без единого ожидания (механика follow-up V-2).
 
     Формы вердиктов: «нет в DOM» (count == 0), «1 совпадение, видим» /
@@ -2183,26 +2213,30 @@ def _target_diagnosis(page: PortalPage, target: Target) -> str:
 
     try:
         face = _locator_for(page, target)
-        total = face.count()
+        total = await face.count()
         if total <= 0:
             return "нет в DOM"
         if total == 1:
-            return "1 совпадение, видим" if face.is_visible() else "1 совпадение, не видим"
-        visible = sum(1 for index in range(total) if face.nth(index).is_visible())
-        return f"{total} совпадений, видимы {visible}"
+            visible = await face.is_visible()
+            return "1 совпадение, видим" if visible else "1 совпадение, не видим"
+        visible_count = 0
+        for index in range(total):
+            if await face.nth(index).is_visible():
+                visible_count += 1
+        return f"{total} совпадений, видимы {visible_count}"
     except Exception:
         return "неизвестно"
 
 
-def _new_context(
+async def _new_context(
     browser: Browser,
     viewport: Viewport | None,
     *,
     ignore_https_errors: bool = DEFAULT_IGNORE_HTTPS_ERRORS,
 ) -> BrowserContext:
     if viewport is None:
-        return browser.new_context(ignore_https_errors=ignore_https_errors)
-    return browser.new_context(
+        return await browser.new_context(ignore_https_errors=ignore_https_errors)
+    return await browser.new_context(
         viewport={"width": viewport.width, "height": viewport.height},
         ignore_https_errors=ignore_https_errors,
     )

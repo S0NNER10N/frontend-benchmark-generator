@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -201,13 +202,13 @@ _SNAPSHOT_SCRIPT: Final[str] = """async (diagnose) => {
 
 
 class ReadinessPage(Protocol):
-    def evaluate(self, script: str, arg: object = None) -> object: ...
+    async def evaluate(self, script: str, arg: object = None) -> object: ...
 
     def on(self, event: str, f: Callable[..., None]) -> None: ...
 
 
 class Readiness(Protocol):
-    def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None: ...
+    async def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None: ...
 
 
 class ReadinessFailed(RuntimeError):
@@ -232,7 +233,7 @@ class PageReadiness:
         page.on("requestfinished", self._on_request_finished)
         page.on("requestfailed", self._on_request_finished)
 
-    def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None:
+    async def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None:
         self._reset_request_window()
         started = time.monotonic()
         deadline = started + timeout_ms / 1000.0
@@ -244,7 +245,7 @@ class PageReadiness:
         while time.monotonic() < deadline:
             diagnose = time.monotonic() >= diagnostics_started
             try:
-                raw = self._page.evaluate(_SNAPSHOT_SCRIPT, diagnose)
+                raw = await self._page.evaluate(_SNAPSHOT_SCRIPT, diagnose)
             except Exception as exc:
                 if not _is_transient_navigation_error(exc):
                     raise ReadinessFailed(f"page readiness check failed: {exc}") from exc
@@ -252,7 +253,7 @@ class PageReadiness:
                 signature = None
                 stable_since = None
                 previous_trace = None
-                time.sleep(_POLL_INTERVAL_S)
+                await asyncio.sleep(_POLL_INTERVAL_S)
                 continue
             if not isinstance(raw, dict):
                 raise ReadinessFailed("page readiness check returned an invalid result")
@@ -285,7 +286,7 @@ class PageReadiness:
                 signature = None
                 stable_since = None
                 previous_trace = None
-            time.sleep(_POLL_INTERVAL_S)
+            await asyncio.sleep(_POLL_INTERVAL_S)
         pending = self._blocking_request_count()
         detail = f"; blocking requests: {pending}" if pending else ""
         message = (

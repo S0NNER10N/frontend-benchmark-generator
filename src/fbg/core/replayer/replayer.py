@@ -46,8 +46,9 @@ goto и ожидание отрисовки — ready_wait, вызовы гей�
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import Final
 
@@ -219,7 +220,7 @@ class Replayer:
 
         return tuple(self._materialize_probe_steps)
 
-    def run_iteration(
+    async def run_iteration(
         self, scenario: Scenario, *, reuse_current_start: bool = False
     ) -> IterationTiming:
         """Одна итерация реплея: возврат на start_path и исполнение всех шагов подряд.
@@ -246,9 +247,9 @@ class Replayer:
         current_url = _document_note(self._navigation) if reuse_current_start else ""
         try:
             if current_url != start_url:
-                self._navigation.goto(start_url)
+                await self._navigation.goto(start_url)
             else:
-                self._navigation.wait_ready()
+                await self._navigation.wait_ready()
         except (NavigationFailed, ActionFailed) as exc:
             raise RunAborted(f"возврат на start_path {start_url} не удался: {exc}") from exc
         return_start_ms = (time.perf_counter() - started) * 1000.0
@@ -261,7 +262,7 @@ class Replayer:
                 and step.type is StepType.SCROLL
             )
             if number > 1 and self._step_delay_ms > 0 and not continuous_scroll:
-                time.sleep(self._step_delay_ms / 1000.0)
+                await asyncio.sleep(self._step_delay_ms / 1000.0)
             next_step = scenario.steps[number] if number < len(scenario.steps) else None
             if step.type is StepType.DIALOG and (
                 previous is None or previous.type is StepType.DIALOG
@@ -283,7 +284,7 @@ class Replayer:
                 if wait_after and step.type is StepType.SCROLL
                 else step.duration_ms if wait_after else None
             )
-            timing = self._execute(
+            timing = await self._execute(
                 step,
                 number,
                 wait_after=wait_after,
@@ -300,7 +301,7 @@ class Replayer:
         self._completed_steps = []  # успешная итерация частичных шагов не оставляет
         return iteration
 
-    def _execute(
+    async def _execute(
         self,
         step: Step,
         number: int,
@@ -342,15 +343,17 @@ class Replayer:
         try:
             if dialog_response is not None:
                 accept, prompt_value = dialog_response
-                action_s += _measure_s(lambda: gateway.arm_dialog(accept, prompt_value))
+                action_s += await _measure_s(
+                    lambda: gateway.arm_dialog(accept, prompt_value)
+                )
             if step.type is StepType.NAVIGATE:
-                ready_s += self._execute_navigate(step, number)
+                ready_s += await self._execute_navigate(step, number)
             elif step.type is StepType.CLICK:
                 editor = self._editors.get(step.editor) if step.editor is not None else None
                 choice = None
                 if editor is not None and step.value is not None:
                     choice_started = time.perf_counter()
-                    choice = self._next_choice(step, editor)
+                    choice = await self._next_choice(step, editor)
                     action_s += time.perf_counter() - choice_started
                 choice_step = choice[0] if choice is not None else step
                 # Ожидания семантической сверки структурного победителя
@@ -363,7 +366,7 @@ class Replayer:
                 )
                 click_started = time.perf_counter()
                 try:
-                    self._execute_targeted(
+                    await self._execute_targeted(
                         choice_step,
                         number,
                         lambda t, hint: _dispatch_choice(
@@ -385,7 +388,7 @@ class Replayer:
                 if choice is not None and choice_step.editor is not None:
                     self._editor_cursors[choice_step.editor] = choice[1]
             elif step.type is StepType.DOUBLE_CLICK:
-                action_s += _measure_s(
+                action_s += await _measure_s(
                     lambda: self._execute_targeted(
                         step,
                         number,
@@ -398,7 +401,7 @@ class Replayer:
                 _dialog_response(step, number)
             elif step.type is StepType.TYPE:
                 value = _require_value(step, number)
-                action_s += _measure_s(
+                action_s += await _measure_s(
                     lambda: self._execute_targeted(
                         step,
                         number,
@@ -411,12 +414,12 @@ class Replayer:
                 value = _require_value(step, number)
                 editor = self._editors.get(step.editor) if step.editor is not None else None
                 selected = (
-                    self._next_select_value(step, editor)
+                    await self._next_select_value(step, editor)
                     if editor is not None
                     else (value, None)
                 )
                 select_step = replace(step, value=selected[0])
-                action_s += _measure_s(
+                action_s += await _measure_s(
                     lambda: self._execute_targeted(
                         select_step,
                         number,
@@ -437,7 +440,7 @@ class Replayer:
                 # сюда не доходит — его продолжает сам перебор (2.8).
                 hover_started = time.perf_counter()
                 try:
-                    self._execute_targeted(
+                    await self._execute_targeted(
                         step,
                         number,
                         lambda t, hint: _dispatch_candidate(
@@ -449,13 +452,13 @@ class Replayer:
                 action_s += time.perf_counter() - hover_started
             elif step.type is StepType.KEYPRESS:
                 key = _require_key(step, number)
-                action_s += _measure_s(lambda: gateway.press_key(key))
+                action_s += await _measure_s(lambda: gateway.press_key(key))
             elif step.type is StepType.SCROLL:
                 coords = _require_scroll_coords(step, number)
                 if isinstance(coords, WheelCoords):
-                    action_s += _measure_s(lambda: gateway.wheel(coords.events))
+                    action_s += await _measure_s(lambda: gateway.wheel(coords.events))
                 elif step.targets:
-                    action_s += _measure_s(
+                    action_s += await _measure_s(
                         lambda: self._execute_targeted(
                             step,
                             number,
@@ -470,18 +473,22 @@ class Replayer:
                         )
                     )
                 else:
-                    action_s += _measure_s(lambda: gateway.scroll_to(coords.x, coords.y))
+                    action_s += await _measure_s(
+                        lambda: gateway.scroll_to(coords.x, coords.y)
+                    )
             elif step.type is StepType.DRAG_AND_DROP:
                 drag = _require_drag_coords(step, number)
-                action_s += _measure_s(
+                action_s += await _measure_s(
                     lambda: gateway.drag(drag.from_x, drag.from_y, drag.to_x, drag.to_y)
                 )
             else:  # не встречается: типы закрыты перечислением; защита от тихого пропуска
                 raise RunAborted(f"шаг {number}: тип '{step.type.value}' пока не исполним")
             if dialog_response is not None:
-                action_s += _measure_s(lambda: gateway.consume_dialog_response(timeout))
+                action_s += await _measure_s(
+                    lambda: gateway.consume_dialog_response(timeout)
+                )
             if step.type is not StepType.NAVIGATE and wait_after:
-                ready_s += self._wait_after_action(number)
+                ready_s += await self._wait_after_action(number)
         except ActionFailed as exc:
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): {exc}{_targets_note(step)}"
@@ -506,7 +513,7 @@ class Replayer:
             ),
         )
 
-    def _execute_navigate(self, step: Step, number: int) -> float:
+    async def _execute_navigate(self, step: Step, number: int) -> float:
         """navigate-шаг: переход и полная готовность страницы целиком —
         ready_wait (правило среза AD-7). Возвращает длительность goto
         в секундах.
@@ -517,30 +524,30 @@ class Replayer:
         url = resolve_url(step.value, self._origin)
         started = time.perf_counter()
         try:
-            self._navigation.goto(url)
+            await self._navigation.goto(url)
         except NavigationFailed as exc:
             raise RunAborted(f"шаг {number} (navigate {url}): {exc}") from exc
         return time.perf_counter() - started
 
-    def _wait_after_action(self, number: int) -> float:
+    async def _wait_after_action(self, number: int) -> float:
         """Ждёт полной отрисовки после любого действия, включая работу без history."""
 
         started = time.perf_counter()
         try:
-            self._navigation.wait_ready()
+            await self._navigation.wait_ready()
         except NavigationFailed as exc:
             raise RunAborted(
                 f"шаг {number}: страница не загрузилась и не отрисовалась: {exc}"
             ) from exc
         return time.perf_counter() - started
 
-    def _read_editor_value(
+    async def _read_editor_value(
         self, editor: Editor, hint: str | None
     ) -> str | None:
         if not editor.targets:
             return None
         try:
-            raw = _dispatch_read(
+            raw = await _dispatch_read(
                 self._navigation.read_value,
                 editor.targets[0],
                 _EDITOR_READ_TIMEOUT_MS,
@@ -550,10 +557,10 @@ class Replayer:
             return None
         return raw if isinstance(raw, str) else None
 
-    def _next_select_value(
+    async def _next_select_value(
         self, step: Step, editor: Editor
     ) -> tuple[str, int]:
-        current = self._read_editor_value(
+        current = await self._read_editor_value(
             replace(editor, targets=step.targets), _chain_hint(step)
         )
         selected, cursor = select_history_value(
@@ -564,10 +571,10 @@ class Replayer:
         )
         return selected, cursor
 
-    def _next_choice(self, step: Step, editor: Editor) -> tuple[Step, int]:
+    async def _next_choice(self, step: Step, editor: Editor) -> tuple[Step, int]:
         boolean = step.before_value in {"true", "false"} and step.value in {"true", "false"}
         state_targets = step.targets if boolean else editor.targets
-        current = self._read_editor_value(
+        current = await self._read_editor_value(
             replace(editor, targets=state_targets), _chain_hint(step)
         )
         selected, cursor = select_history_value(
@@ -594,7 +601,7 @@ class Replayer:
         targets = tuple(preferred + [target for target in original if target not in preferred])
         return replace(step, targets=targets, value=selected), cursor
 
-    def _execute_type(
+    async def _execute_type(
         self,
         step: Step,
         target: Target,
@@ -604,7 +611,7 @@ class Replayer:
     ) -> None:
         editor = self._editors.get(step.editor) if step.editor is not None else None
         if editor is None:
-            _dispatch_type(
+            await _dispatch_type(
                 self._navigation.enter_text,
                 target,
                 value,
@@ -615,7 +622,7 @@ class Replayer:
                 hint,
             )
             return
-        cursor = _dispatch_type(
+        cursor = await _dispatch_type(
             self._navigation.enter_text,
             target,
             value,
@@ -628,11 +635,11 @@ class Replayer:
         if cursor is not None:
             self._editor_cursors[editor.id] = cursor
 
-    def _execute_targeted(
+    async def _execute_targeted(
         self,
         step: Step,
         number: int,
-        perform: Callable[[Target, str | None], None],
+        perform: Callable[[Target, str | None], Awaitable[None]],
         *,
         hint_override: str | None = None,
     ) -> None:
@@ -700,10 +707,10 @@ class Replayer:
             )
             if exact is not None:
                 targets = (exact, *(target for target in targets if target != exact))
-        if _is_toast_click(step) and not self._navigation.targets_present(targets):
+        if _is_toast_click(step) and not await self._navigation.targets_present(targets):
             _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск без зонда")
             return
-        self._materialize_probe(step, number, targets)
+        await self._materialize_probe(step, number, targets)
         hint = _chain_hint(step) if hint_override is None else hint_override
         document = _document_note(self._navigation)
         _resolve_debug_log(
@@ -716,7 +723,7 @@ class Replayer:
         semantic_missed = False
         for target in targets:
             try:
-                perform(target, hint)
+                await perform(target, hint)
                 if semantic_missed and target.kind is TargetKind.CSS:
                     # Правка 2026-12-11: css-кандидат (позиция) исполняется
                     # вместо провалившейся семантической цели (имя) — метка
@@ -742,7 +749,7 @@ class Replayer:
                 if state:
                     failure_states.append(f"{target.kind.value}={target.value!r}: {state}")
         if tried:
-            diagnostics = _exhaustion_diagnostics(self._navigation, targets)
+            diagnostics = await _exhaustion_diagnostics(self._navigation, targets)
             if failure_states:
                 diagnostics += "; состояния целей: " + "; ".join(failure_states)
             _resolve_debug_log(f"шаг {number}: цели исчерпаны{diagnostics}")
@@ -753,7 +760,7 @@ class Replayer:
             )
         raise RunAborted(f"шаг {number} ({step.type.value}): цель не найдена (кандидаты не заданы)")
 
-    def _materialize_probe(
+    async def _materialize_probe(
         self, step: Step, number: int, targets: Sequence[Target] | None = None
     ) -> None:
         """Пред-проверка и зонд материализации перед перебором (follow-up V-1).
@@ -791,17 +798,20 @@ class Replayer:
         ]
         if not gate_targets:
             gate_targets = probe_targets  # только позиционные цели — гвард прежний
-        if self._navigation.targets_present(gate_targets):
+        if await self._navigation.targets_present(gate_targets):
             return  # цели уже в DOM — прокрутка не запускается вовсе
         # Выход зонда — по ЛЮБОЙ цели шага (frozen V-1): семантический кандидат
         # (test-id/label), присутствовавший с самого начала или появившийся при
         # прокрутке, завершает зонд немедленно; штатный перебор исполнит его первым.
-        self._navigation.probe_materialize(targets, self._materialize_probe_max_ms)
+        await self._navigation.probe_materialize(targets, self._materialize_probe_max_ms)
         self._materialize_probe_steps.append(number)
 
 
-def _dispatch_candidate(
-    call: Callable[..., object], target: Target, *args: object, hint: str | None
+async def _dispatch_candidate(
+    call: Callable[..., Awaitable[object]],
+    target: Target,
+    *args: object,
+    hint: str | None,
 ) -> None:
     """Вызов элементной операции гейта для одного кандидата перебора (follow-up
     V-3): вычисленный структурный якорь передаётся ключевым словом hint; без
@@ -809,13 +819,13 @@ def _dispatch_candidate(
     (пины перебора 2.8–2.17 без правок) принимают вызовы как прежде."""
 
     if hint is None:
-        call(target, *args)
+        await call(target, *args)
     else:
-        call(target, *args, hint=hint)
+        await call(target, *args, hint=hint)
 
 
-def _dispatch_choice(
-    call: Callable[..., object],
+async def _dispatch_choice(
+    call: Callable[..., Awaitable[object]],
     target: Target,
     timeout_ms: int,
     *,
@@ -830,32 +840,35 @@ def _dispatch_choice(
         # гейта старых пинов (клик из двух аргументов) живы; ожидания передаются
         # только непустые.
         if expect_texts and hint is None:
-            call(target, timeout_ms, expect_texts=expect_texts)
+            await call(target, timeout_ms, expect_texts=expect_texts)
             return
         if expect_texts:
-            call(target, timeout_ms, hint=hint, expect_texts=expect_texts)
+            await call(target, timeout_ms, hint=hint, expect_texts=expect_texts)
             return
-        _dispatch_candidate(call, target, timeout_ms, hint=hint)
+        await _dispatch_candidate(call, target, timeout_ms, hint=hint)
         return
     if expect_texts:
         # Семантическая сверка структурного победителя (регрессия меню ДЗО
         # 2026-12-03): text-значения шага передаются гейту только когда есть;
         # подмены гейта прежней сигнатуры без текстов не затронуты.
-        call(target, timeout_ms, hint=hint, choice=True, expect_texts=expect_texts)
+        await call(target, timeout_ms, hint=hint, choice=True, expect_texts=expect_texts)
         return
-    call(target, timeout_ms, hint=hint, choice=True)
+    await call(target, timeout_ms, hint=hint, choice=True)
 
 
-def _dispatch_read(
-    call: Callable[..., object], target: Target, timeout_ms: int, hint: str | None
+async def _dispatch_read(
+    call: Callable[..., Awaitable[object]],
+    target: Target,
+    timeout_ms: int,
+    hint: str | None,
 ) -> object:
     if hint is None:
-        return call(target, timeout_ms)
-    return call(target, timeout_ms, hint=hint)
+        return await call(target, timeout_ms)
+    return await call(target, timeout_ms, hint=hint)
 
 
-def _dispatch_type(
-    call: Callable[..., int | None],
+async def _dispatch_type(
+    call: Callable[..., Awaitable[int | None]],
     target: Target,
     value: str,
     timeout_ms: int,
@@ -865,7 +878,7 @@ def _dispatch_type(
     hint: str | None,
 ) -> int | None:
     if editor_history is not None:
-        return call(
+        return await call(
             target,
             value,
             timeout_ms,
@@ -874,9 +887,9 @@ def _dispatch_type(
             hint=hint,
         )
     if before_value is None:
-        _dispatch_candidate(call, target, value, timeout_ms, hint=hint)
+        await _dispatch_candidate(call, target, value, timeout_ms, hint=hint)
         return None
-    return call(target, value, timeout_ms, before_value=before_value, hint=hint)
+    return await call(target, value, timeout_ms, before_value=before_value, hint=hint)
 
 
 def _text_aliases(steps: Sequence[Step]) -> dict[str, tuple[str, ...]]:
@@ -982,18 +995,20 @@ def _document_note(gateway: NavigationGateway) -> str:
     return url if isinstance(url, str) and url else ""
 
 
-def _page_state_note(gateway: NavigationGateway) -> str:
+async def _page_state_note(gateway: NavigationGateway) -> str:
     reader = getattr(gateway, "diagnose_page", None)
     if not callable(reader):
         return ""
     try:
-        state: object = reader()
+        state: object = await reader()
     except Exception:
         return ""
     return state if isinstance(state, str) and state else ""
 
 
-def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target]) -> str:
+async def _exhaustion_diagnostics(
+    gateway: NavigationGateway, targets: Sequence[Target]
+) -> str:
     """Хвост-аудит исчерпания кандидатов (follow-up V-2): мгновенная диагностика
     каждой цели гейта — счётчик совпадений и видимость без единого ожидания,
     добавленная к reason ПОСЛЕ перечня кандидатов (прецедент суффикса
@@ -1009,7 +1024,7 @@ def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target
     if not targets:
         return ""
     try:
-        verdicts = gateway.diagnose_targets(targets)
+        verdicts = await gateway.diagnose_targets(targets)
     except Exception:
         return ""  # аудит добавочный: прежний текст abort важнее вердиктов
     if len(verdicts) != len(targets):
@@ -1018,7 +1033,7 @@ def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target
         f"{target.kind.value}={target.value!r}: {verdict}"
         for target, verdict in zip(targets, verdicts, strict=True)
     )
-    page_state = _page_state_note(gateway)
+    page_state = await _page_state_note(gateway)
     document = _document_note(gateway)
     return (
         f"; диагностика: {listed}"
@@ -1027,11 +1042,11 @@ def _exhaustion_diagnostics(gateway: NavigationGateway, targets: Sequence[Target
     )
 
 
-def _measure_s(call: Callable[[], None]) -> float:
-    """Секунды работы вызова — подзамер внутри окна шага (AD-7)."""
+async def _measure_s(call: Callable[[], Awaitable[object]]) -> float:
+    """Секунды работы корутины вызова — подзамер внутри окна шага (AD-7)."""
 
     started = time.perf_counter()
-    call()
+    await call()
     return time.perf_counter() - started
 
 

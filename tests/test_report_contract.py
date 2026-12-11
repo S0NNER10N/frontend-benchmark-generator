@@ -431,24 +431,24 @@ def _scenario_raw(steps: list[dict[str, object]]) -> str:
     )
 
 
-def _run(raw: str, root: Path, *, repeat: int) -> ReportV1:
+async def _run(raw: str, root: Path, *, repeat: int) -> ReportV1:
     """Здоровый completed-прогон на фейковом гейте против локальных HTML-файлов."""
 
     (root / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (root / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
     replayer = Replayer(FakeGateway(root), f"file://{root}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=repeat, warmup=0, env_profile=ENV_PROFILE)
-    return runner.run(parse_scenario(raw))
+    return await runner.run(parse_scenario(raw))
 
 
-def test_single_observation_min_median_p95_equal(tmp_path: Path) -> None:
+async def test_single_observation_min_median_p95_equal(tmp_path: Path) -> None:
     """Шаг исполнен один раз: min = median = p95 = длительность окна шага,
     observations = 1 (матрица I/O, «одно наблюдение»)."""
 
     raw = _scenario_raw(
         [_step("navigate", value="/a.html"), _step("keypress", key="Enter")]
     )
-    report = _run(raw, tmp_path, repeat=1)
+    report = await _run(raw, tmp_path, repeat=1)
 
     assert [(agg.step_number, agg.step_type) for agg in report.step_aggregates] == [
         (1, "navigate"),
@@ -464,14 +464,14 @@ def test_single_observation_min_median_p95_equal(tmp_path: Path) -> None:
     assert second_aggregate.min_ms == second_aggregate.median_ms == second_aggregate.p95_ms
 
 
-def test_multiple_iterations_ordering_and_observations(tmp_path: Path) -> None:
+async def test_multiple_iterations_ordering_and_observations(tmp_path: Path) -> None:
     """Шаг по всем замеряемым итерациям: min ≤ median ≤ p95, observations равен
     числу исполнений шага (матрица I/O, «несколько итераций»)."""
 
     raw = _scenario_raw(
         [_step("navigate", value="/a.html"), _step("keypress", key="Enter")]
     )
-    report = _run(raw, tmp_path, repeat=3)
+    report = await _run(raw, tmp_path, repeat=3)
 
     assert len(report.iterations) == 3
     assert [(agg.step_number, agg.step_type) for agg in report.step_aggregates] == [
@@ -486,7 +486,7 @@ def test_multiple_iterations_ordering_and_observations(tmp_path: Path) -> None:
 # --------------------------------------------- отсутствие секретов (NFR-6)
 
 
-def test_serialized_report_contains_no_secrets(tmp_path: Path) -> None:
+async def test_serialized_report_contains_no_secrets(tmp_path: Path) -> None:
     """Сценарий с маской пароля и «тайным» значением: сериализованный отчёт не
     содержит ни маски, ни значений/целей/ключей сценария, ни cookie/token (R14)."""
 
@@ -506,7 +506,7 @@ def test_serialized_report_contains_no_secrets(tmp_path: Path) -> None:
             _step("keypress", key="Enter"),
         ]
     )
-    report = _run(raw, tmp_path, repeat=1)
+    report = await _run(raw, tmp_path, repeat=1)
     text = serialize_report(report)
     lowered = text.lower()
 
@@ -524,12 +524,12 @@ def test_serialized_report_contains_no_secrets(tmp_path: Path) -> None:
 # --------------------------------------- профиль окружения доезжает до JSON
 
 
-def test_env_profile_reaches_json_unchanged(tmp_path: Path) -> None:
+async def test_env_profile_reaches_json_unchanged(tmp_path: Path) -> None:
     """Снапшот окружения, переданный раннеру, попадает в JSON неизменным,
     поле в поле (AD-9; verify тикета)."""
 
     raw = _scenario_raw([_step("keypress", key="Enter")])
-    report = _run(raw, tmp_path, repeat=1)
+    report = await _run(raw, tmp_path, repeat=1)
 
     payload = json.loads(serialize_report(report))
     assert payload["env_profile"] == {

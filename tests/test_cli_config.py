@@ -331,7 +331,7 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             sessions.append(portal_url)
             captured["session_ignore_https_errors"] = ignore_https_errors
 
-        def open(self, *, viewport: object, injection_mode: object = None) -> None:
+        async def open(self, *, viewport: object, injection_mode: object = None) -> None:
             captured["opened"] = True
             captured["opened_viewport"] = viewport
 
@@ -347,15 +347,15 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             captured["events"].append("runtime_mode")
             return "headed"
 
-        def goto(self, url: str) -> None:
+        async def goto(self, url: str) -> None:
             if url in captured["fail_urls"]:
                 raise NavigationFailed(f"симуляция недоступности страницы: {url}")
             captured.setdefault("visited", []).append(url)
 
-        def wait_ready(self) -> None:
+        async def wait_ready(self) -> None:
             pass
 
-        def close(self) -> None:
+        async def close(self) -> None:
             captured["closed"] = True
 
     class SpyReplayer(Replayer):

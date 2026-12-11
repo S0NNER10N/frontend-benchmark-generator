@@ -11,12 +11,13 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
 
 import pytest
+import pytest_asyncio
 
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import Replayer
@@ -34,6 +35,11 @@ from fbg.platform.injection import (
 from fbg.platform.session import BrowserSession, SessionError
 
 from .conftest import FakePortalPage
+
+#: Chrome-тесты потребителя фикстуры browser_site помечаются точечно
+#: (``@pytest.mark.asyncio(loop_scope="module")``): module-scoped loop фикстуры
+#: требует того же scope у тестов; module-level pytestmark давал бы PytestWarning
+#: на синхронных тестах модуля.
 
 #: Механическая подмена профиля окружения: раннер обязан его получить (AD-9).
 _ENV_PROFILE = EnvProfile(
@@ -288,14 +294,14 @@ def test_injection_sources_leave_no_markers_behind() -> None:
         assert "cssPathOf" not in source
 
 
-def test_record_mount_passes_custom_css_path_limits_to_script() -> None:
+async def test_record_mount_passes_custom_css_path_limits_to_script() -> None:
     """Пределы, зафиксированные при создании инъекции (follow-up D-2(v)),
     доезжают до монтируемого скрипта record дословно."""
 
     page = FakePortalPage()
     controller = ActionInjection(css_path_max_depth=7, css_path_max_chars=90)
     controller.set_mode(InjectionMode.RECORD)
-    controller.mount(
+    await controller.mount(
         page,
         on_transition=lambda *payload: None,
         on_events=lambda *payload: None,
@@ -427,7 +433,7 @@ def test_record_source_restricts_to_top_frame() -> None:
     assert "window !== window.top" in source_for(InjectionMode.RECORD)
 
 
-def test_record_mount_registers_both_bindings_and_requires_receivers() -> None:
+async def test_record_mount_registers_both_bindings_and_requires_receivers() -> None:
     """Монтаж record регистрирует оба биндинга (события + SPA) и требует оба
     приёмника; вне record приёмник событий игнорируется."""
 
@@ -435,14 +441,14 @@ def test_record_mount_registers_both_bindings_and_requires_receivers() -> None:
     controller = ActionInjection()
     controller.set_mode(InjectionMode.RECORD)
     with pytest.raises(RuntimeError):
-        controller.mount(page)  # приёмники не переданы
+        await controller.mount(page)  # приёмники не переданы
 
     events: list[object] = []
     transitions: list[object] = []
     mounted_page = FakePortalPage()
     mounted = ActionInjection()
     mounted.set_mode(InjectionMode.RECORD)
-    mounted.mount(
+    await mounted.mount(
         mounted_page,
         on_transition=lambda *payload: transitions.append(payload),
         on_events=lambda *payload: events.append(payload),
@@ -455,9 +461,9 @@ def test_record_mount_registers_both_bindings_and_requires_receivers() -> None:
     assert transitions != []  # приёмник переходов получил факт
 
 
-def test_off_mount_ignores_events_receiver() -> None:
+async def test_off_mount_ignores_events_receiver() -> None:
     page = FakePortalPage()
-    ActionInjection().mount(page, on_events=lambda *payload: None)
+    await ActionInjection().mount(page, on_events=lambda *payload: None)
     assert page.bindings == []  # off ничего не регистрирует
     assert page.init_scripts == [source_for(InjectionMode.OFF)]
 
@@ -465,9 +471,9 @@ def test_off_mount_ignores_events_receiver() -> None:
 # --------------------------------------------------- монтаж биндинга (владелец AD-4)
 
 
-def test_off_mount_ignores_receiver() -> None:
+async def test_off_mount_ignores_receiver() -> None:
     page = FakePortalPage()
-    ActionInjection().mount(page, on_transition=lambda *payload: None)
+    await ActionInjection().mount(page, on_transition=lambda *payload: None)
     assert page.bindings == []  # off ничего не регистрирует
     assert page.init_scripts == [source_for(InjectionMode.OFF)]
 
@@ -598,7 +604,7 @@ class _SiteHandler(SimpleHTTPRequestHandler):
         pass
 
 
-def test_chrome_off_mode_installs_no_listener_or_binding(tmp_path: Path) -> None:
+async def test_chrome_off_mode_installs_no_listener_or_binding(tmp_path: Path) -> None:
     """Off до прогона (матрица I/O): слушателей нет, биндинг не регистрировался,
     синтетический клик, вызвавший pushState, счётчика не создаёт.
 
@@ -617,24 +623,24 @@ def test_chrome_off_mode_installs_no_listener_or_binding(tmp_path: Path) -> None
     session = BrowserSession(f"{origin}/spa.html", headless=True)
     try:
         try:
-            session.open()  # дефолт OFF
+            await session.open()  # дефолт OFF
         except SessionError as exc:
             pytest.skip(f"системный Chrome недоступен: {exc}")  # finally закроет сессию
         session.confirm_login()
-        assert _evaluate(session, "() => typeof window.__fbgSpaTransition") == "undefined"
-        assert _evaluate(session, "() => typeof window.__fbgObserveInstalled") == "undefined"
-        session.click(Target(TargetKind.TEXT, "Открыть раздел"), 5000)
-        assert _evaluate(session, "() => window.__fbgSpaCount ?? 0") == 0
+        assert await _evaluate(session, "() => typeof window.__fbgSpaTransition") == "undefined"
+        assert await _evaluate(session, "() => typeof window.__fbgObserveInstalled") == "undefined"
+        await session.click(Target(TargetKind.TEXT, "Открыть раздел"), 5000)
+        assert await _evaluate(session, "() => window.__fbgSpaCount ?? 0") == 0
     finally:
-        session.close()
+        await session.close()
         server.shutdown()
         server.server_close()
 
 
-@pytest.fixture(scope="module")
-def browser_site(
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def browser_site(
     tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[tuple[str, BrowserSession]]:
+) -> AsyncIterator[tuple[str, BrowserSession]]:
     """Headless системный Chrome против локального HTTP-сайта; без Chrome — skip."""
 
     root = tmp_path_factory.mktemp("browser-site")
@@ -650,7 +656,7 @@ def browser_site(
     session = BrowserSession(f"{origin}/spa.html", headless=True)
     try:
         try:
-            session.open()
+            await session.open()
         except SessionError as exc:
             # finally закроет сессию и сервер перед skip (урок ревью истории 2).
             pytest.skip(f"системный Chrome недоступен: {exc}")
@@ -658,7 +664,7 @@ def browser_site(
         session.confirm_login()
         yield origin, session
     finally:
-        session.close()
+        await session.close()
         server.shutdown()
         server.server_close()
 
@@ -680,13 +686,14 @@ def _raw(start: str, steps: list[dict[str, object]]) -> str:
     )
 
 
-def _evaluate(session: BrowserSession, expression: str) -> object:
+async def _evaluate(session: BrowserSession, expression: str) -> object:
     page = session._page  # доступ к грани страницы из теста; публичного ацессора нет
     assert page is not None
-    return page.evaluate(expression)
+    return await page.evaluate(expression)
 
 
-def test_chrome_spa_rendering_finishes_before_next_step(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_spa_rendering_finishes_before_next_step(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
     origin, session = browser_site
@@ -699,12 +706,13 @@ def test_chrome_spa_rendering_finishes_before_next_step(
     )
     scenario = parse_scenario(raw)
 
-    Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+    await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
-    assert _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
+    assert await _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
 
 
-def test_chrome_synthetic_input_runs_with_readiness_waits(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_synthetic_input_runs_with_readiness_waits(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
     origin, session = browser_site
@@ -717,12 +725,13 @@ def test_chrome_synthetic_input_runs_with_readiness_waits(
         ],
     )
 
-    Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
+    await Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
 
-    assert _evaluate(session, "() => document.getElementById('field').value") == "текст"
+    assert await _evaluate(session, "() => document.getElementById('field').value") == "текст"
 
 
-def test_chrome_popstate_rendering_finishes_before_scenario_ends(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_popstate_rendering_finishes_before_scenario_ends(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
 
@@ -736,19 +745,20 @@ def test_chrome_popstate_rendering_finishes_before_scenario_ends(
         ],
     )
 
-    Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
+    await Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
 
-    assert _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
+    assert await _evaluate(session, "() => document.getElementById('view').textContent") == "Главная"
 
 
-def test_chrome_continuous_polling_does_not_block_stable_page(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_continuous_polling_does_not_block_stable_page(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
     origin, session = browser_site
     raw = _raw("/plain.html", [_step("navigate", value="/poll.html")])
     scenario = parse_scenario(raw)
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         Replayer(session, origin, step_delay_ms=0),
         repeat=1,
         warmup=0,
@@ -756,10 +766,11 @@ def test_chrome_continuous_polling_does_not_block_stable_page(
     ).run(scenario)
 
     assert report.outcome is Outcome.COMPLETED
-    assert session.current_path() == "/poll.html"
+    assert await session.current_path() == "/poll.html"
 
 
-def test_chrome_waits_for_delayed_request_and_render_without_history(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_waits_for_delayed_request_and_render_without_history(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
     origin, session = browser_site
@@ -768,14 +779,15 @@ def test_chrome_waits_for_delayed_request_and_render_without_history(
         [_step("click", targets=[{"kind": "test-id", "value": "load"}])],
     )
 
-    result = Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
+    result = await Replayer(session, origin, step_delay_ms=0).run_iteration(parse_scenario(raw))
 
     assert result.steps[0].ready_wait_ms >= 650.0
-    assert _evaluate(session, "() => document.getElementById('result').textContent") == "rendered"
-    assert _evaluate(session, "() => document.getElementById('result').style.width") == "240px"
+    assert await _evaluate(session, "() => document.getElementById('result').textContent") == "rendered"
+    assert await _evaluate(session, "() => document.getElementById('result').style.width") == "240px"
 
 
-def test_chrome_text_matches_counts_visible_elements_only(
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chrome_text_matches_counts_visible_elements_only(
     browser_site: tuple[str, BrowserSession],
 ) -> None:
     """Счётчик textMatches в живом Chrome учитывает только видимые элементы
@@ -807,4 +819,4 @@ def test_chrome_text_matches_counts_visible_elements_only(
     )
 
     # Видимая строка + скрытый клон → уникально; прежний код дал бы 2.
-    assert _evaluate(session, expression) == "1"
+    assert await _evaluate(session, expression) == "1"

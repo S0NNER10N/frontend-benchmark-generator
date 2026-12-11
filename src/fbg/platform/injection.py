@@ -66,17 +66,18 @@ DEFAULT_CSS_PATH_MAX_CHARS: Final[int] = 2000
 
 
 class InitScriptMounter(Protocol):
-    """Приёмник инжектируемой механики; playwright.Page совместим структурно.
+    """Приёмник инжектируемой механики; playwright.async_api.Page совместим структурно.
 
     Две грани монтажа (AD-4): скрипт — addScriptToEvaluateOnNewDocument,
-    биндинг — Runtime.addBinding.
+    биндинг — Runtime.addBinding. add_init_script и expose_binding в async
+    API — корутины.
     """
 
-    def add_init_script(self, script: str) -> None:
+    async def add_init_script(self, script: str) -> None:
         """Регистрирует скрипт для каждого нового документа страницы."""
         ...
 
-    def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
+    async def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
         """Регистрирует окно-функцию ``name``, вызывающую callback в Python."""
         ...
 
@@ -809,7 +810,7 @@ class ActionInjection:
             raise RuntimeError("режим инъекции устанавливается до монтирования")
         self._mode = mode
 
-    def mount(
+    async def mount(
         self,
         mounter: InitScriptMounter,
         on_transition: Callable[..., None] | None = None,
@@ -827,9 +828,9 @@ class ActionInjection:
                 raise RuntimeError(
                     "режим record требует приёмников событий и переходов (биндинги)"
                 )
-            mounter.expose_binding(RECORD_BINDING_NAME, on_events)
-            mounter.expose_binding(SPA_BINDING_NAME, on_transition)
-        mounter.add_init_script(
+            await mounter.expose_binding(RECORD_BINDING_NAME, on_events)
+            await mounter.expose_binding(SPA_BINDING_NAME, on_transition)
+        await mounter.add_init_script(
             source_for(
                 self._mode,
                 css_path_max_depth=self._css_path_max_depth,

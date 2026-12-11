@@ -5,7 +5,12 @@
 TOML сильнее дефолтов — единый мердж в _run. cli не устанавливает обработчики
 прерываний ни на время прогона, ни на время записи — единственный обработчик
 в core.benchmark (AD-8); Ctrl+C в цикле записи ловится как исключение
-KeyboardInterrupt, SIGINT-обработчики не ставятся. Предстартовые проверки
+KeyboardInterrupt, SIGINT-обработчики не ставятся. Команды run и record
+исполняются в собственном «голом» цикле событий (_run_cli_command):
+asyncio.run не используется, так как он ставит собственный обработчик SIGINT;
+Ctrl+C, пришедший во время await-ожидания корутины, доставляется обратно
+в корутину — ловцы прерываний в core работают как прежде (частичный отчёт /
+сообщение записи). Предстартовые проверки
 (конфиг, сценарий, проба доступности портала) завершаются до открытия браузера;
 --verbose включает журнал диагностики итераций и шагов в stderr — один
 экземпляр VerboseJournal получают и реплейер, и раннер; без --verbose
@@ -22,19 +27,19 @@ offline-рендер сохранённого JSON в HTML: конфигурац
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.metadata
 import platform
-import queue
 import ssl
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from fbg.cli.config import ConfigError, load_config
 from fbg.cli.journal import VerboseJournal
@@ -321,7 +326,7 @@ def _pretty_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run(args: argparse.Namespace) -> int:
+async def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     scenario = parse_scenario(args.scenario.read_bytes())
     # Предстартовая проверка портала: недоступность видна до окна с кодом 2.
@@ -343,7 +348,7 @@ def _run(args: argparse.Namespace) -> int:
         config.portal_url, ignore_https_errors=config.ignore_https_errors
     )
     try:
-        session.open(viewport=scenario.viewport)
+        await session.open(viewport=scenario.viewport)
         _await_login_confirmation()
         session.confirm_login()
         # Снапшот окружения — один на прогон, сразу после подтверждения входа;
@@ -382,7 +387,7 @@ def _run(args: argparse.Namespace) -> int:
             env_profile=env_profile,
             observer=observer,
         )
-        report = runner.run(scenario)
+        report = await runner.run(scenario)
         write_report(report, report_path)
         print(render_stdout(report))
         # Наблюдаемость best-effort пропусков наведений (follow-up D-2(vii)):
@@ -398,12 +403,17 @@ def _run(args: argparse.Namespace) -> int:
         print(f"Отчёт: {report_path}")
         return 0 if report.outcome is Outcome.COMPLETED else 1
     finally:
-        session.close()
+        await session.close()
         close_diag_log()
 
 
 def _await_login_confirmation() -> None:
-    """Ждёт ручного входа; закрытый stdin или Ctrl+C до старта прогона — отказ сессии (AD-3)."""
+    """Ждёт ручного входа; закрытый stdin или Ctrl+C до старта прогона — отказ сессии (AD-3).
+
+    Вызывается из корутины команды на потоке цикла событий: блокирующий input()
+    замораживает цикл на время ожидания входа — так же, как синхронная версия
+    блокировала весь процесс; Ctrl+C приходит сюда же и ловится ниже.
+    """
 
     try:
         input(_LOGIN_PROMPT)
@@ -413,7 +423,7 @@ def _await_login_confirmation() -> None:
         raise SessionError("прервано до начала прогона") from exc
 
 
-def _record(args: argparse.Namespace) -> int:
+async def _record(args: argparse.Namespace) -> int:
     """Команда record: сквозной цикл записи пули (epic-recorder).
 
     load_config → проба портала (недоступность — код 2 до открытия окна, как в
@@ -434,7 +444,7 @@ def _record(args: argparse.Namespace) -> int:
         config.portal_url, ignore_https_errors=config.ignore_https_errors
     )
     try:
-        session.open(
+        await session.open(
             viewport=viewport,
             injection_mode=InjectionMode.RECORD,
             css_path_max_depth=config.css_path_max_depth,
@@ -442,9 +452,9 @@ def _record(args: argparse.Namespace) -> int:
         )
         _await_login_confirmation()
         session.confirm_login()
-        return _record_loop(session, args.output, viewport)
+        return await _record_loop(session, args.output, viewport)
     finally:
-        session.close()
+        await session.close()
 
 
 def _fact_histogram(facts: Sequence[Mapping[str, object]]) -> str:
@@ -465,33 +475,47 @@ def _fact_histogram(facts: Sequence[Mapping[str, object]]) -> str:
     return ", ".join(f"{name} {counts[name]}" for name in sorted(counts))
 
 
-def _read_record_commands(commands: queue.Queue[str | KeyboardInterrupt | None]) -> None:
+def _read_record_commands(
+    commands: asyncio.Queue[str | KeyboardInterrupt | None],
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    """Чтение stdin команд записи потоком-демоном: строки доставляются в очередь
+    цикла событий через call_soon_threadsafe; Ctrl+C, пришедший в input() этого
+    потока, передаётся в цикл как команда-исключение (прежняя механика)."""
+
+    def _enqueue(item: str | KeyboardInterrupt | None) -> None:
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(commands.put_nowait, item)
+        except RuntimeError:  # цикл закрыт на завершении — поток отработает вхолостую
+            pass
+
     try:
         while True:
             try:
-                commands.put(input())
+                _enqueue(input())
             except EOFError:
                 break
             except KeyboardInterrupt as exc:
-                commands.put(exc)
+                _enqueue(exc)
                 break
     finally:
-        commands.put(None)
+        _enqueue(None)
 
 
-def _capture_ready_facts(
+async def _capture_ready_facts(
     session: BrowserSession, facts: list[dict[str, object]]
 ) -> None:
-    captured = session.consume_record_facts()
+    captured = await session.consume_record_facts()
     if not captured:
         return
     facts.extend(captured)
     if any(fact.get("type") in _READY_TRIGGER_FACTS for fact in captured):
-        session.wait_ready()
-        facts.append({"type": FACT_READY, "t": session.record_timestamp()})
+        await session.wait_ready()
+        facts.append({"type": FACT_READY, "t": await session.record_timestamp()})
 
 
-def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> int:
+async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> int:
     """Строчный цикл start/stop/save/quit (матрица I/O истории).
 
     Шаги собирает только core.recorder; файл пишется через serialize_scenario —
@@ -503,7 +527,10 @@ def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> i
     входе открывается журнал рядом со сценарием (<сценарий>.json →
     <сценарий>.log), каждая строка цикла печати идёт tee — stdout дословно
     прежний, та же строка дописывается в журнал; журнал закрывается на всех
-    выходах.
+    выходах. Команды читает поток-демон и доставляет их в очередь цикла
+    событий; опрос очереди — с прежним интервалом _RECORD_POLL_INTERVAL_S,
+    но между опросами цикл событий свободен: playwright-события записи
+    (биндинги, диалоги, скачивания) доставляются без прерывания цикла.
     """
 
     def _echo(line: str) -> None:
@@ -527,20 +554,21 @@ def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> i
     segment_index = 0
     segment_started: float | None = None
     pending_facts: list[dict[str, object]] = []
-    commands: queue.Queue[str | KeyboardInterrupt | None] = queue.Queue()
+    commands: asyncio.Queue[str | KeyboardInterrupt | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
     threading.Thread(
         target=_read_record_commands,
-        args=(commands,),
+        args=(commands, loop),
         daemon=True,
     ).start()
     try:
         while True:
             if recording:
-                _capture_ready_facts(session, pending_facts)
+                await _capture_ready_facts(session, pending_facts)
             try:
                 raw_command = commands.get_nowait()
-            except queue.Empty:
-                time.sleep(_RECORD_POLL_INTERVAL_S)
+            except asyncio.QueueEmpty:
+                await asyncio.sleep(_RECORD_POLL_INTERVAL_S)
                 continue
             if isinstance(raw_command, KeyboardInterrupt):
                 raise raw_command
@@ -558,11 +586,11 @@ def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> i
                 if recording:
                     _echo("Запись уже идёт: повторный start проигнорирован.")
                     continue
-                session.wait_ready()
-                session.consume_record_facts()  # факты до старта в шаги не попадают
+                await session.wait_ready()
+                await session.consume_record_facts()  # факты до старта в шаги не попадают
                 pending_facts.clear()
                 if start_path is None:
-                    start_path = session.current_path()
+                    start_path = await session.current_path()
                 recording = True
                 segment_index += 1
                 segment_started = time.monotonic()
@@ -573,7 +601,7 @@ def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> i
                     _echo("Запись не активна: команда stop проигнорирована.")
                     continue
                 recording = False
-                session.wait_ready()
+                await session.wait_ready()
                 facts = tuple(pending_facts)
                 pending_facts.clear()
                 result = collect_result(facts, stream_from_open=False)
@@ -649,16 +677,54 @@ def _record_loop(session: BrowserSession, output: Path, viewport: Viewport) -> i
         close_diag_log()
 
 
+def _run_cli_command(coro: Coroutine[Any, Any, int]) -> int:
+    """Исполняет корутину команды в собственном «голом» цикле событий (AD-8).
+
+    Цикл намеренно голый: asyncio.run не используется, потому что его Runner
+    ставит собственный обработчик SIGINT через signal.signal (пины «cli не
+    устанавливает обработчиков сигналов» остаются зелёными); обработчики не
+    ставятся и здесь. Ctrl+C, пришедший во время await-ожидания корутины,
+    выходит из run_until_complete как KeyboardInterrupt — он доставляется
+    обратно в корутину исключением её ожидающего futures, и ловцы прерываний
+    внутри core (частичный отчёт прогона, сообщение цикла записи) срабатывают
+    как в синхронной версии; результат команды возвращается обычным путём.
+    Вызов из работающего цикла событий не допускается: команда заводится
+    только из синхронной точки входа main().
+    """
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        task = loop.create_task(coro)
+        try:
+            return loop.run_until_complete(task)
+        except KeyboardInterrupt:
+            if task.done():
+                raise  # корутина сама возбудила прерывание — прежнее поведение
+            waiter = getattr(task, "_fut_waiter", None)
+            if waiter is None or waiter.done():
+                raise  # доставить некуда — прерывание уходит наверх
+            waiter.set_exception(KeyboardInterrupt())
+            return loop.run_until_complete(task)
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Точка входа консольной команды ``fbg``; код возврата отражает исход."""
+    """Точка входа консольной команды ``fbg``; код возврата отражает исход.
+
+    Команды run и record исполняются в собственном цикле событий
+    (_run_cli_command); report — чистый рендер файлов, цикл не заводится.
+    """
 
     args = _build_parser().parse_args(argv)
     try:
         if args.command == "record":
-            return _record(args)
+            return _run_cli_command(_record(args))
         if args.command == "report":
             return _pretty_report(args)
-        return _run(args)
+        return _run_cli_command(_run(args))
     except ContractValidationError as exc:
         print(f"Контракт отклонён: {exc}", file=sys.stderr)
         return 2

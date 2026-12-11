@@ -60,11 +60,11 @@ def _make(
     return BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE), gateway
 
 
-def test_iteration_visits_start_then_steps_in_order(tmp_path: Path) -> None:
+async def test_iteration_visits_start_then_steps_in_order(tmp_path: Path) -> None:
     _write_site(tmp_path)
     raw = _scenario_raw()
     runner, gateway = _make(tmp_path, raw)
-    report = runner.run(parse_scenario(raw))
+    report = await runner.run(parse_scenario(raw))
     assert report.outcome is Outcome.COMPLETED
     assert [url for url, _ in gateway.visited] == [
         f"file://{tmp_path}/index.html",
@@ -75,13 +75,13 @@ def test_iteration_visits_start_then_steps_in_order(tmp_path: Path) -> None:
     assert report.wall_time_ms > 0
 
 
-def test_each_iteration_returns_to_start(tmp_path: Path) -> None:
+async def test_each_iteration_returns_to_start(tmp_path: Path) -> None:
     _write_site(tmp_path)
     gateway = FakeGateway(tmp_path)
     replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=2, warmup=0, env_profile=_ENV_PROFILE)
     raw = _scenario_raw()
-    report = runner.run(parse_scenario(raw))
+    report = await runner.run(parse_scenario(raw))
     assert report.outcome is Outcome.COMPLETED
     urls = [url for url, _ in gateway.visited]
     start = f"file://{tmp_path}/index.html"
@@ -98,12 +98,12 @@ class CurrentUrlGateway(FakeGateway):
     def current_url(self) -> str:
         return self._current_url
 
-    def goto(self, url: str) -> None:
-        super().goto(url)
+    async def goto(self, url: str) -> None:
+        await super().goto(url)
         self._current_url = url
 
 
-def test_first_iteration_reuses_exact_current_start_url(tmp_path: Path) -> None:
+async def test_first_iteration_reuses_exact_current_start_url(tmp_path: Path) -> None:
     start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
     raw = _scenario_raw(start="/main?_sfa-orgctx=Apexmed", pages=("/a", "/b"))
     gateway = CurrentUrlGateway(tmp_path, start_url)
@@ -112,7 +112,7 @@ def test_first_iteration_reuses_exact_current_start_url(tmp_path: Path) -> None:
     )
     runner = BenchmarkRunner(replayer, repeat=2, warmup=1, env_profile=_ENV_PROFILE)
 
-    report = runner.run(parse_scenario(raw))
+    report = await runner.run(parse_scenario(raw))
 
     assert report.outcome is Outcome.COMPLETED
     assert [url for url, _ in gateway.visited] == [
@@ -127,7 +127,7 @@ def test_first_iteration_reuses_exact_current_start_url(tmp_path: Path) -> None:
     ]
 
 
-def test_reused_start_waits_for_current_page_readiness(tmp_path: Path) -> None:
+async def test_reused_start_waits_for_current_page_readiness(tmp_path: Path) -> None:
     start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
     raw = json.dumps(
         {
@@ -142,12 +142,12 @@ def test_reused_start_waits_for_current_page_readiness(tmp_path: Path) -> None:
         gateway, "https://portal.example", step_delay_ms=0
     )
 
-    replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
+    await replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
 
     assert gateway.ready_waits == 2
 
 
-def test_first_iteration_reloads_when_current_url_differs(tmp_path: Path) -> None:
+async def test_first_iteration_reloads_when_current_url_differs(tmp_path: Path) -> None:
     start_url = "https://portal.example/main?_sfa-orgctx=Apexmed"
     raw = _scenario_raw(start="/main?_sfa-orgctx=Apexmed", pages=("/a",))
     gateway = CurrentUrlGateway(tmp_path, "https://portal.example/other")
@@ -155,7 +155,7 @@ def test_first_iteration_reloads_when_current_url_differs(tmp_path: Path) -> Non
         gateway, "https://portal.example", step_delay_ms=0
     )
 
-    replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
+    await replayer.run_iteration(parse_scenario(raw), reuse_current_start=True)
 
     assert [url for url, _ in gateway.visited] == [
         start_url,
@@ -163,71 +163,71 @@ def test_first_iteration_reloads_when_current_url_differs(tmp_path: Path) -> Non
     ]
 
 
-def test_absolute_navigate_passes_through(tmp_path: Path) -> None:
+async def test_absolute_navigate_passes_through(tmp_path: Path) -> None:
     _write_site(tmp_path)
     raw = _scenario_raw(pages=("http://example.com/elsewhere",))
     runner, gateway = _make(tmp_path, raw)
-    report = runner.run(parse_scenario(raw))
+    report = await runner.run(parse_scenario(raw))
     assert report.outcome is Outcome.COMPLETED
     assert ("http://example.com/elsewhere", "commit") in gateway.visited
 
 
-def test_step_failure_aborts_run_with_failed_report(tmp_path: Path) -> None:
+async def test_step_failure_aborts_run_with_failed_report(tmp_path: Path) -> None:
     _write_site(tmp_path)
     fail = frozenset({f"file://{tmp_path}/a.html"})
     raw = _scenario_raw()
     runner, gateway = _make(tmp_path, raw, fail_urls=fail)
-    report = runner.run(parse_scenario(raw))
+    report = await runner.run(parse_scenario(raw))
     assert report.outcome is Outcome.FAILED
     # Срыв на первом шаге: выполнен только возврат на start_path.
     assert [url for url, _ in gateway.visited] == [f"file://{tmp_path}/index.html"]
 
 
-def test_run_aborted_message_carries_step_number(tmp_path: Path) -> None:
+async def test_run_aborted_message_carries_step_number(tmp_path: Path) -> None:
     _write_site(tmp_path)
     gateway = FakeGateway(tmp_path)
     gateway.fail_urls = frozenset({f"file://{tmp_path}/b.html"})
     replayer = Replayer(gateway, f"file://{tmp_path}", step_delay_ms=0)
     with pytest.raises(RunAborted) as err:
-        replayer.run_iteration(parse_scenario(_scenario_raw()))
+        await replayer.run_iteration(parse_scenario(_scenario_raw()))
     assert "шаг 2" in str(err.value)
 
 
-def test_keyboard_interrupt_gives_cancelled_partial_report(tmp_path: Path) -> None:
+async def test_keyboard_interrupt_gives_cancelled_partial_report(tmp_path: Path) -> None:
     _write_site(tmp_path)
     calls = {"count": 0}
 
     class InterruptingGateway(FakeGateway):
-        def goto(self, url: str) -> None:
+        async def goto(self, url: str) -> None:
             calls["count"] += 1
             if calls["count"] == 2:
                 raise KeyboardInterrupt
-            super().goto(url)
+            await super().goto(url)
 
     replayer = Replayer(
         InterruptingGateway(tmp_path), f"file://{tmp_path}", step_delay_ms=0
     )
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
-    report = runner.run(parse_scenario(_scenario_raw()))
+    report = await runner.run(parse_scenario(_scenario_raw()))
     assert report.outcome is Outcome.CANCELLED
 
 
-def test_session_gate_error_propagates_out_of_runner(tmp_path: Path) -> None:
+async def test_session_gate_error_propagates_out_of_runner(tmp_path: Path) -> None:
     """SessionError (гейт входа) — инфраструктурный отказ, не превращается в отчёт (AD-3)."""
 
     _write_site(tmp_path)
 
     class LockedGateway(FakeGateway):
-        def goto(self, url: str) -> None:
+        async def goto(self, url: str) -> None:
             raise SessionError("вход не подтверждён")
 
     replayer = Replayer(LockedGateway(tmp_path), f"file://{tmp_path}", step_delay_ms=0)
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
     with pytest.raises(SessionError):
-        runner.run(parse_scenario(_scenario_raw()))
+        await runner.run(parse_scenario(_scenario_raw()))
 
 
-def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -> None:
+async def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -> None:
     """Отказ page-операции посреди прогона → RunAborted «шаг N» → failed-отчёт
     с причиной в abort_reason: путь «cli печатает ошибку и уходит без отчёта»
     закрыт (R8, закрытие deferred истории 3)."""
@@ -235,7 +235,7 @@ def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -
     _write_site(tmp_path)
 
     class FailingScrollGateway(FakeGateway):
-        def scroll_to(self, x: int, y: int) -> None:
+        async def scroll_to(self, x: int, y: int) -> None:
             raise ActionFailed(f"прокрутка к ({x}, {y}) не удалась: имитация отказа страницы")
 
     raw = json.dumps(
@@ -256,7 +256,7 @@ def test_action_failed_mid_run_gives_failed_report_with_reason(tmp_path: Path) -
     )
     runner = BenchmarkRunner(replayer, repeat=1, warmup=0, env_profile=_ENV_PROFILE)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert runner.abort_reason is not None

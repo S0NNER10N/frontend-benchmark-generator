@@ -5,7 +5,7 @@
 harness_overhead; инвариант суммы структурный. Задержка между шагами потребляет
 бюджет: k−1 снов по step_delay_ms/1000 между шагами — ни до первого, ни после
 последнего, ни между итерациями; бюджет 0 — снов нет (счётчик на monkeypatch
-replayer.time.sleep). События наблюдателя — возвращённая анатомия (FR-19).
+replayer.asyncio.sleep). События наблюдателя — возвращённая анатомия (FR-19).
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def _assert_step_invariant(step: StepTiming) -> None:
 # ------------------------------------------------- атрибуция на задержках фейка
 
 
-def test_navigate_absorbs_loading_into_ready_wait(tmp_path: Path) -> None:
+async def test_navigate_absorbs_loading_into_ready_wait(tmp_path: Path) -> None:
     """navigate: goto с искусственной загрузкой — ready_wait, action_dispatch = 0.0."""
 
     _site(tmp_path)
@@ -102,7 +102,7 @@ def test_navigate_absorbs_loading_into_ready_wait(tmp_path: Path) -> None:
     gateway.goto_delay_s = 0.05
     scenario = parse_scenario(_raw([_step("navigate", value="/a.html")]))
 
-    result = _replayer(gateway, tmp_path).run_iteration(scenario)
+    result = await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     assert len(result.steps) == 1
     step = result.steps[0]
@@ -116,7 +116,7 @@ def test_navigate_absorbs_loading_into_ready_wait(tmp_path: Path) -> None:
     assert result.return_start_ms >= 45.0
 
 
-def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
+async def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
     """click/keypress с задержкой гейта: action_dispatch поглощает вызов,
     readiness без искусственной задержки остаётся пренебрежимо малым."""
 
@@ -127,7 +127,7 @@ def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
         _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}]), _step("keypress", key="Enter")])
     )
 
-    result = _replayer(gateway, tmp_path).run_iteration(scenario)
+    result = await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     click, key = result.steps
     assert click.ready_wait_ms < 1.0
@@ -139,7 +139,7 @@ def test_action_gate_call_absorbed_into_action_dispatch(tmp_path: Path) -> None:
         _assert_step_invariant(step)
 
 
-def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
+async def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
     """Перебор кандидатов остаётся в action_dispatch (правило среза AD-7):
     каждая попытка спит 30 мс, две попытки дают ≈ 60 мс dispatch без задержки ready."""
 
@@ -161,7 +161,7 @@ def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
         )
     )
 
-    result = _replayer(gateway, tmp_path).run_iteration(scenario)
+    result = await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     step = result.steps[0]
     assert step.action_dispatch_ms >= 55.0
@@ -169,13 +169,13 @@ def test_candidate_retry_counts_into_action_dispatch(tmp_path: Path) -> None:
     _assert_step_invariant(step)
 
 
-def test_readiness_after_action_lands_in_ready_wait(tmp_path: Path) -> None:
+async def test_readiness_after_action_lands_in_ready_wait(tmp_path: Path) -> None:
     _site(tmp_path)
     gateway = FakeGateway(tmp_path)
     gateway.ready_delay_s = 0.03
     scenario = parse_scenario(_raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])]))
 
-    result = _replayer(gateway, tmp_path).run_iteration(scenario)
+    result = await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     step = result.steps[0]
     assert step.ready_wait_ms >= 25.0  # readiness поглощён ready_wait
@@ -186,7 +186,7 @@ def test_readiness_after_action_lands_in_ready_wait(tmp_path: Path) -> None:
     assert gateway.ready_waits == 1
 
 
-def test_structural_invariant_across_all_step_types(tmp_path: Path) -> None:
+async def test_structural_invariant_across_all_step_types(tmp_path: Path) -> None:
     """На шагах всех типов: инвариант суммы, суммы анатомии итерации по свойствам."""
 
     _site(tmp_path)
@@ -207,7 +207,7 @@ def test_structural_invariant_across_all_step_types(tmp_path: Path) -> None:
         )
     )
 
-    result = _replayer(FakeGateway(tmp_path), tmp_path).run_iteration(scenario)
+    result = await _replayer(FakeGateway(tmp_path), tmp_path).run_iteration(scenario)
 
     assert [s.step_number for s in result.steps] == list(range(1, 8))
     for step in result.steps:
@@ -223,60 +223,60 @@ def test_structural_invariant_across_all_step_types(tmp_path: Path) -> None:
 # ------------------------------------------------------- бюджет задержки шагов
 
 
-def test_step_delay_budget_sleeps_between_steps_only(
+async def test_step_delay_budget_sleeps_between_steps_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Бюджет 50 мс, k шагов → k−1 снов по 0.05 c между шагами."""
 
     calls: list[float] = []
 
-    def counting_sleep(seconds: float) -> None:
+    async def counting_sleep(seconds: float) -> None:
         calls.append(seconds)
 
-    monkeypatch.setattr("fbg.core.replayer.replayer.time.sleep", counting_sleep)
+    monkeypatch.setattr("fbg.core.replayer.replayer.asyncio.sleep", counting_sleep)
     _site(tmp_path)
     scenario = parse_scenario(
         _raw([_step("keypress", key="Tab"), _step("keypress", key="Enter"), _step("keypress", key="Esc")])
     )
 
-    _replayer(FakeGateway(tmp_path), tmp_path, step_delay_ms=50).run_iteration(scenario)
+    await _replayer(FakeGateway(tmp_path), tmp_path, step_delay_ms=50).run_iteration(scenario)
 
     assert calls == [50 / 1000.0, 50 / 1000.0]
 
 
-def test_zero_budget_never_sleeps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_zero_budget_never_sleeps(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Бюджет 0 — ни одного сна (матрица I/O)."""
 
     calls: list[float] = []
 
-    def counting_sleep(seconds: float) -> None:
+    async def counting_sleep(seconds: float) -> None:
         calls.append(seconds)
 
-    monkeypatch.setattr("fbg.core.replayer.replayer.time.sleep", counting_sleep)
+    monkeypatch.setattr("fbg.core.replayer.replayer.asyncio.sleep", counting_sleep)
     _site(tmp_path)
     scenario = parse_scenario(_raw([_step("keypress", key="Tab"), _step("keypress", key="Enter")]))
 
-    _replayer(FakeGateway(tmp_path), tmp_path, step_delay_ms=0).run_iteration(scenario)
+    await _replayer(FakeGateway(tmp_path), tmp_path, step_delay_ms=0).run_iteration(scenario)
 
     assert calls == []
 
 
-def test_delay_not_between_iterations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_delay_not_between_iterations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Задержка внутри итерации между шагами; между итерациями снов нет: две
     итерации двухшагового сценария — ровно два сна (по одному на итерацию)."""
 
     calls: list[float] = []
 
-    def counting_sleep(seconds: float) -> None:
+    async def counting_sleep(seconds: float) -> None:
         calls.append(seconds)
 
-    monkeypatch.setattr("fbg.core.replayer.replayer.time.sleep", counting_sleep)
+    monkeypatch.setattr("fbg.core.replayer.replayer.asyncio.sleep", counting_sleep)
     _site(tmp_path)
     scenario = parse_scenario(_raw([_step("keypress", key="Tab"), _step("keypress", key="Enter")]))
     replayer = _replayer(FakeGateway(tmp_path), tmp_path, step_delay_ms=50)
 
-    replayer.run_iteration(scenario)
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
 
     assert calls == [50 / 1000.0, 50 / 1000.0]
 
@@ -284,7 +284,7 @@ def test_delay_not_between_iterations(monkeypatch: pytest.MonkeyPatch, tmp_path:
 # ------------------------------------------------------------------ наблюдатель
 
 
-def test_observer_events_equal_returned_anatomy(tmp_path: Path) -> None:
+async def test_observer_events_equal_returned_anatomy(tmp_path: Path) -> None:
     """Событие на каждый завершённый шаг в порядке исполнения; события — те же
     значения, что вернула run_iteration (FR-19)."""
 
@@ -294,7 +294,7 @@ def test_observer_events_equal_returned_anatomy(tmp_path: Path) -> None:
     )
     observer = RecordingObserver()
 
-    result = _replayer(FakeGateway(tmp_path), tmp_path, observer=observer).run_iteration(scenario)
+    result = await _replayer(FakeGateway(tmp_path), tmp_path, observer=observer).run_iteration(scenario)
 
     assert observer.events == list(result.steps)
     assert all(got is expected for got, expected in zip(observer.events, result.steps, strict=True))
