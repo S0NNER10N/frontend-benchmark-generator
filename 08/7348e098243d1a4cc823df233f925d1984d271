@@ -1,0 +1,66 @@
+tests/test_cli_config.py
+  s_9495a110242d02::t_b4490877856409 1156-1245
+  s_9495a110242d02::t_58292dff586356 46
+  s_9495a110242d02::t_3f86f5998d552c 657,660-661,666-667,674-677
+  s_9495a110242d02::t_006c8f2b383615 1123,1126-1128,1136-1139
+  s_9495a110242d02::t_3fd23b770efe17 10,14
+  s_9495a110242d02::t_93095518542c27 429-436
+  s_9495a110242d02::t_d3ffda5d2b27c1 438,440-441,446-447,452-454
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/schema-v6.md
+  s_9495a110242d02::t_6f8f4ec1133483 72-80
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/tickets.toml
+  s_9495a110242d02::t_de25fd8eca31ea 300-314
+src/fbg/cli/main.py
+  s_9495a110242d02::t_10fe27f379fc59 41
+  s_9495a110242d02::t_e93bb772e13bdf 360-363,365-369,376,383
+  s_9495a110242d02::t_aeb70d8b6e3197 11-14
+src/fbg/platform/session.py
+  s_9495a110242d02::t_d23cd49d377406 75-84
+  s_9495a110242d02::t_94c738284845ac 1330-1336
+  s_9495a110242d02::t_fc18074e17c0cc 1360,1362-1367,1369-1370,1372-1379,1389-1394
+  s_9495a110242d02::t_54442166423ecc 1361
+  s_9495a110242d02::t_82c0682cf6608a 1395
+src/fbg/core/replayer/replayer.py
+  s_9495a110242d02::t_270cac1c293b48 642-649
+  s_9495a110242d02::t_8e070f697a26aa 716,720-728,734-735
+  s_9495a110242d02::t_596e20b82db640 761-773,787-794
+  s_9495a110242d02::t_241c166a45fa35 133-135
+  s_9495a110242d02::t_fabf798ab6176c 664-668
+  s_9495a110242d02::t_7fc4d031896a77 91-94
+  s_9495a110242d02::t_dad5daa14c79ad 113-116
+tests/test_session_gate.py
+  s_9495a110242d02::t_5cf49055506bdf 1124-1154
+tests/test_replay_steps.py
+  s_9495a110242d02::t_a40311a5d0ad54 1555-1558
+  s_9495a110242d02::t_83124735b50c02 22
+  s_9495a110242d02::t_4f20cd454a8102 1709-1827
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/bug-data-context-positional-substitution.md
+  s_9495a110242d02::t_7d337272efff56 19
+  s_9495a110242d02::t_39c027415ecd7e 1-18,20-81
+src/fbg/cli/progress.py
+  s_9495a110242d02::t_f3eebf714d9e31 1-110
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/tickets.toml
+  s_9495a110242d02::t_60bcb55ab6e04f 125-129,131-135
+  s_9495a110242d02::t_480c90dd41224d 130
+README.md
+  s_9495a110242d02::t_24562f1aebd1ae 250-260
+  s_9495a110242d02::t_c6f2c88fbb034a 62-63
+  s_9495a110242d02::t_093db97a44ee9c 286
+  s_9495a110242d02::t_cb1f15cb81ed75 285,287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "087348e098243d1a4cc823df233f925d1984d271",
+  "prompts": {},
+  "sessions": {
+    "s_9495a110242d02": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "dba3c2dc-e3b2-4689-a4c9-d7b5f2adfeba",
+        "model": "Qwen4-35B"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
