@@ -1,16 +1,32 @@
-"""Общие подмены платформенной грани: страница и узкий интерфейс сессии."""
+"""Общие подмены платформенной грани: страница и узкий интерфейс сессии.
+
+Грани асинхронны (playwright.async_api): действия/чтения — корутины (включая
+add_init_script и expose_binding), симуляции событий ждут асинхронных
+обработчиков сессии; синхронными остаются locator/nth, on-подписки и
+синхронные обработчики записи (диалог-закрытие, скачивание, биндинги) —
+как в живой сессии.
+"""
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fbg.models.scenario import Target, TargetKind, ValueChange, WheelEvent
 from fbg.platform.injection import RECORD_BINDING_NAME, SPA_BINDING_NAME
 from fbg.platform.session import ActionFailed, NavigationFailed, TargetNotFound
+
+
+async def _deliver(handler: Callable[..., object], payload: object) -> None:
+    """Доставка события обработчику: асинхронные корутины ожидаются, синхронные
+    вызываются как есть (playwright.async_api принимает обе формы обработчика)."""
+
+    result = handler(payload)
+    if isinstance(result, Awaitable):
+        await result
 
 
 class FakeLocator:
@@ -48,26 +64,26 @@ class FakeLocator:
             raise RuntimeError(f"имитация отказа браузера: {self.description}")
         self._page.actions.append((operation, self._action_label, value, timeout))
 
-    def click(self, *, timeout: float) -> None:
+    async def click(self, *, timeout: float) -> None:
         self._perform("click", "", timeout)
 
-    def dblclick(self, *, timeout: float) -> None:
+    async def dblclick(self, *, timeout: float) -> None:
         self._perform("double_click", "", timeout)
 
-    def hover(self, *, timeout: float) -> None:
+    async def hover(self, *, timeout: float) -> None:
         self._perform("hover", "", timeout)
 
-    def fill(self, value: str, *, timeout: float) -> None:
+    async def fill(self, value: str, *, timeout: float) -> None:
         self._perform("fill", value, timeout)
         self._page.field_values[self.description] = value
 
-    def select_option(self, value: str, *, timeout: float) -> None:
+    async def select_option(self, value: str, *, timeout: float) -> None:
         self._perform("select_option", value, timeout)
 
     def locator(self, selector: str) -> FakeLocator:
         return FakeLocator(self._page, f"{self.description} {selector}")
 
-    def count(self) -> int:
+    async def count(self) -> int:
         """Число совпадений локатора без ожидания (грань playwright Locator):
         описания из ``absent_descriptions`` отсутствуют в DOM, записи из
         ``multi_counts`` (механика дизамбигуации/диагностики, follow-up V-2)
@@ -86,7 +102,7 @@ class FakeLocator:
 
         return FakeLocator(self._page, self.description, index)
 
-    def is_visible(self) -> bool:
+    async def is_visible(self) -> bool:
         """Видимость без ожидания (грань playwright Locator): флаги из
         ``match_visibility`` по индексу ограничения; без записи — все
         совпадения видимы (механика follow-up V-2)."""
@@ -100,7 +116,7 @@ class FakeLocator:
             return False
         return flags[self._index]
 
-    def chain(self) -> list[str] | None:
+    async def chain(self) -> list[str] | None:
         """Родословная клона без ожидания (грань follow-up V-3): цепь сегментов
         снизу вверх по индексу ограничения из маркера ``match_chains``;
         исходная грань (без индекса), клоны за пределами маркера и шаги без
@@ -113,7 +129,7 @@ class FakeLocator:
             return None
         return list(chains[self._index])
 
-    def evaluate(
+    async def evaluate(
         self, script: str, arg: object = None, *, timeout: float | None = None
     ) -> object:
         """Живая грань Playwright умеет evaluate; подмена отвечает маркером
@@ -147,13 +163,13 @@ class FakeKeyboard:
     def __init__(self, page: FakePortalPage) -> None:
         self._page = page
 
-    def press(self, key: str) -> None:
+    async def press(self, key: str) -> None:
         self._page.keys_pressed.append(key)
 
-    def down(self, key: str) -> None:
+    async def down(self, key: str) -> None:
         self._page.key_events.append(("down", key))
 
-    def up(self, key: str) -> None:
+    async def up(self, key: str) -> None:
         self._page.key_events.append(("up", key))
 
 
@@ -163,16 +179,16 @@ class FakeMouse:
     def __init__(self, page: FakePortalPage) -> None:
         self._page = page
 
-    def move(self, x: float, y: float) -> None:
+    async def move(self, x: float, y: float) -> None:
         self._page.mouse_events.append(("move", x, y))
 
-    def wheel(self, delta_x: float, delta_y: float) -> None:
+    async def wheel(self, delta_x: float, delta_y: float) -> None:
         self._page.mouse_events.append(("wheel", delta_x, delta_y))
 
-    def down(self) -> None:
+    async def down(self) -> None:
         self._page.mouse_events.append(("down", 0.0, 0.0))
 
-    def up(self) -> None:
+    async def up(self) -> None:
         self._page.mouse_events.append(("up", 0.0, 0.0))
 
 
@@ -185,10 +201,10 @@ class FakeDialog:
         self.dismiss_calls = 0
         self.accept_calls: list[str | None] = []
 
-    def dismiss(self) -> None:
+    async def dismiss(self) -> None:
         self.dismiss_calls += 1
 
-    def accept(self, prompt_text: str | None = None) -> None:
+    async def accept(self, prompt_text: str | None = None) -> None:
         self.accept_calls.append(prompt_text)
 
 
@@ -202,7 +218,7 @@ class FakePopupPage:
     def __init__(self) -> None:
         self.closed = False
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed = True
 
 
@@ -213,10 +229,10 @@ class FakeCdpSession:
         self.event_handlers: dict[str, list[Callable[..., object]]] = {}
         self.commands: list[str] = []
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
+    def on(self, event: str, f: Callable[..., object]) -> None:
         self.event_handlers.setdefault(event, []).append(f)
 
-    def send(self, method: str, params: dict[str, object] | None = None) -> object:
+    async def send(self, method: str, params: dict[str, object] | None = None) -> object:
         self.commands.append(method)
         return None
 
@@ -234,10 +250,10 @@ class FakePortalContext:
         self.event_handlers: dict[str, list[Callable[..., object]]] = {}
         self.cdp = FakeCdpSession()
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
+    def on(self, event: str, f: Callable[..., object]) -> None:
         self.event_handlers.setdefault(event, []).append(f)
 
-    def new_cdp_session(self, page: object) -> FakeCdpSession:
+    async def new_cdp_session(self, page: object) -> FakeCdpSession:
         return self.cdp
 
 
@@ -311,37 +327,38 @@ class FakePortalPage:
         #: («описание» или «описание[i]»), как у face.nth(i).evaluate.
         self.face_texts: dict[str, str] = {}
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed = True
 
-    def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+    async def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
         if url in self.fail_urls:
             raise RuntimeError(f"имитация сбоя загрузки страницы: {url}")
         self.visited.append((url, wait_until))
         self.goto_timeouts.append(timeout)
         return None
 
-    def add_init_script(self, script: str) -> None:
+    async def add_init_script(self, script: str) -> None:
         self.init_scripts.append(script)
 
-    def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
+    async def expose_binding(self, name: str, callback: Callable[..., None]) -> None:
         self.bindings.append(name)
         self.binding_callbacks[name] = callback
 
-    def on(self, event: str, f: Callable[..., None]) -> None:
+    def on(self, event: str, f: Callable[..., object]) -> None:
         """Подписка на событие страницы: имя копится, обработчик сохраняется."""
 
         self.event_handlers.setdefault(event, []).append(f)
 
-    def _emit_page_event(self, event: str, payload: object) -> None:
-        """Доставка события сохранённым обработчикам страницы (как emit playwright)."""
+    async def _emit_page_event(self, event: str, payload: object) -> None:
+        """Доставка события сохранённым обработчикам страницы (как emit
+        playwright): асинхронные обработчики (диалог, новая вкладка) ожидаются."""
 
         for handler in self.event_handlers.get(event, []):
-            handler(payload)
+            await _deliver(handler, payload)
 
-    def simulate_dialog(self, method: str = "alert", message: str = "не журналировать") -> FakeDialog:
+    async def simulate_dialog(self, method: str = "alert", message: str = "не журналировать") -> FakeDialog:
         dialog = FakeDialog(method, message)
-        self._emit_page_event("dialog", dialog)
+        await self._emit_page_event("dialog", dialog)
         return dialog
 
     def simulate_dialog_closed(self, result: bool, user_input: str | None = None) -> None:
@@ -350,21 +367,21 @@ class FakePortalPage:
             payload["userInput"] = user_input
         self.context.cdp.emit("Page.javascriptDialogClosed", payload)
 
-    def simulate_download(self) -> FakeDownload:
+    async def simulate_download(self) -> FakeDownload:
         """Скачивание, начатое страницей: событие download без действий."""
 
         download = FakeDownload()
-        self._emit_page_event("download", download)
+        await self._emit_page_event("download", download)
         return download
 
-    def simulate_context_page(self) -> FakePopupPage:
+    async def simulate_context_page(self) -> FakePopupPage:
         """Вторая вкладка/окно, открытая в контексте (ссылкой target=_blank или
         пользователем): событие 'page' уровня контекста; возвращённый объект
         позволяет проверить немедленное закрытие."""
 
         new_page = FakePopupPage()
         for handler in self.context.event_handlers.get("page", []):
-            handler(new_page)
+            await _deliver(handler, new_page)
         return new_page
 
     def simulate_spa_transition(self) -> None:
@@ -407,7 +424,7 @@ class FakePortalPage:
     def mouse(self) -> FakeMouse:
         return FakeMouse(self)
 
-    def evaluate(self, script: str, arg: object = None) -> object:
+    async def evaluate(self, script: str, arg: object = None) -> object:
         if "window.scrollX" in script:
             return list(self.scroll_position)
         if "location.pathname + location.search" in script:
@@ -491,14 +508,14 @@ class FakeGateway:
         self.choice_values: dict[str, str] = {}
         self.read_calls: list[tuple[str, int]] = []
 
-    def _pause(self, seconds: float) -> None:
+    async def _pause(self, seconds: float) -> None:
         """Реальная пауза для управляемой атрибуции таймингов; 0 — мгновенно."""
 
         if seconds > 0:
-            time.sleep(seconds)
+            await asyncio.sleep(seconds)
 
-    def goto(self, url: str) -> None:
-        self._pause(self.goto_delay_s)
+    async def goto(self, url: str) -> None:
+        await self._pause(self.goto_delay_s)
         if url in self.fail_urls:
             raise NavigationFailed(f"нет локальной страницы: {url}")
         if url.startswith("file://"):
@@ -506,7 +523,7 @@ class FakeGateway:
             assert target.is_file(), f"реплей должен вести на существующий файл: {url}"
         self.visited.append((url, "commit"))
 
-    def click(
+    async def click(
         self,
         target: Target,
         timeout_ms: int,
@@ -515,7 +532,7 @@ class FakeGateway:
         choice: bool = False,
         expect_texts: Sequence[str] = (),
     ) -> None:
-        self._target_action("click", target, "", timeout_ms, hint)
+        await self._target_action("click", target, "", timeout_ms, hint)
         self.click_expectations.append((self._marker(target), tuple(expect_texts)))
         marker = self._marker(target)
         if target.kind in {TargetKind.TEXT, TargetKind.LABEL}:
@@ -525,15 +542,15 @@ class FakeGateway:
                 "false" if self.choice_values[marker] == "true" else "true"
             )
 
-    def double_click(
+    async def double_click(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> None:
-        self._target_action("double_click", target, "", timeout_ms, hint)
+        await self._target_action("double_click", target, "", timeout_ms, hint)
 
-    def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
-        self._target_action("hover", target, "", timeout_ms, hint)
+    async def hover(self, target: Target, timeout_ms: int, *, hint: str | None = None) -> None:
+        await self._target_action("hover", target, "", timeout_ms, hint)
 
-    def enter_text(
+    async def enter_text(
         self,
         target: Target,
         value: str,
@@ -563,34 +580,34 @@ class FakeGateway:
         else:
             selected = before_value if current == value and before_value is not None else value
         self.field_values[key] = selected
-        self._target_action("type", target, selected, timeout_ms, hint)
+        await self._target_action("type", target, selected, timeout_ms, hint)
         return next_cursor
 
-    def read_value(
+    async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
     ) -> str | None:
-        self._pause(self.action_delay_s)
+        await self._pause(self.action_delay_s)
         marker = self._marker(target)
         self.read_calls.append((marker, timeout_ms))
         if self._target_absent(marker):
             raise TargetNotFound(f"цель {marker} не найдена за {timeout_ms} мс")
         return self.choice_values.get(marker)
 
-    def select_option(
+    async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
     ) -> None:
-        self._target_action("select_option", target, value, timeout_ms, hint)
+        await self._target_action("select_option", target, value, timeout_ms, hint)
         self.choice_values[self._marker(target)] = value
 
-    def press_key(self, key: str) -> None:
-        self._pause(self.action_delay_s)
+    async def press_key(self, key: str) -> None:
+        await self._pause(self.action_delay_s)
         self.keys_pressed.append(key)
 
-    def scroll_to(self, x: int, y: int) -> None:
-        self._pause(self.action_delay_s)
+    async def scroll_to(self, x: int, y: int) -> None:
+        await self._pause(self.action_delay_s)
         self.scrolls.append((x, y))
 
-    def scroll_target_to(
+    async def scroll_target_to(
         self,
         target: Target,
         x: int,
@@ -599,13 +616,13 @@ class FakeGateway:
         *,
         hint: str | None = None,
     ) -> None:
-        self._target_action("scroll", target, f"{x},{y}", timeout_ms, hint)
+        await self._target_action("scroll", target, f"{x},{y}", timeout_ms, hint)
 
-    def wheel(self, events: Sequence[WheelEvent]) -> None:
-        self._pause(self.action_delay_s)
+    async def wheel(self, events: Sequence[WheelEvent]) -> None:
+        await self._pause(self.action_delay_s)
         self.wheels.append(tuple(events))
 
-    def targets_present(self, targets: Sequence[Target]) -> bool:
+    async def targets_present(self, targets: Sequence[Target]) -> bool:
         """Пред-проверка зонда (follow-up V-1): цель присутствует, если маркер
         не числится отсутствующим; проверки копятся для пинов."""
 
@@ -613,7 +630,7 @@ class FakeGateway:
         self.presence_checks.append(markers)
         return any(not self._target_absent(marker) for marker in markers)
 
-    def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
+    async def probe_materialize(self, targets: Sequence[Target], max_ms: int) -> bool:
         """Зонд материализации (follow-up V-1): материализуемые цели появляются
         в DOM (последующий перебор их исполняет); прочие отсутствуют как прежде.
         Вызовы записываются с переданным капом — пин прокола конфигурации."""
@@ -627,7 +644,7 @@ class FakeGateway:
                 materialized = True
         return materialized
 
-    def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
+    async def diagnose_targets(self, targets: Sequence[Target]) -> list[str]:
         """Мгновенный аудит целей (follow-up V-2): вердикт по маркеру —
         «нет в DOM» (missing либо не материализована зондом), «1 совпадение,
         не видим» (hidden_targets), «N совпадений, видимы M» (multi_counts),
@@ -650,17 +667,17 @@ class FakeGateway:
                 verdicts.append("1 совпадение, видим")
         return verdicts
 
-    def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
-        self._pause(self.action_delay_s)
+    async def drag(self, from_x: int, from_y: int, to_x: int, to_y: int) -> None:
+        await self._pause(self.action_delay_s)
         self.drags.append((from_x, from_y, to_x, to_y))
 
-    def arm_dialog(self, accept: bool, value: str | None) -> None:
-        self._pause(self.action_delay_s)
+    async def arm_dialog(self, accept: bool, value: str | None) -> None:
+        await self._pause(self.action_delay_s)
         self.dialog_arms.append((accept, value))
         self._dialog_armed = True
 
-    def consume_dialog_response(self, timeout_ms: int) -> None:
-        self._pause(self.action_delay_s)
+    async def consume_dialog_response(self, timeout_ms: int) -> None:
+        await self._pause(self.action_delay_s)
         self.dialog_consumes += 1
         self.dialog_timeouts.append(timeout_ms)
         if not self._dialog_armed:
@@ -669,13 +686,13 @@ class FakeGateway:
         if self.dialog_missing:
             raise ActionFailed("ожидаемый нативный диалог не открылся")
 
-    def wait_ready(self) -> None:
+    async def wait_ready(self) -> None:
         self.ready_waits += 1
-        self._pause(self.ready_delay_s)
+        await self._pause(self.ready_delay_s)
         if self.fail_ready:
             raise NavigationFailed("страница не загрузилась и не отрисовалась")
 
-    def _target_action(
+    async def _target_action(
         self,
         operation: str,
         target: Target,
@@ -683,7 +700,7 @@ class FakeGateway:
         timeout_ms: int,
         hint: str | None = None,
     ) -> None:
-        self._pause(self.action_delay_s)
+        await self._pause(self.action_delay_s)
         marker = self._marker(target)
         self.hint_calls.append((marker, hint))
         if self._target_absent(marker):

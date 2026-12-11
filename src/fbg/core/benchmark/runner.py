@@ -139,7 +139,7 @@ class BenchmarkRunner:
 
         return self._abort_reason
 
-    def run(self, scenario: Scenario) -> ReportV1:
+    async def run(self, scenario: Scenario) -> ReportV1:
         """Прогрев вне метрики, затем repeat замеряемых итераций; частичный
         отчёт при срыве шага или Ctrl+C (AD-8). Новый прогон начинает с чистым
         снимком опубликованных данных: причина предыдущего aborted-прогона
@@ -160,10 +160,10 @@ class BenchmarkRunner:
         started_at = datetime.now(UTC).isoformat()
         try:
             for index in range(self._warmup):
-                self._run_warmup(scenario, index)
+                await self._run_warmup(scenario, index)
             started = time.perf_counter()  # таймер главной метрики — после warmup (TF-13)
             for offset in range(self._repeat):
-                self._run_measured(scenario, self._warmup + offset)
+                await self._run_measured(scenario, self._warmup + offset)
         except RunAborted as exc:
             reason = str(exc)
             self._abort_reason = reason
@@ -180,7 +180,7 @@ class BenchmarkRunner:
             return self._build_report(Outcome.CANCELLED, started_at, started, scenario)
         return self._build_report(Outcome.COMPLETED, started_at, started, scenario)
 
-    def _run_warmup(self, scenario: Scenario, index: int) -> None:
+    async def _run_warmup(self, scenario: Scenario, index: int) -> None:
         """Одна прогревочная итерация: полное исполнение, результат отбрасывается
         (AD-7: warmup идут подряд до замеряемых и вне всех метрик). События
         наблюдателя — до снятия времени и после него; время засекается локально
@@ -189,11 +189,11 @@ class BenchmarkRunner:
 
         self._notify_iteration_start(index, warmup=True)
         started = time.perf_counter()
-        self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
+        await self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
         wall_ms = (time.perf_counter() - started) * 1000.0
         self._notify_iteration_end(index, wall_ms, warmup=True)
 
-    def _run_measured(self, scenario: Scenario, index: int) -> None:
+    async def _run_measured(self, scenario: Scenario, index: int) -> None:
         """Одна замеряемая итерация: настенное время вокруг реплея, включая
         загрузку start_path, если она выполняется; анатомия и overhead шагов
         накапливаются. События
@@ -204,7 +204,9 @@ class BenchmarkRunner:
         self._notify_iteration_start(index, warmup=False)
         started = time.perf_counter()
         try:
-            timing = self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
+            timing = await self._replayer.run_iteration(
+                scenario, reuse_current_start=index == 0
+            )
         except (RunAborted, KeyboardInterrupt):
             self._partial_wall_ms = (time.perf_counter() - started) * 1000.0
             raise

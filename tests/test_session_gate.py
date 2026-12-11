@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import time
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
-from playwright.sync_api import Browser
+from playwright.async_api import Browser
 
 from fbg.models.scenario import Target, TargetKind, Viewport, WheelEvent
 from fbg.platform.injection import (
@@ -37,19 +37,19 @@ PORTAL_URL = "http://localhost:9090"
 _BTN = Target(TargetKind.CSS, "#btn")
 
 
-def _confirmed_session(page: FakePortalPage) -> BrowserSession:
+async def _confirmed_session(page: FakePortalPage) -> BrowserSession:
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
     session.confirm_login()
     return session
 
 
-def test_gate_blocks_navigation_before_login() -> None:
+async def test_gate_blocks_navigation_before_login() -> None:
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
     with pytest.raises(SessionError):
-        session.goto("http://localhost:9090/main")
+        await session.goto("http://localhost:9090/main")
     # Браузерных действий прогона нет: сессия совершила только открытие портала.
     assert page.visited == [("http://localhost:9090", "commit")]
 
@@ -60,18 +60,18 @@ def test_confirm_login_requires_opened_state() -> None:
         session.confirm_login()
 
 
-def test_double_open_rejected() -> None:
+async def test_double_open_rejected() -> None:
     session = BrowserSession(PORTAL_URL, page=FakePortalPage())
-    session.open()
+    await session.open()
     with pytest.raises(SessionError):
-        session.open()
+        await session.open()
 
 
-def test_full_flow_allows_navigation_after_confirmation() -> None:
+async def test_full_flow_allows_navigation_after_confirmation() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     assert session.state is SessionState.LOGIN_CONFIRMED
-    session.goto("http://localhost:9090/main")
+    await session.goto("http://localhost:9090/main")
     assert page.visited == [
         ("http://localhost:9090", "commit"),
         ("http://localhost:9090/main", "commit"),
@@ -79,29 +79,29 @@ def test_full_flow_allows_navigation_after_confirmation() -> None:
     assert page.goto_timeouts == [60_000.0, 60_000.0]
 
 
-def test_portal_url_trailing_slash_normalized() -> None:
+async def test_portal_url_trailing_slash_normalized() -> None:
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL + "/", page=page)
-    session.open()
+    await session.open()
     assert page.visited[-1][0] == PORTAL_URL
 
 
-def test_open_mounts_injection_in_off_mode() -> None:
+async def test_open_mounts_injection_in_off_mode() -> None:
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
     assert page.init_scripts == [source_for(InjectionMode.OFF)]
     assert page.bindings == []  # off: биндинг не регистрируется (AD-4)
 
 
-def test_retry_after_failed_open_mounts_script_once() -> None:
+async def test_retry_after_failed_open_mounts_script_once() -> None:
     page = FakePortalPage()
     page.fail_urls = (PORTAL_URL,)
     session = BrowserSession(PORTAL_URL, page=page)
     with pytest.raises(SessionError):
-        session.open()
+        await session.open()
     page.fail_urls = ()
-    session.open()
+    await session.open()
     assert len(page.init_scripts) == 1
     assert page.bindings == []
 
@@ -113,9 +113,9 @@ def test_off_script_neither_buffers_nor_calls_binding() -> None:
     assert "buffer" not in script.lower()
 
 
-def test_set_mode_locked_after_mount() -> None:
+async def test_set_mode_locked_after_mount() -> None:
     controller = ActionInjection()
-    controller.mount(FakePortalPage())
+    await controller.mount(FakePortalPage())
     with pytest.raises(RuntimeError):
         controller.set_mode(InjectionMode.RECORD)
 
@@ -123,37 +123,37 @@ def test_set_mode_locked_after_mount() -> None:
 # ------------------------------------------------------------- запись (AD-4, пуля)
 
 
-def _confirmed_record_session(page: FakePortalPage) -> BrowserSession:
+async def _confirmed_record_session(page: FakePortalPage) -> BrowserSession:
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open(injection_mode=InjectionMode.RECORD)
+    await session.open(injection_mode=InjectionMode.RECORD)
     session.confirm_login()
     return session
 
 
-def test_open_in_record_mode_registers_both_bindings() -> None:
+async def test_open_in_record_mode_registers_both_bindings() -> None:
     """Монтаж record: биндинг событий записи и биндинг SPA-переходов, скрипт
     record — до первого документа (AD-4)."""
 
     page = FakePortalPage()
-    BrowserSession(PORTAL_URL, page=page).open(injection_mode=InjectionMode.RECORD)
+    await BrowserSession(PORTAL_URL, page=page).open(injection_mode=InjectionMode.RECORD)
     assert page.bindings == [RECORD_BINDING_NAME, SPA_BINDING_NAME]
     assert page.init_scripts == [source_for(InjectionMode.RECORD)]
 
 
-def test_record_facts_accumulate_and_drain_in_order() -> None:
+async def test_record_facts_accumulate_and_drain_in_order() -> None:
     """Поток фактов записи: события пачек и SPA-маркеры вперемешку, порядок
     прибытия сохранён; чтение обнуляет накопитель (AD-4)."""
 
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
+    session = await _confirmed_record_session(page)
     page.simulate_record_batch(
         json.dumps([{"type": "click", "epoch": 1, "text": "Раз"}])
     )
     page.simulate_spa_transition()  # факт перехода — SPA-маркер в потоке записи
     page.simulate_record_batch('[{"type": "epoch_end", "epoch": 2}]')
-    facts = session.consume_record_facts()
+    facts = await session.consume_record_facts()
     assert [fact["type"] for fact in facts] == ["click", "spa", "epoch_end"]
-    assert session.consume_record_facts() == ()
+    assert await session.consume_record_facts() == ()
 
 
 @pytest.mark.parametrize(
@@ -163,50 +163,50 @@ def test_record_facts_accumulate_and_drain_in_order() -> None:
         ("Page.evaluate: Execution context was destroyed during navigation", 5),
     ],
 )
-def test_record_barrier_retry_is_specific_bounded_and_preserves_facts(
+async def test_record_barrier_retry_is_specific_bounded_and_preserves_facts(
     monkeypatch: pytest.MonkeyPatch, message: str, expected_attempts: int
 ) -> None:
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
+    session = await _confirmed_record_session(page)
     page.simulate_record_batch('[{"type": "click"}]')
     original_evaluate = page.evaluate
     attempts = 0
     sleeps: list[float] = []
 
-    def fail_evaluate(script: str, arg: object = None) -> object:
+    async def fail_evaluate(script: str, arg: object = None) -> object:
         nonlocal attempts
         attempts += 1
         raise RuntimeError(message)
 
-    def fake_sleep(seconds: float) -> None:
+    async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
     monkeypatch.setattr(page, "evaluate", fail_evaluate)
-    monkeypatch.setattr("fbg.platform.session.time.sleep", fake_sleep)
+    monkeypatch.setattr("fbg.platform.session.asyncio.sleep", fake_sleep)
     with pytest.raises(SessionError, match="синхронизация доставки биндинга"):
-        session.consume_record_facts()
+        await session.consume_record_facts()
 
     assert attempts == expected_attempts
     assert sleeps == [0.05] * (expected_attempts - 1)
     monkeypatch.setattr(page, "evaluate", original_evaluate)
-    assert session.consume_record_facts() == ({"type": "click"},)
+    assert await session.consume_record_facts() == ({"type": "click"},)
 
 
-def test_record_facts_accumulate_only_in_record_mode() -> None:
+async def test_record_facts_accumulate_only_in_record_mode() -> None:
     """Off ничего не слушает: биндинг записи не зарегистрирован, накопитель пуст."""
 
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     page.simulate_record_batch("[]")  # биндинга нет — вызов никуда не уходит
     assert page.bindings == []
-    assert session.consume_record_facts() == ()
+    assert await session.consume_record_facts() == ()
 
 
-def test_malformed_record_batch_is_session_error() -> None:
+async def test_malformed_record_batch_is_session_error() -> None:
     """Порченая пачка — SessionError: тишина маскировала бы потерю действий."""
 
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
+    session = await _confirmed_record_session(page)
     with pytest.raises(SessionError, match="пачка"):
         page.simulate_record_batch("{not json")
     with pytest.raises(SessionError, match="массивом"):
@@ -214,160 +214,160 @@ def test_malformed_record_batch_is_session_error() -> None:
     with pytest.raises(SessionError, match="объектом"):
         page.simulate_record_batch("[42]")
     # Накопитель не тронут отказавшими пачками.
-    assert session.consume_record_facts() == ()
+    assert await session.consume_record_facts() == ()
 
 
-def test_record_operations_blocked_before_login() -> None:
+async def test_record_operations_blocked_before_login() -> None:
     """Операции записи — за тем же гейтом входа, что и операции прогона (AD-3)."""
 
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open(injection_mode=InjectionMode.RECORD)
+    await session.open(injection_mode=InjectionMode.RECORD)
     with pytest.raises(SessionError):
-        session.consume_record_facts()
+        await session.consume_record_facts()
     with pytest.raises(SessionError):
-        session.current_path()
+        await session.current_path()
     assert page.evaluations == []
 
 
-def test_current_path_returns_page_pathname_and_query() -> None:
+async def test_current_path_returns_page_pathname_and_query() -> None:
     """Аксессор cli сохраняет query: она может нести обязательный контекст портала."""
 
     page = FakePortalPage()
     page.location_path = "/crm/dashboard"
     page.location_search = "?_sfa-orgctx=Apexmed"
-    session = _confirmed_session(page)
-    assert session.current_path() == "/crm/dashboard?_sfa-orgctx=Apexmed"
+    session = await _confirmed_session(page)
+    assert await session.current_path() == "/crm/dashboard?_sfa-orgctx=Apexmed"
 
 
-def test_navigation_failure_wrapped_into_domain_error() -> None:
+async def test_navigation_failure_wrapped_into_domain_error() -> None:
     page = FakePortalPage()
     page.fail_urls = ("http://localhost:9090/broken",)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     with pytest.raises(NavigationFailed):
-        session.goto("http://localhost:9090/broken")
+        await session.goto("http://localhost:9090/broken")
 
 
-def test_navigation_interrupted_by_another_navigation_waits_and_retries() -> None:
+async def test_navigation_interrupted_by_another_navigation_waits_and_retries() -> None:
     class InterruptedNavigationPage(FakePortalPage):
         def __init__(self) -> None:
             super().__init__()
             self.interruptions = 0
 
-        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+        async def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
             if url.endswith("/main") and self.interruptions < 2:
                 self.interruptions += 1
                 raise RuntimeError(
                     f'Navigation to "{url}" is interrupted by another navigation '
                     'to "http://localhost:9090/session"'
                 )
-            return super().goto(url, wait_until=wait_until, timeout=timeout)
+            return await super().goto(url, wait_until=wait_until, timeout=timeout)
 
     page = InterruptedNavigationPage()
     readiness = _FakeReadiness()
     session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
-    session.open()
+    await session.open()
     session.confirm_login()
 
-    session.goto("http://localhost:9090/main")
+    await session.goto("http://localhost:9090/main")
 
     assert page.interruptions == 2
     assert page.visited[-1] == ("http://localhost:9090/main", "commit")
     assert readiness.calls == [60_000] * 4
 
 
-def test_navigation_interruption_retries_are_bounded() -> None:
+async def test_navigation_interruption_retries_are_bounded() -> None:
     class AlwaysInterruptedNavigationPage(FakePortalPage):
         def __init__(self) -> None:
             super().__init__()
             self.attempts = 0
 
-        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+        async def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
             if url.endswith("/main"):
                 self.attempts += 1
                 raise RuntimeError(
                     f'Navigation to "{url}" is interrupted by another navigation'
                 )
-            return super().goto(url, wait_until=wait_until, timeout=timeout)
+            return await super().goto(url, wait_until=wait_until, timeout=timeout)
 
     page = AlwaysInterruptedNavigationPage()
     readiness = _FakeReadiness()
     session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
-    session.open()
+    await session.open()
     session.confirm_login()
 
     with pytest.raises(NavigationFailed, match="interrupted by another navigation"):
-        session.goto("http://localhost:9090/main")
+        await session.goto("http://localhost:9090/main")
 
     assert page.attempts == 3
     assert readiness.calls == [60_000] * 3
 
 
-def test_unrelated_navigation_failure_is_not_retried() -> None:
+async def test_unrelated_navigation_failure_is_not_retried() -> None:
     class BrokenNavigationPage(FakePortalPage):
         def __init__(self) -> None:
             super().__init__()
             self.attempts = 0
 
-        def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
+        async def goto(self, url: str, *, wait_until: str, timeout: float) -> object:
             if url.endswith("/main"):
                 self.attempts += 1
                 raise RuntimeError("connection refused")
-            return super().goto(url, wait_until=wait_until, timeout=timeout)
+            return await super().goto(url, wait_until=wait_until, timeout=timeout)
 
     page = BrokenNavigationPage()
     readiness = _FakeReadiness()
     session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
-    session.open()
+    await session.open()
     session.confirm_login()
 
     with pytest.raises(NavigationFailed, match="connection refused"):
-        session.goto("http://localhost:9090/main")
+        await session.goto("http://localhost:9090/main")
 
     assert page.attempts == 1
     assert readiness.calls == [60_000]
 
 
-def test_close_makes_run_operations_unavailable() -> None:
-    session = _confirmed_session(FakePortalPage())
-    session.close()
+async def test_close_makes_run_operations_unavailable() -> None:
+    session = await _confirmed_session(FakePortalPage())
+    await session.close()
     with pytest.raises(SessionError):
-        session.goto("http://localhost:9090/main")
+        await session.goto("http://localhost:9090/main")
 
 
-def test_close_is_idempotent() -> None:
-    session = _confirmed_session(FakePortalPage())
-    session.close()
-    session.close()
+async def test_close_is_idempotent() -> None:
+    session = await _confirmed_session(FakePortalPage())
+    await session.close()
+    await session.close()
 
 
-def test_action_operations_blocked_before_login() -> None:
+async def test_action_operations_blocked_before_login() -> None:
     """Все операции прогона, включая действия над элементами и наблюдение
     переходов, отклоняются гейтом (AD-3)."""
 
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
     with pytest.raises(SessionError):
-        session.click(_BTN, 5000)
+        await session.click(_BTN, 5000)
     with pytest.raises(SessionError):
-        session.hover(_BTN, 5000)
+        await session.hover(_BTN, 5000)
     with pytest.raises(SessionError):
-        session.enter_text(_BTN, "текст", 5000)
+        await session.enter_text(_BTN, "текст", 5000)
     with pytest.raises(SessionError):
-        session.select_option(_BTN, "opt", 5000)
+        await session.select_option(_BTN, "opt", 5000)
     with pytest.raises(SessionError):
-        session.press_key("Enter")
+        await session.press_key("Enter")
     with pytest.raises(SessionError):
-        session.scroll_to(0, 100)
+        await session.scroll_to(0, 100)
     with pytest.raises(SessionError):
-        session.scroll_target_to(_BTN, 100, 50, 5000)
+        await session.scroll_target_to(_BTN, 100, 50, 5000)
     with pytest.raises(SessionError):
-        session.wheel([])
+        await session.wheel([])
     with pytest.raises(SessionError):
-        session.drag(10, 20, 30, 40)
+        await session.drag(10, 20, 30, 40)
     with pytest.raises(SessionError):
-        session.wait_ready()
+        await session.wait_ready()
     # Браузерных действий прогона нет: только открытие портала.
     assert page.actions == []
     assert page.keys_pressed == []
@@ -375,11 +375,11 @@ def test_action_operations_blocked_before_login() -> None:
     assert page.evaluations == []
 
 
-def test_kind_maps_to_locator_mechanism() -> None:
+async def test_kind_maps_to_locator_mechanism() -> None:
     """Маппинг kind → механизм поиска: css→locator, text→get_by_text и т.д. (AD-2)."""
 
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     cases: list[tuple[Target, str]] = [
         (Target(TargetKind.CSS, "#btn"), "css:#btn"),
         (Target(TargetKind.TEXT, "Войти"), "text:Войти"),
@@ -388,35 +388,35 @@ def test_kind_maps_to_locator_mechanism() -> None:
         (Target(TargetKind.TEST_ID, "submit"), "test-id:submit"),
     ]
     for target, _description in cases:
-        session.click(target, 5000)
+        await session.click(target, 5000)
     assert [action[1] for action in page.actions] == [description for _, description in cases]
 
 
-def test_vuetify_field_state_classes_are_ignored_during_replay() -> None:
+async def test_vuetify_field_state_classes_are_ignored_during_replay() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     target = Target(
         TargetKind.CSS,
         "div.v-field.v-field--active.v-field--dirty.v-field--focused.v-theme--light",
     )
 
-    session.click(target, 5000)
+    await session.click(target, 5000)
 
     assert page.actions == [
         ("click", "css:div.v-field.v-theme--light", "", 5000.0)
     ]
 
 
-def test_wheel_replays_pointer_deltas_and_releases_shift() -> None:
+async def test_wheel_replays_pointer_deltas_and_releases_shift() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     events = [
         WheelEvent(x=10, y=20, delta_x=0, delta_y=80, shift=False),
         WheelEvent(x=11, y=21, delta_x=0, delta_y=-120, shift=True),
         WheelEvent(x=12, y=22, delta_x=0, delta_y=120, shift=True),
     ]
 
-    session.wheel(events)
+    await session.wheel(events)
 
     assert page.mouse_events == [
         ("move", 10.0, 20.0),
@@ -429,32 +429,32 @@ def test_wheel_replays_pointer_deltas_and_releases_shift() -> None:
     assert page.key_events == [("down", "Shift"), ("up", "Shift")]
 
 
-def test_targeted_scroll_records_element_offsets_and_timeout() -> None:
+async def test_targeted_scroll_records_element_offsets_and_timeout() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.scroll_target_to(Target(TargetKind.TEST_ID, "table"), 120, 80, 5000)
+    await session.scroll_target_to(Target(TargetKind.TEST_ID, "table"), 120, 80, 5000)
 
     assert page.actions == [("scroll", "test-id:table", "120,80", 5000.0)]
 
 
-def test_enter_text_and_select_option_record_values() -> None:
+async def test_enter_text_and_select_option_record_values() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.enter_text(Target(TargetKind.LABEL, "Пароль"), "секрет-нет", 5000)
-    session.select_option(Target(TargetKind.TEST_ID, "sel"), "opt2", 5000)
+    session = await _confirmed_session(page)
+    await session.enter_text(Target(TargetKind.LABEL, "Пароль"), "секрет-нет", 5000)
+    await session.select_option(Target(TargetKind.TEST_ID, "sel"), "opt2", 5000)
     assert page.actions == [
         ("fill", "label:Пароль", "секрет-нет", 5000.0),
         ("select_option", "test-id:sel", "opt2", 5000.0),
     ]
 
 
-def test_page_level_actions_recorded() -> None:
+async def test_page_level_actions_recorded() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.press_key("Enter")
-    session.scroll_to(0, 600)
-    session.drag(10, 20, 30, 40)
+    session = await _confirmed_session(page)
+    await session.press_key("Enter")
+    await session.scroll_to(0, 600)
+    await session.drag(10, 20, 30, 40)
     assert page.keys_pressed == ["Enter"]
     assert page.evaluations == [("([x, y]) => window.scrollTo(x, y)", [0, 600])]
     assert [(name, x, y) for name, x, y in page.mouse_events] == [
@@ -465,13 +465,13 @@ def test_page_level_actions_recorded() -> None:
     ]
 
 
-def test_drag_translates_page_coords_to_viewport() -> None:
+async def test_drag_translates_page_coords_to_viewport() -> None:
     """Схема v1 задаёт page-координаты; мышь Playwright ходит в viewport-координатах."""
 
     page = FakePortalPage()
     page.scroll_position = (100.0, 50.0)
-    session = _confirmed_session(page)
-    session.drag(300, 250, 450, 350)
+    session = await _confirmed_session(page)
+    await session.drag(300, 250, 450, 350)
     assert [(name, x, y) for name, x, y in page.mouse_events] == [
         ("move", 200.0, 200.0),
         ("down", 0.0, 0.0),
@@ -480,31 +480,31 @@ def test_drag_translates_page_coords_to_viewport() -> None:
     ]
 
 
-def test_target_timeout_maps_to_target_not_found() -> None:
+async def test_target_timeout_maps_to_target_not_found() -> None:
     """Таймаут готовности цели → TargetNotFound (ядро перебирает следующий кандидат)."""
 
     page = FakePortalPage()
     page.timeout_descriptions = frozenset({"text:нет такого"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     with pytest.raises(TargetNotFound):
-        session.click(Target(TargetKind.TEXT, "нет такого"), 5000)
+        await session.click(Target(TargetKind.TEXT, "нет такого"), 5000)
 
 
-def test_non_timeout_element_action_failure_is_action_failed() -> None:
+async def test_non_timeout_element_action_failure_is_action_failed() -> None:
     """Не-таймаутный отказ элементной операции → ActionFailed (R8): подкласс
     SessionError, не маскируется под TargetNotFound."""
 
     page_fail = FakePortalPage()
     page_fail.error_descriptions = frozenset({"label:Поле"})
-    session_fail = _confirmed_session(page_fail)
+    session_fail = await _confirmed_session(page_fail)
     with pytest.raises(ActionFailed) as err:
-        session_fail.enter_text(Target(TargetKind.LABEL, "Поле"), "текст", 5000)
+        await session_fail.enter_text(Target(TargetKind.LABEL, "Поле"), "текст", 5000)
     assert isinstance(err.value, SessionError)
     assert not isinstance(err.value, TargetNotFound)
     assert "label:Поле" in str(err.value) or "Поле" in str(err.value)
 
 
-def test_strict_mode_violation_message_maps_to_strict_ambiguity() -> None:
+async def test_strict_mode_violation_message_maps_to_strict_ambiguity() -> None:
     """Сообщение Playwright «strict mode violation» типизируется StrictAmbiguity —
     подклассом ActionFailed (точка смягчения AD-8/R8, авторизованная follow-up
     тикетом D-1/D-2): core вправе продолжить перебор кандидатов на него.
@@ -517,16 +517,16 @@ def test_strict_mode_violation_message_maps_to_strict_ambiguity() -> None:
             "strict mode violation: locator('text=Кнопка') resolved to 2 elements"
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     with pytest.raises(StrictAmbiguity) as err:
-        session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
+        await session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
     assert isinstance(err.value, ActionFailed)
     assert isinstance(err.value, SessionError)
     assert not isinstance(err.value, TargetNotFound)
     assert "Кнопка" in str(err.value)
 
 
-def test_press_key_failure_is_action_failed() -> None:
+async def test_press_key_failure_is_action_failed() -> None:
     """Отказ page-операции нажатия клавиши → ActionFailed (кандидат в срыв шага AD-8)."""
 
     class FailingKeyboardPage(FakePortalPage):
@@ -534,28 +534,28 @@ def test_press_key_failure_is_action_failed() -> None:
         def keyboard(self) -> FakeKeyboard:
             raise RuntimeError("имитация отказа клавиатуры")
 
-    session = _confirmed_session(FailingKeyboardPage())
+    session = await _confirmed_session(FailingKeyboardPage())
     with pytest.raises(ActionFailed) as err:
-        session.press_key("Enter")
+        await session.press_key("Enter")
     assert isinstance(err.value, SessionError)
     assert "Enter" in str(err.value)
 
 
-def test_scroll_to_failure_is_action_failed() -> None:
+async def test_scroll_to_failure_is_action_failed() -> None:
     """Отказ page-операции прокрутки → ActionFailed (кандидат в срыв шага AD-8)."""
 
     class FailingScrollPage(FakePortalPage):
-        def evaluate(self, script: str, arg: object = None) -> object:
+        async def evaluate(self, script: str, arg: object = None) -> object:
             if "window.scrollTo" in script:
                 raise RuntimeError("имитация отказа прокрутки")
-            return super().evaluate(script, arg)
+            return await super().evaluate(script, arg)
 
-    session = _confirmed_session(FailingScrollPage())
+    session = await _confirmed_session(FailingScrollPage())
     with pytest.raises(ActionFailed):
-        session.scroll_to(0, 600)
+        await session.scroll_to(0, 600)
 
 
-def test_drag_failure_is_action_failed() -> None:
+async def test_drag_failure_is_action_failed() -> None:
     """Отказ page-операции переноса → ActionFailed (кандидат в срыв шага AD-8)."""
 
     class FailingMousePage(FakePortalPage):
@@ -563,20 +563,20 @@ def test_drag_failure_is_action_failed() -> None:
         def mouse(self) -> FakeMouse:
             raise RuntimeError("имитация отказа мыши")
 
-    session = _confirmed_session(FailingMousePage())
+    session = await _confirmed_session(FailingMousePage())
     with pytest.raises(ActionFailed):
-        session.drag(10, 20, 30, 40)
+        await session.drag(10, 20, 30, 40)
 
 
-def test_gate_error_is_plain_session_error_not_action_failed() -> None:
+async def test_gate_error_is_plain_session_error_not_action_failed() -> None:
     """Гейт входа — инфраструктурный SessionError, не ActionFailed: разделение
     AD-3 (до подтверждения входа) и AD-8 (срыв исполнения прогона) сохранено."""
 
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
     with pytest.raises(SessionError) as err:
-        session.click(_BTN, 5000)
+        await session.click(_BTN, 5000)
     assert not isinstance(err.value, ActionFailed)
 
 
@@ -585,56 +585,56 @@ class _FakeReadiness:
         self.calls: list[int] = []
         self.fail = False
 
-    def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None:
+    async def wait(self, timeout_ms: int = PAGE_READY_TIMEOUT_MS) -> None:
         self.calls.append(timeout_ms)
         if self.fail:
             raise ReadinessFailed("page did not render")
 
 
-def test_readiness_runs_at_open_navigation_and_after_actions() -> None:
+async def test_readiness_runs_at_open_navigation_and_after_actions() -> None:
     page = FakePortalPage()
     readiness = _FakeReadiness()
     session = BrowserSession(PORTAL_URL, page=page, readiness=readiness)
 
-    session.open()
+    await session.open()
     session.confirm_login()
-    session.goto("http://localhost:9090/main")
-    session.wait_ready()
+    await session.goto("http://localhost:9090/main")
+    await session.wait_ready()
 
     assert readiness.calls == [60_000, 60_000, 60_000]
 
 
-def test_readiness_failure_is_navigation_failed() -> None:
+async def test_readiness_failure_is_navigation_failed() -> None:
     readiness = _FakeReadiness()
     session = BrowserSession(PORTAL_URL, page=FakePortalPage(), readiness=readiness)
-    session.open()
+    await session.open()
     session.confirm_login()
     readiness.fail = True
 
     with pytest.raises(NavigationFailed, match="page did not render"):
-        session.wait_ready()
+        await session.wait_ready()
 
 
-def test_open_readiness_failure_is_session_error() -> None:
+async def test_open_readiness_failure_is_session_error() -> None:
     readiness = _FakeReadiness()
     readiness.fail = True
     session = BrowserSession(PORTAL_URL, page=FakePortalPage(), readiness=readiness)
 
     with pytest.raises(SessionError, match="page did not render"):
-        session.open()
+        await session.open()
 
 
 # ----------------------------------- аксессоры профиля окружения отчёта (AD-9)
 
 
-def test_browser_version_unknown_until_real_browser_launched() -> None:
+async def test_browser_version_unknown_until_real_browser_launched() -> None:
     """Подменная страница: настоящий браузер не запускался — версия «unknown»
     и до открытия, и после подтверждения входа (аксессор cli, AD-9)."""
 
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
     assert session.browser_version() == "unknown"
-    session.open()
+    await session.open()
     session.confirm_login()
     assert session.browser_version() == "unknown"
 
@@ -651,10 +651,10 @@ def test_runtime_mode_reflects_window_mode() -> None:
 
 
 @pytest.mark.parametrize("ignore_https_errors", [False, True])
-def test_new_context_passes_https_verification_policy(ignore_https_errors: bool) -> None:
-    browser = Mock()
+async def test_new_context_passes_https_verification_policy(ignore_https_errors: bool) -> None:
+    browser = AsyncMock()
 
-    _new_context(
+    await _new_context(
         cast(Browser, browser),
         Viewport(width=800, height=600),
         ignore_https_errors=ignore_https_errors,
@@ -669,73 +669,73 @@ def test_new_context_passes_https_verification_policy(ignore_https_errors: bool)
 # -------------------------------------- диагностические события записи (OQ-3, R8)
 
 
-def test_record_mode_subscribes_diag_event_listeners() -> None:
+async def test_record_mode_subscribes_diag_event_listeners() -> None:
     """Монтаж record подписывает сессию на события страницы: нативные диалоги и
     скачивания (уровень страницы), новые страницы (уровень контекста — вкладку
     может открыть и пользователь headed-окна); вне record слушателей нет."""
 
     record_page = FakePortalPage()
-    BrowserSession(PORTAL_URL, page=record_page).open(injection_mode=InjectionMode.RECORD)
+    await BrowserSession(PORTAL_URL, page=record_page).open(injection_mode=InjectionMode.RECORD)
     assert list(record_page.event_handlers) == ["dialog", "download"]
     assert list(record_page.context.event_handlers) == ["page"]
     plain_page = FakePortalPage()
-    BrowserSession(PORTAL_URL, page=plain_page).open()
+    await BrowserSession(PORTAL_URL, page=plain_page).open()
     assert list(plain_page.event_handlers) == ["dialog"]
     assert plain_page.context.event_handlers == {}
 
 
-def test_dialog_event_waits_for_user_and_records_cdp_outcome() -> None:
+async def test_dialog_event_waits_for_user_and_records_cdp_outcome() -> None:
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
-    dialog = page.simulate_dialog("prompt", message="секретное сообщение")
+    session = await _confirmed_record_session(page)
+    dialog = await page.simulate_dialog("prompt", message="секретное сообщение")
 
-    opened = session.consume_record_facts()
+    opened = await session.consume_record_facts()
     assert dialog.dismiss_calls == 0 and dialog.accept_calls == []
     assert [fact["type"] for fact in opened] == ["dialog", "ready"]
     assert all("секретное сообщение" not in str(fact) for fact in opened)
 
     page.simulate_dialog_closed(True, "")
-    closed = session.consume_record_facts()
+    closed = await session.consume_record_facts()
     assert len(closed) == 1
     assert closed[0]["type"] == "dialog_result"
     assert closed[0]["accepted"] is True and closed[0]["value"] == ""
     assert "секретное сообщение" not in str(closed)
 
 
-def test_download_event_records_fact_without_url() -> None:
+async def test_download_event_records_fact_without_url() -> None:
     """Матрица «скачивание файла»: только строка-факт без URL (NFR-6); скачивание
     не блокируется и не отменяется — обработчик ничего, кроме факта, не делает."""
 
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
-    page.simulate_download()
-    assert session.consume_record_facts() == ({"type": "download"},)
+    session = await _confirmed_record_session(page)
+    await page.simulate_download()
+    assert await session.consume_record_facts() == ({"type": "download"},)
 
 
-def test_context_page_event_records_fact_and_closes_tab() -> None:
+async def test_context_page_event_records_fact_and_closes_tab() -> None:
     """Матрица «вторая вкладка» (ссылка target=_blank или вкладка от пользователя
     headed-окна): факт {type: tab} без URL; лишняя вкладка закрыта немедленно —
     инвариант одной живой сессии (AD-3); сценарий записи не затронут."""
 
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
-    new_page = page.simulate_context_page()
+    session = await _confirmed_record_session(page)
+    new_page = await page.simulate_context_page()
     assert new_page.closed is True
-    assert session.consume_record_facts() == ({"type": "tab"},)
+    assert await session.consume_record_facts() == ({"type": "tab"},)
 
 
-def test_diag_events_keep_stream_order_with_batches() -> None:
+async def test_diag_events_keep_stream_order_with_batches() -> None:
     """Диагностические факты append'ятся в общий поток фактов — порядок прибытия
     среди пачек биндинга и SPA-маркеров сохранён."""
 
     page = FakePortalPage()
-    session = _confirmed_record_session(page)
+    session = await _confirmed_record_session(page)
     page.simulate_record_batch(json.dumps([{"type": "click", "epoch": 1, "text": "Раз"}]))
-    page.simulate_dialog("prompt")
-    page.simulate_download()
+    await page.simulate_dialog("prompt")
+    await page.simulate_download()
     page.simulate_spa_transition()
-    page.simulate_context_page()
-    facts = session.consume_record_facts()
+    await page.simulate_context_page()
+    facts = await session.consume_record_facts()
     assert [fact.get("type") for fact in facts] == [
         "click",
         "dialog",
@@ -763,39 +763,39 @@ class _MaterializingPage(FakePortalPage):
         self.probe_rounds = 0
         self.absent_descriptions = frozenset({f"text:{text}"})
 
-    def evaluate(self, script: str, arg: object = None) -> object:
+    async def evaluate(self, script: str, arg: object = None) -> object:
         if "clientHeight" in script:  # скрипт раунда прокрутки зонда
             self.probe_rounds += 1
             if self.probe_rounds >= self._materialize_after_rounds:
                 self.absent_descriptions = frozenset()  # цель материализовалась
             return self._moved_per_round
-        return super().evaluate(script, arg)
+        return await super().evaluate(script, arg)
 
 
-def test_probe_materialize_true_when_target_appears_between_rounds() -> None:
+async def test_probe_materialize_true_when_target_appears_between_rounds() -> None:
     """Цель материализуется прокруткой контейнера: зонд исполняет раунды до
     появления цели и завершается True; пред-проверка до зонда — False, после —
     True (механика count() без ожидания)."""
 
     page = _MaterializingPage("ИИ-решения", materialize_after_rounds=3)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     targets = [Target(TargetKind.TEXT, "ИИ-решения")]
 
-    assert session.targets_present(targets) is False
-    assert session.probe_materialize(targets, 5000) is True
+    assert await session.targets_present(targets) is False
+    assert await session.probe_materialize(targets, 5000) is True
     assert page.probe_rounds == 3  # выход немедленно при появлении цели
-    assert session.targets_present(targets) is True
+    assert await session.targets_present(targets) is True
 
 
-def test_probe_materialize_false_at_deadline_when_target_never_appears() -> None:
+async def test_probe_materialize_false_at_deadline_when_target_never_appears() -> None:
     """Кап исчерпан, цель так и не появилась: зонд завершается False за
     ограниченное число раундов — дедлайн max_ms соблюдён, цикл конечен."""
 
     page = _MaterializingPage("Цель", materialize_after_rounds=10_000)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     started = time.monotonic()
-    result = session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 400)
+    result = await session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 400)
     elapsed_s = time.monotonic() - started
 
     assert result is False
@@ -803,66 +803,66 @@ def test_probe_materialize_false_at_deadline_when_target_never_appears() -> None
     assert elapsed_s < 5.0  # дедлайн — не бесконечное ожидание
 
 
-def test_probe_materialize_immediate_false_without_scrollable_containers() -> None:
+async def test_probe_materialize_immediate_false_without_scrollable_containers() -> None:
     """Прокручиваемых контейнеров нет (проход двигает ноль контейнеров): зонд
     завершается немедленно после первого прохода — дальнейшие раунды нечего
     двигать (матрица follow-up V-1)."""
 
     page = _MaterializingPage("Цель", materialize_after_rounds=1, moved_per_round=0)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    assert session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 5000) is False
+    assert await session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 5000) is False
     assert page.probe_rounds == 1
 
 
-def test_probe_materialize_zero_cap_is_inert() -> None:
+async def test_probe_materialize_zero_cap_is_inert() -> None:
     """Кап 0 — зонд инертен: ни одного раунда прокрутки, немедленный False
     (защита механики; core вообще не вызывает зонд при выключенном капе)."""
 
     page = _MaterializingPage("Цель", materialize_after_rounds=1)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    assert session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 0) is False
+    assert await session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 0) is False
     assert page.probe_rounds == 0
 
 
-def test_probe_materialize_mechanics_failure_returns_false_not_raise() -> None:
+async def test_probe_materialize_mechanics_failure_returns_false_not_raise() -> None:
     """Отказ механики зонда (evaluate недоступен) — False, не SessionError:
     зонд добавочный механизм, поведение перебора сохраняется; реальная поломка
     страницы вскроется последующим перебором кандидатов."""
 
     class BrokenProbePage(_MaterializingPage):
-        def evaluate(self, script: str, arg: object = None) -> object:
+        async def evaluate(self, script: str, arg: object = None) -> object:
             if "clientHeight" in script:
                 raise RuntimeError("имитация отказа браузера при прокрутке")
-            return super().evaluate(script, arg)
+            return await super().evaluate(script, arg)
 
     page = BrokenProbePage("Цель", materialize_after_rounds=1)
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    assert session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 5000) is False
+    assert await session.probe_materialize([Target(TargetKind.TEXT, "Цель")], 5000) is False
 
 
-def test_targets_present_checks_each_target_without_waiting() -> None:
+async def test_targets_present_checks_each_target_without_waiting() -> None:
     """Пред-проверка присутствия: отсутствие одной цели не мешает обнаружить
     присутствие другой; отказ проверки трактуется как отсутствие (best-effort)."""
 
     page = FakePortalPage()
     page.absent_descriptions = frozenset({"text:нет такого"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     targets = [
         Target(TargetKind.TEXT, "нет такого"),
         Target(TargetKind.CSS, "#btn"),
     ]
 
-    assert session.targets_present(targets) is True  # css-цель жива
-    assert session.targets_present([Target(TargetKind.TEXT, "нет такого")]) is False
+    assert await session.targets_present(targets) is True  # css-цель жива
+    assert await session.targets_present([Target(TargetKind.TEXT, "нет такого")]) is False
 
 
 # ------------------- дизамбигуация по видимости и аудит целей (follow-up V-2)
 
 
-def test_click_disambiguates_to_single_visible_clone() -> None:
+async def test_click_disambiguates_to_single_visible_clone() -> None:
     """Матрица «клоны, один видим» (follow-up V-2): локатор резолвится в два
     элемента, видим только второй — клик исполняется над видимым сразу,
     без strict-violation и без таймаута (человек кликал видимый элемент)."""
@@ -870,14 +870,14 @@ def test_click_disambiguates_to_single_visible_clone() -> None:
     page = FakePortalPage()
     page.multi_counts = {"text:Кнопка": 2}
     page.match_visibility = {"text:Кнопка": (False, True)}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
+    await session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
 
     assert page.actions == [("click", "text:Кнопка[1]", "", 5000.0)]
 
 
-def test_multiple_visible_clones_keep_strict_ambiguity() -> None:
+async def test_multiple_visible_clones_keep_strict_ambiguity() -> None:
     """Матрица «клоны, видимых >= 2» (follow-up V-2): дизамбигуация не вступает
     — прежний perform ловит strict mode violation и типизируется
     StrictAmbiguity, демотация 2.8 сохранена; ни один клон не исполняется."""
@@ -888,14 +888,14 @@ def test_multiple_visible_clones_keep_strict_ambiguity() -> None:
     page.error_messages = {
         "text:Кнопка": "strict mode violation: locator resolved to 3 elements"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
+        await session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
     assert page.actions == []
 
 
-def test_all_invisible_clones_keep_undisambiguated_path() -> None:
+async def test_all_invisible_clones_keep_undisambiguated_path() -> None:
     """Матрица «клоны, невидимы все» (follow-up V-2): дизамбигуация молчит —
     операция идёт над исходной гранью без вмешательства. В живом Playwright
     мульти-совпадение отвергается мгновенным strict mode violation независимо
@@ -907,27 +907,27 @@ def test_all_invisible_clones_keep_undisambiguated_path() -> None:
     page.multi_counts = {"text:Кнопка": 2}
     page.match_visibility = {"text:Кнопка": (False, False)}
     page.timeout_descriptions = frozenset({"text:Кнопка"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(TargetNotFound):
-        session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
+        await session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
     assert page.actions == []
 
 
-def test_single_visible_match_path_unchanged() -> None:
+async def test_single_visible_match_path_unchanged() -> None:
     """Матрица «единственный видимый» (follow-up V-2): count == 1 — путь
     дословно прежний, действие метится исходным описанием без индекса."""
 
     page = FakePortalPage()
     page.match_visibility = {"css:#btn": (True,)}  # видимость фиксирована: не читается
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(_BTN, 5000)
+    await session.click(_BTN, 5000)
 
     assert page.actions == [("click", "css:#btn", "", 5000.0)]
 
 
-def test_single_invisible_match_keeps_timeout_path() -> None:
+async def test_single_invisible_match_keeps_timeout_path() -> None:
     """Матрица «единственный невидимый» (follow-up V-2): ветка вне кодового
     лечения — прежний perform с автоожиданием даёт TargetNotFound за полный
     таймаут; диагноз класса отказа даёт аудит reason (см. diagnose_targets)."""
@@ -935,42 +935,42 @@ def test_single_invisible_match_keeps_timeout_path() -> None:
     page = FakePortalPage()
     page.match_visibility = {"text:Кнопка": (False,)}
     page.timeout_descriptions = frozenset({"text:Кнопка"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(TargetNotFound):
-        session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
+        await session.click(Target(TargetKind.TEXT, "Кнопка"), 5000)
     assert page.actions == []
 
 
-def test_hover_disambiguates_to_single_visible_clone() -> None:
+async def test_hover_disambiguates_to_single_visible_clone() -> None:
     """Дизамбигуация едина для всех элементных операций (follow-up V-2):
     hover над клонами с единственным видимым исполняется над видимым."""
 
     page = FakePortalPage()
     page.multi_counts = {"text:Кнопка": 2}
     page.match_visibility = {"text:Кнопка": (True, False)}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.hover(Target(TargetKind.TEXT, "Кнопка"), 5000)
+    await session.hover(Target(TargetKind.TEXT, "Кнопка"), 5000)
 
     assert page.actions == [("hover", "text:Кнопка[0]", "", 5000.0)]
 
 
-def test_select_option_disambiguates_to_single_visible_clone() -> None:
+async def test_select_option_disambiguates_to_single_visible_clone() -> None:
     """Дизамбигуация едина для select_option (follow-up V-2): выбор опции
     исполняется над видимым из клонов."""
 
     page = FakePortalPage()
     page.multi_counts = {"css:.opt": 2}
     page.match_visibility = {"css:.opt": (False, True)}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.select_option(Target(TargetKind.CSS, ".opt"), "opt2", 5000)
+    await session.select_option(Target(TargetKind.CSS, ".opt"), "opt2", 5000)
 
     assert page.actions == [("select_option", "css:.opt[1]", "opt2", 5000.0)]
 
 
-def test_diagnose_targets_verdicts_without_waiting() -> None:
+async def test_diagnose_targets_verdicts_without_waiting() -> None:
     """Аудит целей (follow-up V-2): вердикты различают классы состояния —
     «нет в DOM», «1 совпадение, видим», «1 совпадение, не видим»,
     «N совпадений, видимы M»; порядок результатов = порядку targets."""
@@ -979,9 +979,9 @@ def test_diagnose_targets_verdicts_without_waiting() -> None:
     page.absent_descriptions = frozenset({"text:нет"})
     page.match_visibility = {"text:скрыта": (False,), "css:.клон": (True, False)}
     page.multi_counts = {"css:.клон": 2}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    verdicts = session.diagnose_targets(
+    verdicts = await session.diagnose_targets(
         [
             Target(TargetKind.TEXT, "нет"),
             Target(TargetKind.TEXT, "живая"),
@@ -998,7 +998,7 @@ def test_diagnose_targets_verdicts_without_waiting() -> None:
     ]
 
 
-def test_diagnose_targets_marks_unknown_on_mechanics_failure() -> None:
+async def test_diagnose_targets_marks_unknown_on_mechanics_failure() -> None:
     """Аудит best-effort (follow-up V-2): отказ диагностики одной цели — честная
     пометка «неизвестно», вердикт остальных сохранён (аудит не срывает abort)."""
 
@@ -1009,24 +1009,24 @@ def test_diagnose_targets_marks_unknown_on_mechanics_failure() -> None:
             return super().get_by_text(text)
 
     page = BrokenLocatorPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    verdicts = session.diagnose_targets(
+    verdicts = await session.diagnose_targets(
         [Target(TargetKind.TEXT, "ломается"), Target(TargetKind.TEXT, "живая")]
     )
 
     assert verdicts == ["неизвестно", "1 совпадение, видим"]
 
 
-def test_diagnose_targets_blocked_before_login() -> None:
+async def test_diagnose_targets_blocked_before_login() -> None:
     """Аудит целей — операция прогона за гейтом входа (AD-3), как targets_present."""
 
     page = FakePortalPage()
     session = BrowserSession(PORTAL_URL, page=page)
-    session.open()
+    await session.open()
 
     with pytest.raises(SessionError):
-        session.diagnose_targets([_BTN])
+        await session.diagnose_targets([_BTN])
     assert page.evaluations == []  # мгновенные count/is_visible: обращений к странице нет
 
 
@@ -1036,7 +1036,7 @@ def test_diagnose_targets_blocked_before_login() -> None:
 _ANCHOR_V3 = "nav > a:nth-child(23)"
 
 
-def test_all_visible_with_anchor_executes_on_structural_winner() -> None:
+async def test_all_visible_with_anchor_executes_on_structural_winner() -> None:
     """Матрица V-3 «все видимы, якорь, уникальный лучший»: цепь первого клона
     совпадает с якорем на глубину 2, у второго расхождение уже на собственном
     сегменте — клик исполняется над клоном-победителем немедленно, без
@@ -1052,15 +1052,15 @@ def test_all_visible_with_anchor_executes_on_structural_winner() -> None:
             ("div:nth-child(5)", "main:nth-child(1)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
     assert page.evaluations == []
 
 
-def test_all_visible_deepest_unique_wins_not_first() -> None:
+async def test_all_visible_deepest_unique_wins_not_first() -> None:
     """Победитель — строгий argmax глубины, а не первый клон: оба клона живы,
     но второй совпадает с якорем глубже (3 звена против 2) — операция над ним."""
 
@@ -1073,9 +1073,9 @@ def test_all_visible_deepest_unique_wins_not_first() -> None:
             ("a:nth-child(23)", "nav:nth-child(2)", "div:nth-child(4)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.TEXT, "ИИ-решения"),
         5000,
         hint="div:nth-child(4) > nav > a:nth-child(23)",
@@ -1084,7 +1084,7 @@ def test_all_visible_deepest_unique_wins_not_first() -> None:
     assert page.actions == [("click", "text:ИИ-решения[1]", "", 5000.0)]
 
 
-def test_choice_popup_matches_nested_span_for_label_recorded_target() -> None:
+async def test_choice_popup_matches_nested_span_for_label_recorded_target() -> None:
     page = FakePortalPage()
     page.multi_counts = {"text:ванильное": 2}
     page.match_visibility = {"text:ванильное": (True, True)}
@@ -1094,9 +1094,9 @@ def test_choice_popup_matches_nested_span_for_label_recorded_target() -> None:
             ("span", "div"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.TEXT, "ванильное"),
         5000,
         hint="body > div > label:nth-child(2)",
@@ -1106,13 +1106,13 @@ def test_choice_popup_matches_nested_span_for_label_recorded_target() -> None:
     assert page.actions == [("click", "text:ванильное[1]", "", 5000.0)]
 
 
-def test_absent_candidate_uses_available_exact_fallback_without_action() -> None:
+async def test_absent_candidate_uses_available_exact_fallback_without_action() -> None:
     page = FakePortalPage()
     page.absent_descriptions = frozenset({"text:старый текст"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(TargetNotFound, match="точный css-path"):
-        session.click(
+        await session.click(
             Target(TargetKind.TEXT, "старый текст"),
             15000,
             hint="body > div",
@@ -1128,7 +1128,7 @@ def test_absent_candidate_uses_available_exact_fallback_without_action() -> None
         "body > div:nth-child(2) > ul:nth-child(3) > li:nth-child(4) > a",
     ],
 )
-def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint: str) -> None:
+async def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint: str) -> None:
     """Правка 2026-12-11 (регрессия ИФТ): якорь сквозь data-контекст (таблица/
     список) не запускает правило немедленного fallback — отсутствующий
     семантический кандидат уходит в полное ожидание операции (таймаут
@@ -1138,10 +1138,10 @@ def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint: str)
     page = FakePortalPage()
     page.absent_descriptions = frozenset({"text:старый текст"})
     page.timeout_descriptions = frozenset({"text:старый текст"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(TargetNotFound, match="не найдена за"):
-        session.click(
+        await session.click(
             Target(TargetKind.TEXT, "старый текст"),
             15000,
             hint=hint,
@@ -1152,7 +1152,7 @@ def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint: str)
     assert page.action_attempts == [("click", "text:старый текст", "", 15000.0)]
 
 
-def test_all_visible_tie_falls_back_to_first_visible() -> None:
+async def test_all_visible_tie_falls_back_to_first_visible() -> None:
     """Матрица «все видимы, ничья»: равная максимальная глубина у двух клонов —
     структурной подсказки недостаточно, узкое правило выбирает первый видимый
     (nth(0)); ни один клон не отвергнут strict-отказом."""
@@ -1163,14 +1163,14 @@ def test_all_visible_tie_falls_back_to_first_visible() -> None:
     page.match_chains = {
         "text:ИИ-решения": (("a:nth-child(23)", "nav:nth-child(2)"),) * 2
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_all_visible_shallow_best_falls_back_to_first_visible() -> None:
+async def test_all_visible_shallow_best_falls_back_to_first_visible() -> None:
     """Матрица «все видимы, мелкий лучший»: лучший шанс совпадает с якорем
     только на глубину 1 (тег свой, звено родителя чужое) — глубина ниже порога
     2, структурной информации нет, узкое правило — первый видимый."""
@@ -1184,14 +1184,14 @@ def test_all_visible_shallow_best_falls_back_to_first_visible() -> None:
             ("span:nth-child(9)", "footer:nth-child(3)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_all_visible_without_anchor_falls_back_to_first_visible() -> None:
+async def test_all_visible_without_anchor_falls_back_to_first_visible() -> None:
     """Матрица «все видимы, якоря нет»: у шага нет цепочного css-кандидата —
     дубли-рельсы навигации разрешаются узким правилом первого видимого вместо
     немедленного strict-отказа; вызов кандидата дословно прежний."""
@@ -1199,28 +1199,28 @@ def test_all_visible_without_anchor_falls_back_to_first_visible() -> None:
     page = FakePortalPage()
     page.multi_counts = {"text:ИИ-решения": 2}
     page.match_visibility = {"text:ИИ-решения": (True, True)}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000)  # hint=None
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000)  # hint=None
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_all_visible_unparsable_anchor_falls_back_to_first_visible() -> None:
+async def test_all_visible_unparsable_anchor_falls_back_to_first_visible() -> None:
     """Якорь из классовых звеньев парсинг не проходит («парсинг не удался») —
     ветка «якоря нет»: все видимы → первый видимый."""
 
     page = FakePortalPage()
     page.multi_counts = {"text:ИИ-решения": 2}
     page.match_visibility = {"text:ИИ-решения": (True, True)}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=".rail > .item")
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=".rail > .item")
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_partial_visibility_with_anchor_executes_on_structural_winner() -> None:
+async def test_partial_visibility_with_anchor_executes_on_structural_winner() -> None:
     """Матрица «частичная видимость, якорь, ясный победитель» — новое поведение
     V-3: среди видимых клонов избирается родословно ближайший к записи вместо
     вслепую-strict; скрытый клон в argmax не участвует вовсе."""
@@ -1235,14 +1235,14 @@ def test_partial_visibility_with_anchor_executes_on_structural_winner() -> None:
             ("a:nth-child(23)", "nav:nth-child(2)"),  # глубина 2 — победитель
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[2]", "", 5000.0)]
 
 
-def test_partial_visibility_without_clear_winner_keeps_strict_path() -> None:
+async def test_partial_visibility_without_clear_winner_keeps_strict_path() -> None:
     """Частичная видимость без ясного победителя (цепи недоступны) — прежний
     строгий путь дословно: StrictAmbiguity типизируется, ни один клон не
     исполняется (пин :769 дополнен якорной веткой)."""
@@ -1253,14 +1253,14 @@ def test_partial_visibility_without_clear_winner_keeps_strict_path() -> None:
     page.error_messages = {
         "text:ИИ-решения": "strict mode violation: locator resolved to 3 elements"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+        await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
     assert page.actions == []
 
 
-def test_partial_visibility_anchor_tie_keeps_strict_path() -> None:
+async def test_partial_visibility_anchor_tie_keeps_strict_path() -> None:
     """Частичная видимость при ничьей глубин — прежний строгий путь: узкое
     правило первого видимого на частичную видимость не распространяется."""
 
@@ -1277,14 +1277,14 @@ def test_partial_visibility_anchor_tie_keeps_strict_path() -> None:
     page.error_messages = {
         "text:ИИ-решения": "strict mode violation: locator resolved to 3 elements"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+        await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
     assert page.actions == []
 
 
-def test_chain_read_failure_excludes_only_that_clone_from_argmax() -> None:
+async def test_chain_read_failure_excludes_only_that_clone_from_argmax() -> None:
     """Отказ чтения цепи одного клона исключает из argmax только его: остальные
     участвуют, победитель определён по уцелевшим цепям (best-effort V-3);
     дрейф индекса собственного звена другого клона снижает его глубину до нуля."""
@@ -1299,14 +1299,14 @@ def test_chain_read_failure_excludes_only_that_clone_from_argmax() -> None:
             # цепь третьего клона недоступна (за пределами маркера) — вне argmax
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[1]", "", 5000.0)]
 
 
-def test_anchor_index_drift_stops_common_suffix() -> None:
+async def test_anchor_index_drift_stops_common_suffix() -> None:
     """Дрейф позиционного индекса звена останавливает общий суффикс: собственные
     теги совпали, nth-child разошёлся — глубина 0, якорь не подсказывает; все
     видимы → узкое правило первого видимого."""
@@ -1320,14 +1320,14 @@ def test_anchor_index_drift_stops_common_suffix() -> None:
             ("a:nth-child(25)", "nav:nth-child(2)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_unindexed_anchor_links_match_by_tag_alone() -> None:
+async def test_unindexed_anchor_links_match_by_tag_alone() -> None:
     """Терпимость парсинга к пропускам индексов: звено якоря без nth-child
     сравнивается только по тегу — «nav > a» подводит победителя на глубину 2."""
 
@@ -1340,14 +1340,14 @@ def test_unindexed_anchor_links_match_by_tag_alone() -> None:
             ("a:nth-child(23)", "header:nth-child(1)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint="nav > a")
+    await session.click(Target(TargetKind.TEXT, "ИИ-решения"), 5000, hint="nav > a")
 
     assert page.actions == [("click", "text:ИИ-решения[0]", "", 5000.0)]
 
 
-def test_hover_uses_structural_refinement() -> None:
+async def test_hover_uses_structural_refinement() -> None:
     """Лестница решения едина для hover (единый _element_action, V-3):
     наведение исполняется над клоном-победителем по якорю."""
 
@@ -1360,14 +1360,14 @@ def test_hover_uses_structural_refinement() -> None:
             ("a:nth-child(30)", "nav:nth-child(2)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.hover(Target(TargetKind.TEXT, "Рельса"), 5000, hint=_ANCHOR_V3)
+    await session.hover(Target(TargetKind.TEXT, "Рельса"), 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("hover", "text:Рельса[0]", "", 5000.0)]
 
 
-def test_enter_text_and_select_option_use_structural_refinement() -> None:
+async def test_enter_text_and_select_option_use_structural_refinement() -> None:
     """Лестница решения едина для enter_text и select_option (V-3): операции
     исполняются над клоном-победителем; значения вводятся дословно."""
 
@@ -1384,12 +1384,12 @@ def test_enter_text_and_select_option_use_structural_refinement() -> None:
             ("input:nth-child(8)", "form:nth-child(1)"),
         ),
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.enter_text(
+    await session.enter_text(
         Target(TargetKind.LABEL, "Поле"), "текст", 5000, hint="form > input:nth-child(3)"
     )
-    session.select_option(
+    await session.select_option(
         Target(TargetKind.CSS, ".opt"), "opt2", 5000, hint="select > option:nth-child(4)"
     )
 
@@ -1407,7 +1407,7 @@ def test_enter_text_and_select_option_use_structural_refinement() -> None:
 _CSS_TARGET_V4 = Target(TargetKind.CSS, ".dh-nav__title")
 
 
-def test_css_candidate_anchor_tie_keeps_strict_path() -> None:
+async def test_css_candidate_anchor_tie_keeps_strict_path() -> None:
     """Матрица V-4 «css-кандидат, все видимы, ничья»: равные максимальные
     глубины у клонов css-цели — победителя нет, nth(0)-fallback НЕ назначается
     (клоны css-цели взаимозаменяемыми не бывают): грань возвращается дословно,
@@ -1424,14 +1424,14 @@ def test_css_candidate_anchor_tie_keeps_strict_path() -> None:
     page.error_messages = {
         "css:.dh-nav__title": "strict mode violation: locator resolved to 2 elements"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(_CSS_TARGET_V4, 5000, hint=_ANCHOR_V3)
+        await session.click(_CSS_TARGET_V4, 5000, hint=_ANCHOR_V3)
     assert page.actions == []
 
 
-def test_css_candidate_without_anchor_keeps_strict_path() -> None:
+async def test_css_candidate_without_anchor_keeps_strict_path() -> None:
     """Матрица V-4 «css-кандидат, все видимы, якоря нет» (hint=None): единое
     правило для всех причин отсутствия победителя — слепой nth(0) css-цели
     запрещён, грань дословно прежняя, strict-отказ типизируется и перебор
@@ -1443,14 +1443,14 @@ def test_css_candidate_without_anchor_keeps_strict_path() -> None:
     page.error_messages = {
         "css:.opt": "strict mode violation: locator resolved to 2 elements"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(Target(TargetKind.CSS, ".opt"), 5000)  # hint=None
+        await session.click(Target(TargetKind.CSS, ".opt"), 5000)  # hint=None
     assert page.actions == []
 
 
-def test_css_candidate_structural_winner_still_executes() -> None:
+async def test_css_candidate_structural_winner_still_executes() -> None:
     """Матрица V-4 «css-кандидат, все видимы, якорь различил»: здоровая ветка
     структурного уточнения не затронута ни для какого kind (шаг 13 прогона №20
     живьём) — клик исполняется над клоном-победителем немедленно."""
@@ -1464,14 +1464,14 @@ def test_css_candidate_structural_winner_still_executes() -> None:
             ("span:nth-child(5)", "footer:nth-child(3)"),
         )
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(_CSS_TARGET_V4, 5000, hint=_ANCHOR_V3)
+    await session.click(_CSS_TARGET_V4, 5000, hint=_ANCHOR_V3)
 
     assert page.actions == [("click", "css:.dh-nav__title[0]", "", 5000.0)]
 
 
-def test_label_candidate_without_winner_uses_strict_path() -> None:
+async def test_label_candidate_without_winner_uses_strict_path() -> None:
     """Label без структурного победителя не выбирает произвольный первый клон:
     StrictAmbiguity позволяет replayer перейти к записанной css-цели."""
 
@@ -1482,10 +1482,10 @@ def test_label_candidate_without_winner_uses_strict_path() -> None:
         "label:Поле": (("input:nth-child(3)", "form:nth-child(1)"),) * 2
     }
     page.error_messages["label:Поле"] = "strict mode violation: two labels"
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(Target(TargetKind.LABEL, "Поле"), 5000, hint="form > input:nth-child(3)")
+        await session.click(Target(TargetKind.LABEL, "Поле"), 5000, hint="form > input:nth-child(3)")
 
     assert page.actions == []
 
@@ -1500,7 +1500,7 @@ def test_label_candidate_without_winner_uses_strict_path() -> None:
 _MENU_ROW_TEXT = "МинскинтеркапсБелоруссиябанк СахамедпромРеспублика"
 
 
-def test_css_winner_with_foreign_text_rejected_to_strict_path() -> None:
+async def test_css_winner_with_foreign_text_rejected_to_strict_path() -> None:
     """Структурный победитель css-цели называет чужой текст — победитель
     отброшен, грань дословно прежняя (strict path → StrictAmbiguity, кликов
     нет): перебор дойдёт до записанного text-кандидата, тихий клик мимо
@@ -1523,10 +1523,10 @@ def test_css_winner_with_foreign_text_rejected_to_strict_path() -> None:
     page.error_messages = {
         "css:.arch-switcher-menu__name": "strict mode violation: 2 rows"
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(StrictAmbiguity):
-        session.click(
+        await session.click(
             Target(TargetKind.CSS, ".arch-switcher-menu__name"),
             5000,
             hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
@@ -1536,7 +1536,7 @@ def test_css_winner_with_foreign_text_rejected_to_strict_path() -> None:
     assert page.actions == []
 
 
-def test_css_winner_with_expected_text_executes() -> None:
+async def test_css_winner_with_expected_text_executes() -> None:
     """Текст структурного победителя согласован с записанным шагом (вложение
     любой стороны) — здоровая ветка не затронута: клик над победителем."""
 
@@ -1555,9 +1555,9 @@ def test_css_winner_with_expected_text_executes() -> None:
         # Нормализация: лишние пробелы и регистр не мешают согласованию.
         "css:.arch-switcher-menu__name[1]": f"  {' '.join(_MENU_ROW_TEXT.upper().split())} ",
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.CSS, ".arch-switcher-menu__name"),
         5000,
         hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
@@ -1569,7 +1569,7 @@ def test_css_winner_with_expected_text_executes() -> None:
     ]
 
 
-def test_css_winner_without_expect_texts_unchanged() -> None:
+async def test_css_winner_without_expect_texts_unchanged() -> None:
     """Вызовы без ожиданий (прежние сценарии, hover/ввод) — сверка не запускается
     вовсе, победитель исполняется как прежде (страховка не даёт новых отказов)."""
 
@@ -1584,9 +1584,9 @@ def test_css_winner_without_expect_texts_unchanged() -> None:
         )
     }
     page.face_texts = {"css:.arch-switcher-menu__name[1]": "Чужая организация"}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.CSS, ".arch-switcher-menu__name"),
         5000,
         hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
@@ -1595,7 +1595,7 @@ def test_css_winner_without_expect_texts_unchanged() -> None:
     assert page.actions == [("click", "css:.arch-switcher-menu__name[1]", "", 5000.0)]
 
 
-def test_semantic_kind_winner_ignores_text_conflict() -> None:
+async def test_semantic_kind_winner_ignores_text_conflict() -> None:
     """Сверка действует только на structural-кандидатов css-вида: семантическому
     (text) победителю конфликт не приписывается — текстовые дубли
     взаимозаменяемы, узкое правило nth(0) остаётся прежним."""
@@ -1610,16 +1610,16 @@ def test_semantic_kind_winner_ignores_text_conflict() -> None:
         )
     }
     page.face_texts = {"text:банк[0]": "совсем не банк"}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.TEXT, "банк"), 5000, expect_texts=("совсем другой банк",)
     )
 
     assert page.actions == [("click", "text:банк[0]", "", 5000.0)]
 
 
-def test_css_winner_unreadable_text_keeps_structural_choice() -> None:
+async def test_css_winner_unreadable_text_keeps_structural_choice() -> None:
     """Отказ чтения текста победителя — конфликта нет (страховка best-effort):
     структурный выбор исполняется, новых отказов сверка не даёт."""
 
@@ -1633,9 +1633,9 @@ def test_css_winner_unreadable_text_keeps_structural_choice() -> None:
         )
     }
     # face_texts пуст — evaluate(fbg-face-text) отвечает None («не читается»).
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.CSS, ".row"),
         5000,
         hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
@@ -1645,7 +1645,7 @@ def test_css_winner_unreadable_text_keeps_structural_choice() -> None:
     assert page.actions == [("click", "css:.row[1]", "", 5000.0)]
 
 
-def test_css_winner_partial_match_text_accepted() -> None:
+async def test_css_winner_partial_match_text_accepted() -> None:
     """Совпадение подстрокой в любую сторону — согласовано: у части конкатената
     (D-1(4)) как text-цели шага достаточно вхождения в полный innerText."""
 
@@ -1663,9 +1663,9 @@ def test_css_winner_partial_match_text_accepted() -> None:
         "css:.arch-switcher-menu__name[0]": "Другой банк",
         "css:.arch-switcher-menu__name[1]": f"ББ {_MENU_ROW_TEXT}",
     }
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(
+    await session.click(
         Target(TargetKind.CSS, ".arch-switcher-menu__name"),
         5000,
         hint="body > div:nth-child(4) > button:nth-child(8) > span:nth-child(1)",
@@ -1675,7 +1675,7 @@ def test_css_winner_partial_match_text_accepted() -> None:
     assert page.actions == [("click", "css:.arch-switcher-menu__name[1]", "", 5000.0)]
 
 
-def test_container_label_target_is_skipped_before_action() -> None:
+async def test_container_label_target_is_skipped_before_action() -> None:
     """Контейнерная aria-label (nav «Меню») не исполняется (HITL IFT
     2026-11-25): метка описывает область, а не кликнутый узел — клик по
     центру контейнера уводит состояние страницы от записи, и записанный
@@ -1684,31 +1684,31 @@ def test_container_label_target_is_skipped_before_action() -> None:
 
     page = FakePortalPage()
     page.container_label_descriptions = frozenset({"label:Меню"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
     with pytest.raises(TargetNotFound):
-        session.click(Target(TargetKind.LABEL, "Меню"), 5000)
+        await session.click(Target(TargetKind.LABEL, "Меню"), 5000)
 
     assert page.actions == []
 
 
-def test_control_label_target_is_clicked_as_before() -> None:
+async def test_control_label_target_is_clicked_as_before() -> None:
     """Метка управляющего узла (кнопка/поле) контейнером не считается:
     проверка label-цели действие не отменяет — прежний путь дословно."""
 
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.LABEL, "Добавить"), 5000)
+    await session.click(Target(TargetKind.LABEL, "Добавить"), 5000)
 
     assert page.actions == [("click", "label:Добавить", "", 5000.0)]
 
 
-def test_double_click_uses_native_dblclick_dispatch() -> None:
+async def test_double_click_uses_native_dblclick_dispatch() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.double_click(_BTN, 5000)
+    await session.double_click(_BTN, 5000)
 
     assert page.actions == [("double_click", "css:#btn", "", 5000.0)]
 
@@ -1717,102 +1717,102 @@ def test_double_click_uses_native_dblclick_dispatch() -> None:
     ("accept", "value", "expected_accepts", "expected_dismisses"),
     [(True, "", [""], 0), (True, "ответ", ["ответ"], 0), (False, None, [], 1)],
 )
-def test_replay_dialog_applies_only_armed_response(
+async def test_replay_dialog_applies_only_armed_response(
     accept: bool,
     value: str | None,
     expected_accepts: list[str | None],
     expected_dismisses: int,
 ) -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.arm_dialog(accept, value)
+    session = await _confirmed_session(page)
+    await session.arm_dialog(accept, value)
 
-    dialog = page.simulate_dialog("prompt", message="не попадает в ошибки")
-    session.consume_dialog_response(5000)
+    dialog = await page.simulate_dialog("prompt", message="не попадает в ошибки")
+    await session.consume_dialog_response(5000)
 
     assert dialog.accept_calls == expected_accepts
     assert dialog.dismiss_calls == expected_dismisses
 
 
-def test_replay_missing_dialog_fails_without_choosing_response() -> None:
+async def test_replay_missing_dialog_fails_without_choosing_response() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.arm_dialog(False, None)
+    session = await _confirmed_session(page)
+    await session.arm_dialog(False, None)
 
     with pytest.raises(ActionFailed, match="не открылся"):
-        session.consume_dialog_response(1)
+        await session.consume_dialog_response(1)
 
-    later = page.simulate_dialog("confirm")
+    later = await page.simulate_dialog("confirm")
     assert later.accept_calls == [] and later.dismiss_calls == 0
 
 
-def test_replay_unexpected_dialog_fails_without_dismissing_or_logging_message() -> None:
+async def test_replay_unexpected_dialog_fails_without_dismissing_or_logging_message() -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    dialog = page.simulate_dialog("confirm", message="секретный текст диалога")
+    dialog = await page.simulate_dialog("confirm", message="секретный текст диалога")
     with pytest.raises(ActionFailed) as err:
-        session.click(_BTN, 5000)
+        await session.click(_BTN, 5000)
 
     assert dialog.accept_calls == [] and dialog.dismiss_calls == 0
     assert "неожиданный" in str(err.value)
     assert "секретный текст диалога" not in str(err.value)
 
 
-def test_replay_dialog_accept_failure_closes_page_to_unblock(
+async def test_replay_dialog_accept_failure_closes_page_to_unblock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.arm_dialog(True, None)
+    session = await _confirmed_session(page)
+    await session.arm_dialog(True, None)
     dialog = FakeDialog("confirm")
 
-    def fail_accept(prompt_text: str | None = None) -> None:
+    async def fail_accept(prompt_text: str | None = None) -> None:
         raise RuntimeError("accept failed")
 
     monkeypatch.setattr(dialog, "accept", fail_accept)
-    page._emit_page_event("dialog", dialog)
+    await page._emit_page_event("dialog", dialog)
     with pytest.raises(ActionFailed, match="не удалось применить"):
-        session.consume_dialog_response(5000)
+        await session.consume_dialog_response(5000)
 
     assert page.closed is True
 
 
-def test_replay_dialog_waits_for_asynchronous_open_within_timeout(
+async def test_replay_dialog_waits_for_asynchronous_open_within_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     page = FakePortalPage()
-    session = _confirmed_session(page)
-    session.arm_dialog(True, "поздний ответ")
+    session = await _confirmed_session(page)
+    await session.arm_dialog(True, "поздний ответ")
     original_evaluate = page.evaluate
     polls = 0
 
-    def open_on_second_poll(script: str, arg: object = None) -> object:
+    async def open_on_second_poll(script: str, arg: object = None) -> object:
         nonlocal polls
         if script == "() => 0":
             polls += 1
             if polls == 2:
-                page.simulate_dialog("prompt")
-        return original_evaluate(script, arg)
+                await page.simulate_dialog("prompt")
+        return await original_evaluate(script, arg)
 
     monkeypatch.setattr(page, "evaluate", open_on_second_poll)
 
-    session.consume_dialog_response(1000)
+    await session.consume_dialog_response(1000)
 
     assert polls == 2
     assert page.actions == []
 
 
-def test_enter_text_alternates_before_and_after_values() -> None:
+async def test_enter_text_alternates_before_and_after_values() -> None:
     page = FakePortalPage()
     page.field_values["css:#cell"] = "4"
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
     target = Target(TargetKind.CSS, "#cell")
 
-    session.enter_text(target, "6", 5000, before_value="4")
-    session.enter_text(target, "6", 5000, before_value="4")
+    await session.enter_text(target, "6", 5000, before_value="4")
+    await session.enter_text(target, "6", 5000, before_value="4")
     page.field_values["css:#cell"] = "9"
-    session.enter_text(target, "6", 5000, before_value="4")
+    await session.enter_text(target, "6", 5000, before_value="4")
 
     assert [action[:3] for action in page.actions] == [
         ("fill", "css:#cell", "6"),
@@ -1821,47 +1821,47 @@ def test_enter_text_alternates_before_and_after_values() -> None:
     ]
 
 
-def test_hidden_choice_input_uses_visible_associated_label() -> None:
+async def test_hidden_choice_input_uses_visible_associated_label() -> None:
     page = FakePortalPage()
     page.hidden_choices["css:input.radio"] = {"for_id": "vanilla", "nested": False}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.CSS, "input.radio"), 5000)
+    await session.click(Target(TargetKind.CSS, "input.radio"), 5000)
 
     assert page.actions == [
         ("click", 'css:label[for="vanilla"]', "", 5000.0)
     ]
 
 
-def test_container_label_with_choice_uses_visible_option_text() -> None:
+async def test_container_label_with_choice_uses_visible_option_text() -> None:
     page = FakePortalPage()
     page.container_label_descriptions = frozenset({"label:ванильное"})
     page.choice_containers = {"label:ванильное"}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.LABEL, "ванильное"), 5000)
+    await session.click(Target(TargetKind.LABEL, "ванильное"), 5000)
 
     assert page.actions == [("click", "text:ванильное", "", 5000.0)]
 
 
-def test_semantic_timeout_retries_other_visible_matches() -> None:
+async def test_semantic_timeout_retries_other_visible_matches() -> None:
     page = FakePortalPage()
     page.multi_counts = {"text:ванильное": 3}
     page.timeout_descriptions = frozenset({"text:ванильное[0]"})
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.click(Target(TargetKind.TEXT, "ванильное"), 1000)
+    await session.click(Target(TargetKind.TEXT, "ванильное"), 1000)
 
     assert page.actions == [("click", "text:ванильное[1]", "", 500.0)]
     assert [attempt[3] for attempt in page.action_attempts] == [1000.0, 500.0, 500.0]
 
 
-def test_double_click_retargets_textarea_covered_by_editable_cell() -> None:
+async def test_double_click_retargets_textarea_covered_by_editable_cell() -> None:
     page = FakePortalPage()
     page.editable_covers = {"css:textarea.text-area"}
-    session = _confirmed_session(page)
+    session = await _confirmed_session(page)
 
-    session.double_click(Target(TargetKind.CSS, "textarea.text-area"), 5000)
+    await session.double_click(Target(TargetKind.CSS, "textarea.text-area"), 5000)
 
     assert page.actions == [
         (

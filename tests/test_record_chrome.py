@@ -34,6 +34,7 @@ text-конкатенатом.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -71,6 +72,8 @@ from fbg.platform.readiness import ReadinessFailed
 from fbg.platform.session import BrowserSession, SessionError
 
 from .test_injection import _SiteHandler
+
+pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 _INDEX_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
@@ -751,7 +754,7 @@ def record_site(
         server.server_close()
 
 
-def _drain_until(
+async def _drain_until(
     session: BrowserSession,
     predicate: Callable[[list[dict[str, object]]], bool],
     timeout_s: float = 5.0,
@@ -762,10 +765,10 @@ def _drain_until(
     collected: list[dict[str, object]] = []
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        collected.extend(session.consume_record_facts())
+        collected.extend(await session.consume_record_facts())
         if predicate(collected):
             return collected
-        time.sleep(0.1)
+        await asyncio.sleep(0.1)
     return collected
 
 
@@ -773,42 +776,42 @@ def _has_fact_of_type(facts: list[dict[str, object]], fact_type: str) -> bool:
     return any(fact.get("type") == fact_type for fact in facts)
 
 
-def _open_record_session(portal_url: str) -> BrowserSession:
+async def _open_record_session(portal_url: str) -> BrowserSession:
     session = BrowserSession(portal_url, headless=True)
     try:
-        session.open(injection_mode=InjectionMode.RECORD)
+        await session.open(injection_mode=InjectionMode.RECORD)
     except SessionError as exc:
-        session.close()
+        await session.close()
         pytest.skip(f"системный Chrome недоступен: {exc}")
     session.confirm_login()
     return session
 
 
-def _open_replay_session(portal_url: str) -> BrowserSession:
+async def _open_replay_session(portal_url: str) -> BrowserSession:
     session = BrowserSession(portal_url, headless=True)
     try:
-        session.open()
+        await session.open()
     except SessionError as exc:
-        session.close()
+        await session.close()
         pytest.skip(f"системный Chrome недоступен: {exc}")
     session.confirm_login()
     return session
 
 
-def test_chrome_current_path_preserves_query(record_site: tuple[str, Path]) -> None:
+async def test_chrome_current_path_preserves_query(record_site: tuple[str, Path]) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html?_sfa-orgctx=Apexmed")
+    session = await _open_record_session(f"{origin}/index.html?_sfa-orgctx=Apexmed")
     try:
-        assert session.current_path() == "/index.html?_sfa-orgctx=Apexmed"
+        assert await session.current_path() == "/index.html?_sfa-orgctx=Apexmed"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_only_requested_reuse_preserves_current_document(
+async def test_chrome_only_requested_reuse_preserves_current_document(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = session._page
         assert page is not None
@@ -818,61 +821,61 @@ def test_chrome_only_requested_reuse_preserves_current_document(
             [Step(id="0892a0b2-1fb4-45ae-9358-e538fa34c38d", type=StepType.KEYPRESS, key="Tab")],
         )
         replayer = Replayer(session, origin, step_delay_ms=0)
-        page.evaluate("() => { window.replayMarker = 'preserved'; }")
+        await page.evaluate("() => { window.replayMarker = 'preserved'; }")
 
-        replayer.run_iteration(scenario, reuse_current_start=True)
-        assert page.evaluate("() => window.replayMarker") == "preserved"
+        await replayer.run_iteration(scenario, reuse_current_start=True)
+        assert await page.evaluate("() => window.replayMarker") == "preserved"
 
-        replayer.run_iteration(scenario)
-        assert page.evaluate("() => window.replayMarker") is None
+        await replayer.run_iteration(scenario)
+        assert await page.evaluate("() => window.replayMarker") is None
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_record_barrier_retries_navigation_context_loss(
+async def test_chrome_record_barrier_retries_navigation_context_loss(
     record_site: tuple[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Цепочка переходов может уничтожить контекст дважды подряд: барьер
     повторяет временный отказ с паузой и дожидается нового документа."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = session._page
         assert page is not None
         original_evaluate = page.evaluate
         invalidated = 0
 
-        def invalidate_twice(script: str, arg: object = None) -> object:
+        async def invalidate_twice(script: str, arg: object = None) -> object:
             nonlocal invalidated
             if script == "() => 0" and invalidated < 2:
                 invalidated += 1
-                return original_evaluate(
+                return await original_evaluate(
                     "() => { location.href = '/second.html?invalidated="
                     + str(invalidated)
                     + "'; return new Promise(() => {}); }"
                 )
-            return original_evaluate(script, arg)
+            return await original_evaluate(script, arg)
 
         monkeypatch.setattr(page, "evaluate", invalidate_twice)
 
-        session.consume_record_facts()
+        await session.consume_record_facts()
         assert invalidated == 2
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_readiness_ignores_invisible_changes_and_infinite_animation(
+async def test_chrome_readiness_ignores_invisible_changes_and_infinite_animation(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
-        page.goto(f"{origin}/dynamic.html", wait_until="commit")
+        await page.goto(f"{origin}/dynamic.html", wait_until="commit")
         readiness = session._readiness
         assert readiness is not None
-        geometry = page.evaluate(
+        geometry = await page.evaluate(
             """async () => {
                 const spinner = document.getElementById('infinite-spinner');
                 const before = spinner.getBoundingClientRect();
@@ -891,47 +894,47 @@ def test_chrome_readiness_ignores_invisible_changes_and_infinite_animation(
         assert geometry["infinite"] is True
         assert geometry["before"] != geometry["after"]
 
-        readiness.wait(timeout_ms=3000)
+        await readiness.wait(timeout_ms=3000)
 
-        page.evaluate(
+        await page.evaluate(
             "() => setInterval(() => {"
             " document.getElementById('visible-status').textContent = String(performance.now());"
             " }, 20)"
         )
         with pytest.raises(ReadinessFailed, match="page is still changing") as error:
-            readiness.wait(timeout_ms=3000)
+            await readiness.wait(timeout_ms=3000)
         assert "last visible change: div#visible-status" in str(error.value)
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_readiness_waits_for_visible_progress_indicator(
+async def test_chrome_readiness_waits_for_visible_progress_indicator(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
-        page.goto(f"{origin}/loading.html", wait_until="commit")
+        await page.goto(f"{origin}/loading.html", wait_until="commit")
         readiness = session._readiness
         assert readiness is not None
 
-        readiness.wait(timeout_ms=3000)
+        await readiness.wait(timeout_ms=3000)
 
-        assert page.evaluate("() => document.getElementById('content').textContent") == "Loaded"
-        assert page.evaluate("() => document.getElementById('loading')") is None
+        assert await page.evaluate("() => document.getElementById('content').textContent") == "Loaded"
+        assert await page.evaluate("() => document.getElementById('loading')") is None
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_readiness_requires_paint_frames_only_when_visible(
+async def test_chrome_readiness_requires_paint_frames_only_when_visible(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
-        page.evaluate(
+        await page.evaluate(
             """() => {
                 window.fakeHidden = true;
                 Object.defineProperty(document, 'hidden', {get: () => window.fakeHidden});
@@ -948,30 +951,30 @@ def test_chrome_readiness_requires_paint_frames_only_when_visible(
         readiness = session._readiness
         assert readiness is not None
 
-        readiness.wait(timeout_ms=3000)
+        await readiness.wait(timeout_ms=3000)
 
-        assert page.evaluate("() => window.paintRequests") == 0
-        page.evaluate("() => { window.fakeHidden = false; }")
+        assert await page.evaluate("() => window.paintRequests") == 0
+        await page.evaluate("() => { window.fakeHidden = false; }")
         with pytest.raises(
             ReadinessFailed, match="paint frames did not arrive while document is visible"
         ):
-            readiness.wait(timeout_ms=1500)
-        assert page.evaluate("() => window.paintRequests") > 0
+            await readiness.wait(timeout_ms=1500)
+        assert await page.evaluate("() => window.paintRequests") > 0
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_action_to_ready_duration_survives_full_navigation(
+async def test_chrome_action_to_ready_duration_survives_full_navigation(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
-        page.evaluate("() => document.getElementById('next').click()")
+        await page.evaluate("() => document.getElementById('next').click()")
         facts: list[dict[str, object]] = []
 
-        _capture_ready_facts(session, facts)
+        await _capture_ready_facts(session, facts)
         steps = collect_steps(facts)
 
         assert len(steps) == 1
@@ -981,27 +984,27 @@ def test_chrome_action_to_ready_duration_survives_full_navigation(
         assert scenario.duration_ms == steps[0].duration_ms
         assert parse_scenario(serialize_scenario(scenario)) == scenario
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_record_loop_and_replay_report_duration_comparison(
+async def test_chrome_record_loop_and_replay_report_duration_comparison(
     record_site: tuple[str, Path],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
         scheduled = False
         original_wait = session.wait_ready
 
-        def wait_and_schedule() -> None:
+        async def wait_and_schedule() -> None:
             nonlocal scheduled
-            original_wait()
+            await original_wait()
             if not scheduled:
                 scheduled = True
-                page.evaluate(
+                await page.evaluate(
                     "() => setTimeout(() => document.getElementById('next').click(), 100)"
                 )
 
@@ -1020,7 +1023,7 @@ def test_chrome_record_loop_and_replay_report_duration_comparison(
         monkeypatch.setattr("builtins.input", fake_input)
         output = tmp_path / "timed.json"
         # Viewport прежнего дефолта записи: цикл получает его явно (тикет 23).
-        assert _record_loop(session, output, Viewport(width=1280, height=800)) == 0
+        assert await _record_loop(session, output, Viewport(width=1280, height=800)) == 0
         scenario = parse_scenario(output.read_bytes())
         assert scenario.duration_ms is not None and scenario.duration_ms > 0
         recorded = scenario.steps[0].duration_ms
@@ -1041,7 +1044,7 @@ def test_chrome_record_loop_and_replay_report_duration_comparison(
             warmup=0,
             env_profile=env,
         )
-        report = runner.run(scenario)
+        report = await runner.run(scenario)
 
         assert report.outcome is Outcome.COMPLETED
         step = report.iterations[0].steps[0]
@@ -1051,19 +1054,19 @@ def test_chrome_record_loop_and_replay_report_duration_comparison(
         assert report.duration_delta_ms == step.duration_delta_ms
         assert report.page_overrun_ms >= 0
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_failed_replay_report_keeps_completed_steps(
+async def test_chrome_failed_replay_report_keeps_completed_steps(
     record_site: tuple[str, Path],
     tmp_path: Path,
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = cast("Any", session._page)
-        page.evaluate("() => document.getElementById('next').click()")
-        facts = _drain_until(
+        await page.evaluate("() => document.getElementById('next').click()")
+        facts = await _drain_until(
             session,
             lambda collected: sum(fact.get("type") == "doc_start" for fact in collected) >= 2,
         )
@@ -1096,7 +1099,7 @@ def test_chrome_failed_replay_report_keeps_completed_steps(
             env_profile=env,
         )
 
-        report = runner.run(scenario)
+        report = await runner.run(scenario)
         output = tmp_path / "failed.json"
         write_report(report, output)
         restored = parse_report(output.read_bytes())
@@ -1119,10 +1122,10 @@ def test_chrome_failed_replay_report_keeps_completed_steps(
         assert restored.recorded_duration_ms == 1000.0
         assert restored.duration_delta_ms == step.duration_delta_ms
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
+async def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:
     """AC пули: клик по ссылке непосредственно перед полной навигацией попадает
@@ -1130,14 +1133,14 @@ def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
     реплеится без правок."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         page = session._page  # доступ к грани страницы из теста; публичного ацессора нет
         assert page is not None
         # start_path фиксируется на момент start — до действий пользователя.
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/index.html"
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('next')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
@@ -1147,11 +1150,11 @@ def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
         # Живой клик пользователя: capture-слушатель инъекции доставит событие
         # раньше обработчика перехода; полная навигация следует за кликом.
         mouse = page.mouse
-        mouse.move(center_x, center_y)
-        mouse.down()
-        mouse.up()
+        await mouse.move(center_x, center_y)
+        await mouse.down()
+        await mouse.up()
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: _has_fact_of_type(collected, "click")
             and _has_fact_of_type(collected, "doc_start"),
@@ -1177,34 +1180,34 @@ def test_chrome_click_before_full_navigation_is_recorded_and_replayed(
         assert reparsed == scenario
 
         # Реплей без правок: click-шаг ведёт браузер на вторую страницу.
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
-        final_path = session.current_path()
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        final_path = await session.current_path()
         assert final_path == "/second.html"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_spa_click_is_classified_spa(record_site: tuple[str, Path]) -> None:
+async def test_chrome_spa_click_is_classified_spa(record_site: tuple[str, Path]) -> None:
     """SPA-переход после клика классифицируется spa по наблюдаемому исходу
     (SPA-биндинг, AD-5); синтетических переходов от инъекции нет."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/spa.html")
+    session = await _open_record_session(f"{origin}/spa.html")
     try:
         page = session._page
         assert page is not None
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('push')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
         mouse = page.mouse
-        mouse.move(float(rect[0]), float(rect[1]))
-        mouse.down()
-        mouse.up()
+        await mouse.move(float(rect[0]), float(rect[1]))
+        await mouse.down()
+        await mouse.up()
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: _has_fact_of_type(collected, "click")
             and _has_fact_of_type(collected, "spa"),
@@ -1216,13 +1219,13 @@ def test_chrome_spa_click_is_classified_spa(record_site: tuple[str, Path]) -> No
         assert step.targets[0].kind.value == "test-id"  # data-testid приоритетнее
         assert step.targets[0].value == "push-state"
         # Счётчик страницы видел ровно настоящий pushState (AD-5).
-        count = page.evaluate("() => window.__fbgSpaCount ?? 0")
+        count = await page.evaluate("() => window.__fbgSpaCount ?? 0")
         assert count == 1
     finally:
-        session.close()
+        await session.close()
 
 
-def _keyboard_type(session: BrowserSession, text: str) -> None:
+async def _keyboard_type(session: BrowserSession, text: str) -> None:
     """Живая печать по сфокусированному элементу. Посимвольный type есть только
     у настоящей клавиатуры playwright (грань PortalPage несёт лишь press —
     реплей печатает enter_text'ом), поэтому тест обращается к странице напрямую.
@@ -1231,15 +1234,15 @@ def _keyboard_type(session: BrowserSession, text: str) -> None:
 
     page = cast("Any", session._page)
     assert page is not None
-    page.keyboard.type(text)
+    await page.keyboard.type(text)
 
 
-def _mouse_click_center(session: BrowserSession, selector: str) -> None:
+async def _mouse_click_center(session: BrowserSession, selector: str) -> None:
     """Живой клик мышью по центру элемента (образец существующих тестов пули)."""
 
     page = session._page
     assert page is not None
-    rect = page.evaluate(
+    rect = await page.evaluate(
         f"() => {{ const r = document.querySelector({selector!r})"
         ".getBoundingClientRect();"
         " return [r.x + r.width / 2, r.y + r.height / 2]; }"
@@ -1247,27 +1250,27 @@ def _mouse_click_center(session: BrowserSession, selector: str) -> None:
     assert isinstance(rect, list) and len(rect) == 2
     center_x, center_y = float(rect[0]), float(rect[1])
     mouse = page.mouse
-    mouse.move(center_x, center_y)
-    mouse.down()
-    mouse.up()
+    await mouse.move(center_x, center_y)
+    await mouse.down()
+    await mouse.up()
 
 
-def _wait_for_path(session: BrowserSession, expected: str, timeout_s: float = 5.0) -> None:
+async def _wait_for_path(session: BrowserSession, expected: str, timeout_s: float = 5.0) -> None:
     """Ждёт pathname без query (навигация от keypress реплея асинхронна:
     keyboard.press не ждёт сабмита формы, в отличие от locator.click)."""
 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            if session.current_path().split("?", 1)[0] == expected:
+            if (await session.current_path()).split("?", 1)[0] == expected:
                 return
         except Exception:
             pass  # контекст исполнения пересоздаётся навигацией — опрос продолжается
-        time.sleep(0.1)
+        await asyncio.sleep(0.1)
     raise AssertionError(f"страница не пришла на {expected}")
 
 
-def test_chrome_typing_is_coalesced_and_password_masked(record_site: tuple[str, Path]) -> None:
+async def test_chrome_typing_is_coalesced_and_password_masked(record_site: tuple[str, Path]) -> None:
     """AC пули по вводу: живая печать в форму логина — периоды фокуса дают шаги
     type, Enter даёт отдельный keypress с исходом навигации, пароль в файле —
     только MASKED_VALUE; сохранённый сценарий строгим разбором валиден и
@@ -1275,23 +1278,23 @@ def test_chrome_typing_is_coalesced_and_password_masked(record_site: tuple[str, 
     сабмитится."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/form.html")
+    session = await _open_record_session(f"{origin}/form.html")
     try:
         page = session._page
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/form.html"
 
-        _mouse_click_center(session, "#login")
-        _keyboard_type(session, "admin")
-        _mouse_click_center(session, "#pass")
-        _keyboard_type(session, _SECRET)
-        page.keyboard.press("Enter")
+        await _mouse_click_center(session, "#login")
+        await _keyboard_type(session, "admin")
+        await _mouse_click_center(session, "#pass")
+        await _keyboard_type(session, _SECRET)
+        await page.keyboard.press("Enter")
 
         # Ждём второй doc_start: первый — анонс начального документа form.html,
         # второй — документ после сабмита; иначе слив может завершиться до
         # навигации и исход keypress остался бы неклассифицированным.
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: (
                 sum(1 for f in collected if f.get("type") == "click") >= 2
@@ -1321,36 +1324,36 @@ def test_chrome_typing_is_coalesced_and_password_masked(record_site: tuple[str, 
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
         # Реплей без правок: заполнение полей и Enter сабмитят форму.
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
-        _wait_for_path(session, "/done.html")
-        search = page.evaluate("() => location.search")
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        await _wait_for_path(session, "/done.html")
+        search = await page.evaluate("() => location.search")
         assert isinstance(search, str)
         assert "u=admin" in search
         # Пароль введён маркером дословно — подстановка схемы v1, не секрет.
         assert "p=__FBG_MASKED__" in search
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_tab_splits_fields_without_navigation(record_site: tuple[str, Path]) -> None:
+async def test_chrome_tab_splits_fields_without_navigation(record_site: tuple[str, Path]) -> None:
     """Матрица «Esc/Tab» живой записью: Tab закрывает type и даёт отдельный
     keypress без навигации; следующее поле пишется в свой type (цель по
     placeholder); клик мимо полей закрывает ввод и теперь тоже записывается —
     css-путь (D-1) опознал classless div, ранее невидимый для сборщика."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/form.html")
+    session = await _open_record_session(f"{origin}/form.html")
     try:
         page = session._page
         assert page is not None
 
-        _mouse_click_center(session, "#login")
-        _keyboard_type(session, "первый")
-        page.keyboard.press("Tab")
-        _keyboard_type(session, "второй")
-        _mouse_click_center(session, "#blank")  # клик мимо полей уводит фокус
+        await _mouse_click_center(session, "#login")
+        await _keyboard_type(session, "первый")
+        await page.keyboard.press("Tab")
+        await _keyboard_type(session, "второй")
+        await _mouse_click_center(session, "#blank")  # клик мимо полей уводит фокус
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: (
                 sum(1 for f in collected if f.get("type") == "click") >= 2
@@ -1378,10 +1381,10 @@ def test_chrome_tab_splits_fields_without_navigation(record_site: tuple[str, Pat
         # Classless div без семантики и классов: единственная цель — css-путь.
         assert steps[4].targets == (Target(TargetKind.CSS, "body > div"),)
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
+async def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
     record_site: tuple[str, Path],
 ) -> None:
     """Матрица «адресная строка / назад-вперёд» живой записью: кросс-документный
@@ -1393,7 +1396,7 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
     с ожиданием полной готовности страницы (AC пули)."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/index.html")
+    session = await _open_record_session(f"{origin}/index.html")
     try:
         # Факты с момента открытия сессии: первый doc_start — анонс стартового
         # документа (начало записи); его переход ещё ничем не учтён.
@@ -1402,21 +1405,21 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
         while time.monotonic() < deadline and not _has_fact_of_type(
             collected, "doc_start"
         ):
-            collected.extend(session.consume_record_facts())
-            time.sleep(0.1)
+            collected.extend(await session.consume_record_facts())
+            await asyncio.sleep(0.1)
         assert sum(1 for f in collected if f.get("type") == "doc_start") == 1, (
             f"ожидался только анонс стартового документа до перехода: {collected}"
         )
         # Живой кросс-документный переход без записанного действия.
-        session.goto(f"{origin}/second.html")
+        await session.goto(f"{origin}/second.html")
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not any(
             f.get("type") == "doc_start" and f.get("path") == "/second.html"
             for f in collected
         ):
-            collected.extend(session.consume_record_facts())
-            time.sleep(0.1)
+            collected.extend(await session.consume_record_facts())
+            await asyncio.sleep(0.1)
 
         types = [fact.get("type") for fact in collected]
         assert types.count("doc_start") == 2, f"границы документов: {collected}"
@@ -1435,23 +1438,23 @@ def test_chrome_ownerless_navigation_gives_navigate_step_and_replays(
         reparsed = parse_scenario(raw.encode("utf-8"))
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
-        assert session.current_path() == "/second.html"
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        assert await session.current_path() == "/second.html"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_native_alert_records_user_accept_as_dialog_step(
+async def test_chrome_native_alert_records_user_accept_as_dialog_step(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/alert.html")
+    session = await _open_record_session(f"{origin}/alert.html")
     try:
         page = cast("Any", session._page)
         page.once("dialog", lambda dialog: dialog.accept())
-        _mouse_click_center(session, "#alerter")
+        await _mouse_click_center(session, "#alerter")
 
-        facts = _drain_until(session, lambda c: _has_fact_of_type(c, "dialog_result"))
+        facts = await _drain_until(session, lambda c: _has_fact_of_type(c, "dialog_result"))
 
         assert [fact for fact in facts if fact.get("type") == "dialog"] == [
             {"type": "dialog", "method": "alert"}
@@ -1462,26 +1465,26 @@ def test_chrome_native_alert_records_user_accept_as_dialog_step(
         assert "Диалог во время записи" not in serialize_scenario(
             build_scenario("/alert.html", Viewport(width=1280, height=800), steps)
         )
-        assert page.evaluate("() => 1") == 1
+        assert await page.evaluate("() => 1") == 1
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
+async def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/editing.html")
+    session = await _open_record_session(f"{origin}/editing.html")
     try:
         page = cast("Any", session._page)
-        page.dblclick("#cell")
-        page.keyboard.press("Control+A")
-        page.keyboard.type("temporary")
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Backspace")
-        page.click("#note")
-        page.keyboard.type("plain text")
-        facts = _drain_until(
+        await page.dblclick("#cell")
+        await page.keyboard.press("Control+A")
+        await page.keyboard.type("temporary")
+        await page.keyboard.press("Control+A")
+        await page.keyboard.press("Backspace")
+        await page.click("#note")
+        await page.keyboard.type("plain text")
+        facts = await _drain_until(
             session,
             lambda c: any(
                 fact.get("type") == "field_input" and fact.get("value") == "plain text"
@@ -1505,25 +1508,25 @@ def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
         )
         assert scenario.schema_version == 6
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/editing.html")
+    session = await _open_replay_session(f"{origin}/editing.html")
     try:
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
         page = cast("Any", session._page)
-        assert page.evaluate("() => window.cellDoubleClicks") == 1
-        assert page.evaluate("() => window.cellClicks") == 2
-        assert page.evaluate("() => document.getElementById('cell').textContent") == ""
-        assert page.evaluate("() => document.getElementById('note').innerText") == "plain text"
+        assert await page.evaluate("() => window.cellDoubleClicks") == 1
+        assert await page.evaluate("() => window.cellClicks") == 2
+        assert await page.evaluate("() => document.getElementById('cell').textContent") == ""
+        assert await page.evaluate("() => document.getElementById('note').innerText") == "plain text"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_covered_textarea_double_click_targets_cell_then_fills(
+async def test_chrome_covered_textarea_double_click_targets_cell_then_fills(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/covered-editor.html")
+    session = await _open_replay_session(f"{origin}/covered-editor.html")
     try:
         target = Target(TargetKind.CSS, "textarea.text-area.focus-element")
         scenario = parse_scenario(
@@ -1548,20 +1551,20 @@ def test_chrome_covered_textarea_double_click_targets_cell_then_fills(
             )
         )
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
         page = cast("Any", session._page)
-        assert page.evaluate("() => window.cellDoubleClicks") == 1
-        assert page.locator("textarea").input_value() == "6"
+        assert await page.evaluate("() => window.cellDoubleClicks") == 1
+        assert await page.locator("textarea").input_value() == "6"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_covered_textarea_type_reactivates_cell_then_fills(
+async def test_chrome_covered_textarea_type_reactivates_cell_then_fills(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/covered-editor.html")
+    session = await _open_replay_session(f"{origin}/covered-editor.html")
     try:
         target = Target(TargetKind.CSS, "textarea.text-area.focus-element")
         scenario = build_scenario(
@@ -1577,26 +1580,26 @@ def test_chrome_covered_textarea_type_reactivates_cell_then_fills(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
         page = cast("Any", session._page)
-        assert page.evaluate("() => window.cellDoubleClicks") == 1
-        assert page.locator("textarea").input_value() == "6"
+        assert await page.evaluate("() => window.cellDoubleClicks") == 1
+        assert await page.locator("textarea").input_value() == "6"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_before_after_value_and_text_alias_cycle(
+async def test_chrome_before_after_value_and_text_alias_cycle(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/value-cycle.html")
+    session = await _open_record_session(f"{origin}/value-cycle.html")
     try:
         page = cast("Any", session._page)
-        page.click("#cell")
-        page.keyboard.press("Control+A")
-        page.keyboard.type("6")
-        facts = _drain_until(
+        await page.click("#cell")
+        await page.keyboard.press("Control+A")
+        await page.keyboard.type("6")
+        facts = await _drain_until(
             session,
             lambda collected: any(
                 fact.get("type") == "field_input" and fact.get("value") == "6"
@@ -1621,60 +1624,60 @@ def test_chrome_before_after_value_and_text_alias_cycle(
         )
         assert scenario.schema_version == 6
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/value-cycle.html")
+    session = await _open_replay_session(f"{origin}/value-cycle.html")
     try:
         replayer = Replayer(session, origin, step_delay_ms=0)
         page = cast("Any", session._page)
         for expected in ("6", "4", "6"):
-            replayer.run_iteration(scenario, reuse_current_start=True)
-            assert page.evaluate("() => document.getElementById('cell').innerText") == expected
-        assert page.evaluate("() => window.cellDoubleClicks") == 3
+            await replayer.run_iteration(scenario, reuse_current_start=True)
+            assert await page.evaluate("() => document.getElementById('cell').innerText") == expected
+        assert await page.evaluate("() => window.cellDoubleClicks") == 3
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_nested_checkbox_uses_semantic_label_after_layout_change(
+async def test_chrome_nested_checkbox_uses_semantic_label_after_layout_change(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/checkbox.html")
+    session = await _open_record_session(f"{origin}/checkbox.html")
     try:
         page = cast("Any", session._page)
-        page.click("#red")
-        facts = _drain_until(session, lambda collected: _has_fact_of_type(collected, "click"))
+        await page.click("#red")
+        facts = await _drain_until(session, lambda collected: _has_fact_of_type(collected, "click"))
         click_step = next(step for step in collect_steps(facts) if step.type is StepType.CLICK)
         assert click_step.targets[0] == Target(TargetKind.LABEL, "Красный")
         scenario = build_scenario(
             "/checkbox.html", Viewport(width=1280, height=800), [click_step]
         )
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/checkbox.html")
+    session = await _open_replay_session(f"{origin}/checkbox.html")
     try:
         page = cast("Any", session._page)
-        page.evaluate(
+        await page.evaluate(
             """() => {
                 const options = document.getElementById('options');
                 options.appendChild(options.children[0]);
                 document.getElementById('red').checked = false;
             }"""
         )
-        Replayer(session, origin, step_delay_ms=0).run_iteration(
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(
             scenario, reuse_current_start=True
         )
-        assert page.evaluate("() => document.getElementById('red').checked") is True
+        assert await page.evaluate("() => document.getElementById('red').checked") is True
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_ambiguous_open_list_uses_recorded_structural_target(
+async def test_chrome_ambiguous_open_list_uses_recorded_structural_target(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/multi-menu.html")
+    session = await _open_replay_session(f"{origin}/multi-menu.html")
     try:
         scenario = build_scenario(
             "/multi-menu.html",
@@ -1691,20 +1694,20 @@ def test_chrome_ambiguous_open_list_uses_recorded_structural_target(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
         page = cast("Any", session._page)
-        assert page.evaluate("() => document.getElementById('menu-second').hidden") is False
-        assert page.evaluate("() => document.getElementById('menu-first').hidden") is True
+        assert await page.evaluate("() => document.getElementById('menu-second').hidden") is False
+        assert await page.evaluate("() => document.getElementById('menu-first').hidden") is True
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_text_timeout_retries_uncovered_visible_match(
+async def test_chrome_text_timeout_retries_uncovered_visible_match(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/text-retry.html")
+    session = await _open_replay_session(f"{origin}/text-retry.html")
     try:
         scenario = build_scenario(
             "/text-retry.html",
@@ -1718,21 +1721,21 @@ def test_chrome_text_timeout_retries_uncovered_visible_match(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
+        await Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
             scenario
         )
 
         assert session._page is not None
-        assert session._page.evaluate("() => window.choiceClicks") == 1
+        assert await session._page.evaluate("() => window.choiceClicks") == 1
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_timeout_reports_disabled_state_without_page_text(
+async def test_chrome_timeout_reports_disabled_state_without_page_text(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/text-retry.html")
+    session = await _open_replay_session(f"{origin}/text-retry.html")
     try:
         scenario = build_scenario(
             "/text-retry.html",
@@ -1747,21 +1750,21 @@ def test_chrome_timeout_reports_disabled_state_without_page_text(
         )
 
         with pytest.raises(RunAborted) as error:
-            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
+            await Replayer(session, origin, step_delay_ms=0, step_timeout_ms=100).run_iteration(
                 scenario
             )
 
         assert '"disabled": true' in str(error.value)
         assert '"cover"' in str(error.value)
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_hidden_radio_replays_through_visible_label(
+async def test_chrome_hidden_radio_replays_through_visible_label(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/hidden-choice.html")
+    session = await _open_replay_session(f"{origin}/hidden-choice.html")
     try:
         scenario = build_scenario(
             "/hidden-choice.html",
@@ -1779,26 +1782,26 @@ def test_chrome_hidden_radio_replays_through_visible_label(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
         page = cast("Any", session._page)
-        assert page.evaluate("() => document.getElementById('vanilla').checked") is True
+        assert await page.evaluate("() => document.getElementById('vanilla').checked") is True
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_choice_editor_records_once_and_cycles_on_replay(
+async def test_chrome_choice_editor_records_once_and_cycles_on_replay(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/choice-editor.html")
+    session = await _open_record_session(f"{origin}/choice-editor.html")
     try:
         page = cast("Any", session._page)
-        page.dblclick("#cell")
-        page.locator('label[for="chocolate"]').click()
-        page.dblclick("#cell")
-        page.locator('label[for="vanilla"]').click()
-        facts = _drain_until(
+        await page.dblclick("#cell")
+        await page.locator('label[for="chocolate"]').click()
+        await page.dblclick("#cell")
+        await page.locator('label[for="vanilla"]').click()
+        facts = await _drain_until(
             session,
             lambda collected: sum(
                 fact.get("type") == "click" and fact.get("choice_value") is not None
@@ -1820,38 +1823,38 @@ def test_chrome_choice_editor_records_once_and_cycles_on_replay(
             (change.before, change.after) for change in scenario.editors[0].history
         ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/choice-editor.html")
+    session = await _open_replay_session(f"{origin}/choice-editor.html")
     try:
         page = cast("Any", session._page)
         replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
         for count in (1, 2, 3):
-            replayer.run_iteration(scenario, reuse_current_start=True)
-            assert page.evaluate("() => window.choiceHistory") == [
+            await replayer.run_iteration(scenario, reuse_current_start=True)
+            assert await page.evaluate("() => window.choiceHistory") == [
                 "шоколадное", "ванильное"
             ] * count
-            assert page.locator("#cell").text_content() == "ванильное"
-            assert page.locator("#menu").is_hidden()
+            assert await page.locator("#cell").text_content() == "ванильное"
+            assert await page.locator("#menu").is_hidden()
         assert [
             (change.before, change.after) for change in scenario.editors[0].history
         ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_checkbox_editor_reverses_actual_boolean_state(
+async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/checkbox-editor.html")
+    session = await _open_record_session(f"{origin}/checkbox-editor.html")
     try:
         page = cast("Any", session._page)
-        page.dblclick("#cell")
-        page.locator('label[for="red"]').click()
-        page.dblclick("#cell")
-        page.locator('label[for="green"]').click()
-        facts = _drain_until(
+        await page.dblclick("#cell")
+        await page.locator('label[for="red"]').click()
+        await page.dblclick("#cell")
+        await page.locator('label[for="green"]').click()
+        facts = await _drain_until(
             session,
             lambda collected: sum(
                 fact.get("type") == "click" and fact.get("choice_value") == "true"
@@ -1876,27 +1879,27 @@ def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         ] == [("false", "true"), ("false", "true")]
         replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
 
-        replayer.run_iteration(scenario, reuse_current_start=True)
-        assert page.locator("#red").is_checked() is False
-        assert page.locator("#green").is_checked() is False
-        replayer.run_iteration(scenario, reuse_current_start=True)
-        assert page.locator("#red").is_checked() is True
-        assert page.locator("#green").is_checked() is True
+        await replayer.run_iteration(scenario, reuse_current_start=True)
+        assert await page.locator("#red").is_checked() is False
+        assert await page.locator("#green").is_checked() is False
+        await replayer.run_iteration(scenario, reuse_current_start=True)
+        assert await page.locator("#red").is_checked() is True
+        assert await page.locator("#green").is_checked() is True
     finally:
-        session.close()
+        await session.close()
 
 
 @pytest.mark.parametrize("choice", ["ok", "cancel"])
-def test_chrome_html_modal_choice_replays_as_ordinary_clicks(
+async def test_chrome_html_modal_choice_replays_as_ordinary_clicks(
     record_site: tuple[str, Path], choice: str
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/html-modal.html")
+    session = await _open_record_session(f"{origin}/html-modal.html")
     try:
         page = cast("Any", session._page)
-        page.click("#open")
-        page.click(f"#{choice}")
-        facts = _drain_until(
+        await page.click("#open")
+        await page.click(f"#{choice}")
+        facts = await _drain_until(
             session, lambda c: sum(fact.get("type") == "click" for fact in c) >= 2
         )
         steps = collect_steps(facts)
@@ -1911,32 +1914,32 @@ def test_chrome_html_modal_choice_replays_as_ordinary_clicks(
             )
         )
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/html-modal.html")
+    session = await _open_replay_session(f"{origin}/html-modal.html")
     try:
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
         page = cast("Any", session._page)
-        assert page.evaluate("() => document.getElementById('choice').textContent") == choice
-        assert page.evaluate("() => document.getElementById('modal').hidden") is True
+        assert await page.evaluate("() => document.getElementById('choice').textContent") == choice
+        assert await page.evaluate("() => document.getElementById('modal').hidden") is True
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
+async def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/native.html")
+    session = await _open_record_session(f"{origin}/native.html")
     try:
         page = cast("Any", session._page)
         page.once("dialog", lambda dialog: dialog.accept())
-        page.click("#confirm")
+        await page.click("#confirm")
         page.once("dialog", lambda dialog: dialog.accept(""))
-        page.click("#prompt")
+        await page.click("#prompt")
         page.once("dialog", lambda dialog: dialog.dismiss())
-        page.click("#dismiss")
-        facts = _drain_until(
+        await page.click("#dismiss")
+        facts = await _drain_until(
             session,
             lambda c: sum(fact.get("type") == "dialog_result" for fact in c) >= 3,
         )
@@ -1960,9 +1963,9 @@ def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
         assert scenario.schema_version == 6
         assert "secret message" not in serialize_scenario(scenario)
     finally:
-        session.close()
+        await session.close()
 
-    session = _open_replay_session(f"{origin}/native.html")
+    session = await _open_replay_session(f"{origin}/native.html")
     try:
         env = EnvProfile(
             portal_profile="test",
@@ -1972,7 +1975,7 @@ def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
             machine="test",
             python_version="test",
         )
-        report = BenchmarkRunner(
+        report = await BenchmarkRunner(
             Replayer(session, origin, step_delay_ms=0, step_timeout_ms=2000),
             repeat=1,
             warmup=0,
@@ -1981,20 +1984,20 @@ def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
         assert report.outcome is Outcome.COMPLETED
         assert json.loads(serialize_report(report))["report_version"] == 2
         page = cast("Any", session._page)
-        assert page.evaluate("() => window.nativeResults") == {
+        assert await page.evaluate("() => window.nativeResults") == {
             "confirm": True,
             "prompt": "",
             "dismiss": False,
         }
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_async_dialog_is_consumed_after_trigger_returns(
+async def test_chrome_async_dialog_is_consumed_after_trigger_returns(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/native.html")
+    session = await _open_replay_session(f"{origin}/native.html")
     try:
         scenario = build_scenario(
             "/native.html",
@@ -2013,21 +2016,21 @@ def test_chrome_async_dialog_is_consumed_after_trigger_returns(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
+        await Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
             scenario
         )
 
         page = cast("Any", session._page)
-        assert page.evaluate("() => window.nativeResults.async") is True
+        assert await page.evaluate("() => window.nativeResults.async") is True
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_missing_dialog_report_keeps_completed_steps(
+async def test_chrome_missing_dialog_report_keeps_completed_steps(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/native.html")
+    session = await _open_replay_session(f"{origin}/native.html")
     try:
         scenario = build_scenario(
             "/native.html",
@@ -2050,7 +2053,7 @@ def test_chrome_missing_dialog_report_keeps_completed_steps(
             machine="test",
             python_version="test",
         )
-        report = BenchmarkRunner(
+        report = await BenchmarkRunner(
             Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000),
             repeat=1,
             warmup=0,
@@ -2061,14 +2064,14 @@ def test_chrome_missing_dialog_report_keeps_completed_steps(
         assert report.reason is not None and "не открылся" in report.reason
         assert [step.step_number for step in report.iterations[0].steps] == [1]
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_unexpected_dialog_fails_without_auto_dismiss(
+async def test_chrome_unexpected_dialog_fails_without_auto_dismiss(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/native.html")
+    session = await _open_replay_session(f"{origin}/native.html")
     try:
         scenario = build_scenario(
             "/native.html",
@@ -2083,7 +2086,7 @@ def test_chrome_unexpected_dialog_fails_without_auto_dismiss(
         )
         started = time.monotonic()
         with pytest.raises(RunAborted) as err:
-            Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
+            await Replayer(session, origin, step_delay_ms=0, step_timeout_ms=1000).run_iteration(
                 scenario
             )
 
@@ -2091,17 +2094,17 @@ def test_chrome_unexpected_dialog_fails_without_auto_dismiss(
         assert "неожиданный" in str(err.value)
         assert "secret message" not in str(err.value)
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_vertical_wheel_does_not_duplicate_nested_horizontal_scroller(
+async def test_chrome_vertical_wheel_does_not_duplicate_nested_horizontal_scroller(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/nested-scroll.html")
+    session = await _open_record_session(f"{origin}/nested-scroll.html")
     try:
         page = cast("Any", session._page)
-        page.evaluate(
+        await page.evaluate(
             """() => {
                 document.getElementById('inner').dispatchEvent(
                     new WheelEvent('wheel', {bubbles: true, deltaY: 100}),
@@ -2111,25 +2114,25 @@ def test_chrome_vertical_wheel_does_not_duplicate_nested_horizontal_scroller(
                 outer.dispatchEvent(new Event('scroll'));
             }"""
         )
-        facts = session.consume_record_facts()
+        facts = await session.consume_record_facts()
 
-        assert page.evaluate("() => document.getElementById('outer').scrollTop") == 100
+        assert await page.evaluate("() => document.getElementById('outer').scrollTop") == 100
         assert sum(fact.get("type") == "wheel" for fact in facts) == 1
         assert [fact for fact in facts if fact.get("type") == "scroll"] == []
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_field_state_classes_survive_record_and_replay(
+async def test_chrome_field_state_classes_survive_record_and_replay(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/field-state.html")
+    session = await _open_record_session(f"{origin}/field-state.html")
     try:
         page = cast("Any", session._page)
-        page.click("#field")
-        page.click("#all-option")
-        facts = _drain_until(
+        await page.click("#field")
+        await page.click("#all-option")
+        facts = await _drain_until(
             session,
             lambda collected: sum(
                 fact.get("type") == "click" for fact in collected
@@ -2144,7 +2147,7 @@ def test_chrome_field_state_classes_survive_record_and_replay(
             TargetKind.CSS,
             "div.v-field.v-field--appended.v-field--center-affix.v-theme--light",
         )
-        page.evaluate(
+        await page.evaluate(
             """() => {
                 document.getElementById('field').className =
                     'v-field v-field--appended v-field--center-affix v-theme--light';
@@ -2159,26 +2162,26 @@ def test_chrome_field_state_classes_survive_record_and_replay(
             click_steps,
         )
 
-        Replayer(
+        await Replayer(
             session, origin, step_delay_ms=0, step_timeout_ms=200
         ).run_iteration(scenario, reuse_current_start=True)
 
-        assert page.evaluate("() => window.fieldClicks") == 1
-        assert page.evaluate("() => window.selected") == "all"
+        assert await page.evaluate("() => window.fieldClicks") == 1
+        assert await page.evaluate("() => window.selected") == "all"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_native_select_reverses_and_repeats(
+async def test_chrome_native_select_reverses_and_repeats(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/pointer.html")
+    session = await _open_record_session(f"{origin}/pointer.html")
     try:
         page = cast("Any", session._page)
-        page.focus("#city")
-        page.select_option("#city", "msk")
-        facts = _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
+        await page.focus("#city")
+        await page.select_option("#city", "msk")
+        facts = await _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
         steps = collect_steps(facts)
         scenario = parse_scenario(
             serialize_scenario(
@@ -2188,48 +2191,48 @@ def test_chrome_native_select_reverses_and_repeats(
         assert scenario.editors[0].history[0].before == ""
         replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
 
-        replayer.run_iteration(scenario, reuse_current_start=True)
-        assert page.locator("#city").input_value() == ""
-        replayer.run_iteration(scenario, reuse_current_start=True)
-        assert page.locator("#city").input_value() == "msk"
+        await replayer.run_iteration(scenario, reuse_current_start=True)
+        assert await page.locator("#city").input_value() == ""
+        await replayer.run_iteration(scenario, reuse_current_start=True)
+        assert await page.locator("#city").input_value() == "msk"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_pointer_actions_are_recorded_and_replayed(
+async def test_chrome_pointer_actions_are_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:
     """Запись и replay покрывают select, hover, оконный scroll и обе оси
     прокрутки контейнера: обычный wheel по вертикали и Shift+wheel по горизонтали."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/pointer.html")
+    session = await _open_record_session(f"{origin}/pointer.html")
     try:
         # Грань Any: живые page.select_option и mouse.wheel шире протокола
         # PortalPage (образец _keyboard_type).
         page = cast("Any", session._page)
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/pointer.html"
 
         # 1. Выбор опции нативного select — живой change от select_option.
-        page.focus("#city")
-        page.select_option("#city", "msk")
-        facts = _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
+        await page.focus("#city")
+        await page.select_option("#city", "msk")
+        facts = await _drain_until(session, lambda c: _has_fact_of_type(c, "select"))
         assert _has_fact_of_type(facts, "select"), f"факт select потерян: {facts}"
 
         # 2. Обычный wheel прокручивает контейнер по вертикали, Shift+wheel —
         # по горизонтали. Последовательные wheel-события образуют одну серию.
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('scroller')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
-        page.mouse.move(float(rect[0]), float(rect[1]))
-        page.mouse.wheel(0, 80)
+        await page.mouse.move(float(rect[0]), float(rect[1]))
+        await page.mouse.wheel(0, 80)
         facts.extend(
-            _drain_until(
+            await _drain_until(
                 session,
                 lambda c: any(
                     fact.get("type") == "wheel" and fact.get("test_id") == "scroll-area"
@@ -2237,13 +2240,13 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
                 ),
             )
         )
-        page.keyboard.down("Shift")
+        await page.keyboard.down("Shift")
         try:
-            page.mouse.wheel(0, 120)
+            await page.mouse.wheel(0, 120)
         finally:
-            page.keyboard.up("Shift")
+            await page.keyboard.up("Shift")
         facts.extend(
-            _drain_until(
+            await _drain_until(
                 session,
                 lambda c: any(
                     fact.get("type") == "wheel"
@@ -2253,27 +2256,27 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
                 ),
             )
         )
-        time.sleep(0.4)
-        facts.extend(session.consume_record_facts())
+        await asyncio.sleep(0.4)
+        facts.extend(await session.consume_record_facts())
 
         # 3. Наведение на зону: обработчик страницы показывает метку.
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('zone')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
         mouse = page.mouse
-        mouse.move(float(rect[0]), float(rect[1]))
+        await mouse.move(float(rect[0]), float(rect[1]))
 
         # 4. Оконная прокрутка колёсиком: курсор над зоной (не над контейнером);
         # небольшой сдвиг — зона остаётся под неподвижным курсором после
         # прокрутки, Chrome не пересчитывает hover-состояние (иначе транзитный
         # mouseover по пролетающему контенту css-путём D-1 перебил бы цель
         # серии наведения).
-        page.mouse.wheel(0, 20)
+        await page.mouse.wheel(0, 20)
         facts.extend(
-            _drain_until(
+            await _drain_until(
                 session,
                 lambda c: any(
                     fact.get("type") == "wheel" and fact.get("test_id") == "hover-zone"
@@ -2281,10 +2284,10 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
                 ),
             )
         )
-        time.sleep(0.6)
-        page.evaluate("() => window.scrollTo(0, 40)")
+        await asyncio.sleep(0.6)
+        await page.evaluate("() => window.scrollTo(0, 40)")
         facts.extend(
-            _drain_until(
+            await _drain_until(
                 session,
                 lambda c: any(
                     fact.get("type") == "scroll" and fact.get("test_id") is None
@@ -2292,16 +2295,16 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
                 ),
             )
         )
-        page.mouse.move(1200, 750)
-        rect = page.evaluate(
+        await page.mouse.move(1200, 750)
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('zone')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
-        page.mouse.move(float(rect[0]), float(rect[1]))
-        time.sleep(0.2)
-        facts.extend(session.consume_record_facts())
+        await page.mouse.move(float(rect[0]), float(rect[1]))
+        await asyncio.sleep(0.2)
+        facts.extend(await session.consume_record_facts())
 
         types = [fact.get("type") for fact in facts]
         assert "hover" in types, f"факт hover потерян: {facts}"
@@ -2358,7 +2361,7 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         assert wheel_events[0].shift is False
         assert wheel_events[1].shift is True
         assert wheel_events[2].delta_y == 20
-        final_scroll_y = page.evaluate("() => window.scrollY")
+        final_scroll_y = await page.evaluate("() => window.scrollY")
         assert isinstance(final_scroll_y, (int, float)) and int(final_scroll_y) == 40
         assert window_scroll_step.coords == Coords(x=0, y=40)
         assert window_scroll_step.targets == () and window_scroll_step.value is None
@@ -2370,46 +2373,46 @@ def test_chrome_pointer_actions_are_recorded_and_replayed(
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
 
         # Возврат на start перезагружает select в before; replay применяет after.
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
-        selected = page.evaluate("() => document.getElementById('city').value")
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        selected = await page.evaluate("() => document.getElementById('city').value")
         assert selected == "msk"
-        mark_display = page.evaluate(
+        mark_display = await page.evaluate(
             "() => document.getElementById('hover-mark').style.display"
         )
         assert isinstance(mark_display, str) and mark_display == "block"
-        replayed_y = page.evaluate("() => window.scrollY")
+        replayed_y = await page.evaluate("() => window.scrollY")
         assert isinstance(replayed_y, (int, float)) and 35 <= replayed_y <= 40
-        replayed_container = page.evaluate(
+        replayed_container = await page.evaluate(
             "() => { const element = document.getElementById('scroller');"
             " return [element.scrollLeft, element.scrollTop]; }"
         )
         assert replayed_container == [120, 80]
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_shift_wheel_zoom_is_recorded_and_replayed(
+async def test_chrome_shift_wheel_zoom_is_recorded_and_replayed(
     record_site: tuple[str, Path],
 ) -> None:
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/zoom.html")
+    session = await _open_record_session(f"{origin}/zoom.html")
     try:
         page = cast("Any", session._page)
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('diagram')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
-        page.mouse.move(float(rect[0]), float(rect[1]))
-        page.keyboard.down("Shift")
+        await page.mouse.move(float(rect[0]), float(rect[1]))
+        await page.keyboard.down("Shift")
         try:
-            page.mouse.wheel(0, -120)
-            page.mouse.wheel(0, -120)
-            page.mouse.wheel(0, 120)
+            await page.mouse.wheel(0, -120)
+            await page.mouse.wheel(0, -120)
+            await page.mouse.wheel(0, 120)
         finally:
-            page.keyboard.up("Shift")
-        facts = _drain_until(
+            await page.keyboard.up("Shift")
+        facts = await _drain_until(
             session,
             lambda c: sum(fact.get("type") == "wheel" for fact in c) >= 3,
         )
@@ -2426,17 +2429,17 @@ def test_chrome_shift_wheel_zoom_is_recorded_and_replayed(
 
         scenario = build_scenario("/zoom.html", Viewport(width=1280, height=800), steps)
         reparsed = parse_scenario(serialize_scenario(scenario))
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
 
-        replayed_events = page.evaluate("() => window.zoomEvents")
+        replayed_events = await page.evaluate("() => window.zoomEvents")
         assert isinstance(replayed_events, list) and len(replayed_events) == 3
         assert all(event["shiftKey"] for event in replayed_events)
-        assert page.evaluate("() => document.getElementById('diagram').dataset.scale") == "1.25"
+        assert await page.evaluate("() => document.getElementById('diagram').dataset.scale") == "1.25"
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_drag_pair_is_recorded_without_replay(record_site: tuple[str, Path]) -> None:
+async def test_chrome_drag_pair_is_recorded_without_replay(record_site: tuple[str, Path]) -> None:
     """Матрица «Перетаскивание» живой записью: пара dragstart/dragend HTML5 DnD
     сворачивается страницей в один факт drag с целыми page-координатами; dragend
     без парного dragstart (файл, тащенный извне окна) игнорируется молча; шаг
@@ -2445,13 +2448,13 @@ def test_chrome_drag_pair_is_recorded_without_replay(record_site: tuple[str, Pat
     синтетическая мышь Playwright событий DnD не порождает."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/pointer.html")
+    session = await _open_record_session(f"{origin}/pointer.html")
     try:
         page = session._page
         assert page is not None
         # Сирота-_dragend диспетчеризуется первой: инъекция игнорирует её молча;
         # затем пара с координатами центра блока и смещением к точке броска.
-        coords = page.evaluate(
+        coords = await page.evaluate(
             "() => {"
             " const box = document.getElementById('box');"
             " box.dispatchEvent(new DragEvent('dragend',"
@@ -2473,8 +2476,8 @@ def test_chrome_drag_pair_is_recorded_without_replay(record_site: tuple[str, Pat
         collected: list[dict[str, object]] = []
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not _has_fact_of_type(collected, "drag"):
-            collected.extend(session.consume_record_facts())
-            time.sleep(0.1)
+            collected.extend(await session.consume_record_facts())
+            await asyncio.sleep(0.1)
         drag_facts = [f for f in collected if f.get("type") == "drag"]
         assert len(drag_facts) == 1, f"ожидался ровно один факт пары: {collected}"
         assert drag_facts[0].get("from_x") == from_x
@@ -2498,10 +2501,10 @@ def test_chrome_drag_pair_is_recorded_without_replay(record_site: tuple[str, Pat
         assert reparsed == scenario
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
+async def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
     record_site: tuple[str, Path],
 ) -> None:
     """Verify-критерий тикета живой записью. Клик по элементу с data-testid +
@@ -2517,17 +2520,17 @@ def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
     своей css-целью."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/targets.html")
+    session = await _open_record_session(f"{origin}/targets.html")
     try:
         page = session._page
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/targets.html"
 
         for selector in ("#multi", "#bare", "#shifter"):
-            _mouse_click_center(session, selector)
+            await _mouse_click_center(session, selector)
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: sum(1 for f in collected if f.get("type") == "click") >= 3,
         )
@@ -2564,7 +2567,7 @@ def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
 
         # Смена DOM между записью и реплеем, переживаемая через флаги
         # localStorage: страница применяет мутации при каждой загрузке.
-        page.evaluate(
+        await page.evaluate(
             "() => {"
             " localStorage.setItem('__fbgMutateSemantics', '1');"
             " localStorage.setItem('__fbgMutateClass', '1');"
@@ -2573,24 +2576,24 @@ def test_chrome_ordered_targets_survive_dom_change_between_record_and_replay(
 
         # Реплей без правок файла: возврат на start_path применяет мутации,
         # перебор целей строго по порядку находит элементы живыми кандидатами.
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         assert (
-            page.evaluate("() => document.getElementById('mark-multi').style.display")
+            await page.evaluate("() => document.getElementById('mark-multi').style.display")
             == "block"
         )
         assert (
-            page.evaluate("() => document.getElementById('mark-bare').style.display")
+            await page.evaluate("() => document.getElementById('mark-bare').style.display")
             == "block"
         )
         assert (
-            page.evaluate("() => document.getElementById('mark-shifter').style.display")
+            await page.evaluate("() => document.getElementById('mark-shifter').style.display")
             == "block"
         )
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_container_aria_label_is_not_recorded_as_target(
+async def test_chrome_container_aria_label_is_not_recorded_as_target(
     record_site: tuple[str, Path],
 ) -> None:
     """Живой пин регрессии HITL ИФТ 2026-11-25: контейнерная aria-label не
@@ -2606,20 +2609,20 @@ def test_chrome_container_aria_label_is_not_recorded_as_target(
     (счётчики на странице) и кнопку."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/nav-label.html")
+    session = await _open_record_session(f"{origin}/nav-label.html")
     try:
         page = session._page
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/nav-label.html"
 
         # Шеврон без собственной метки (метка только у контейнера nav) и с
         # меткой на неинтерактивном span — плюс иконочная кнопка со своей
         # aria-label на самом управляющем узле.
         for selector in ("#toggle-plain i", "#toggle-labelled i", "#icon-button"):
-            _mouse_click_center(session, selector)
+            await _mouse_click_center(session, selector)
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: sum(1 for f in collected if f.get("type") == "click") >= 3,
         )
@@ -2645,24 +2648,24 @@ def test_chrome_container_aria_label_is_not_recorded_as_target(
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
         assert reparsed == scenario
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(reparsed)
         assert (
-            page.evaluate("() => document.getElementById('toggle-plain').dataset.clicks")
+            await page.evaluate("() => document.getElementById('toggle-plain').dataset.clicks")
             == "1"
         )
         assert (
-            page.evaluate("() => document.getElementById('toggle-labelled').dataset.clicks")
+            await page.evaluate("() => document.getElementById('toggle-labelled').dataset.clicks")
             == "1"
         )
         assert (
-            page.evaluate("() => document.getElementById('icon-button').dataset.clicks")
+            await page.evaluate("() => document.getElementById('icon-button').dataset.clicks")
             == "1"
         )
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_click_on_concatenated_row_carries_text_parts(
+async def test_chrome_click_on_concatenated_row_carries_text_parts(
     record_site: tuple[str, Path],
 ) -> None:
     """Интеграционный пин follow-up D-1(4): клик по строке из двух текстовых
@@ -2674,14 +2677,14 @@ def test_chrome_click_on_concatenated_row_carries_text_parts(
     разбором."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/switcher.html")
+    session = await _open_record_session(f"{origin}/switcher.html")
     try:
         page = session._page
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/switcher.html"
 
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('row')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
@@ -2690,11 +2693,11 @@ def test_chrome_click_on_concatenated_row_carries_text_parts(
         # Наведение перед кликом: серия к тем же целям должна погаситься
         # правилом значимости, несмотря на text_parts факта клика.
         mouse = page.mouse
-        mouse.move(float(rect[0]), float(rect[1]))
-        mouse.down()
-        mouse.up()
+        await mouse.move(float(rect[0]), float(rect[1]))
+        await mouse.down()
+        await mouse.up()
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: any(
                 fact.get("type") == "click"
@@ -2736,10 +2739,10 @@ def test_chrome_click_on_concatenated_row_carries_text_parts(
         assert serialize_scenario(parse_scenario(raw.encode("utf-8"))) == raw
         assert reparsed == scenario
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_click_on_native_select_writes_no_text_parts(
+async def test_chrome_click_on_native_select_writes_no_text_parts(
     record_site: tuple[str, Path],
 ) -> None:
     """Закрепление находки ревью follow-up D-1(4): Never «не писать parts у
@@ -2751,25 +2754,25 @@ def test_chrome_click_on_native_select_writes_no_text_parts(
     кандидатами не становятся."""
 
     origin, _root = record_site
-    session = _open_record_session(f"{origin}/select.html")
+    session = await _open_record_session(f"{origin}/select.html")
     try:
         page = session._page
         assert page is not None
-        start_path = session.current_path()
+        start_path = await session.current_path()
         assert start_path == "/select.html"
 
-        rect = page.evaluate(
+        rect = await page.evaluate(
             "() => { const r = document.getElementById('pick')"
             ".getBoundingClientRect();"
             " return [r.x + r.width / 2, r.y + r.height / 2]; }"
         )
         assert isinstance(rect, list) and len(rect) == 2
         mouse = page.mouse
-        mouse.move(float(rect[0]), float(rect[1]))
-        mouse.down()
-        mouse.up()
+        await mouse.move(float(rect[0]), float(rect[1]))
+        await mouse.down()
+        await mouse.up()
 
-        facts = _drain_until(
+        facts = await _drain_until(
             session,
             lambda collected: any(fact.get("type") == "click" for fact in collected),
         )
@@ -2788,10 +2791,10 @@ def test_chrome_click_on_native_select_writes_no_text_parts(
         assert texts == ["Первая опция Вторая опция"], kinds_values
         assert ("css", "select.native-select") in kinds_values
     finally:
-        session.close()
+        await session.close()
 
 
-def test_chrome_menu_row_drift_clicks_recorded_row(
+async def test_chrome_menu_row_drift_clicks_recorded_row(
     record_site: tuple[str, Path],
 ) -> None:
     """Регрессия меню ДЗО (HITL 2026-12-03) на живом реплее: скрытый клон
@@ -2803,7 +2806,7 @@ def test_chrome_menu_row_drift_clicks_recorded_row(
     (общий обеим строкам) впереди записанного текста."""
 
     origin, _root = record_site
-    session = _open_replay_session(f"{origin}/menu-drift.html")
+    session = await _open_replay_session(f"{origin}/menu-drift.html")
     try:
         page = session._page
         assert page is not None
@@ -2828,16 +2831,16 @@ def test_chrome_menu_row_drift_clicks_recorded_row(
             ],
         )
 
-        Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
 
         # Клик дошёл до записанной строки, а не до структурного победителя-чужака.
         assert (
-            page.evaluate("() => document.getElementById('result').textContent")
+            await page.evaluate("() => document.getElementById('result').textContent")
             == "Вторая строка"
         )
         assert (
-            page.evaluate("() => document.getElementById('result').dataset.clicks")
+            await page.evaluate("() => document.getElementById('result').dataset.clicks")
             == "1"
         )
     finally:
-        session.close()
+        await session.close()

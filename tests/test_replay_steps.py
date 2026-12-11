@@ -13,11 +13,12 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Final
 
 import pytest
+import pytest_asyncio
 
 from fbg import diaglog
 from fbg.core.benchmark.errors import RunAborted
@@ -44,6 +45,10 @@ from fbg.platform.session import (
 )
 
 from .conftest import FakeGateway
+
+# Все тесты модуля исполняются на одном module-лупе событий: браузерная
+# фикстура chrome_site — module-scoped (loop_scope="module").
+pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 #: Механическая подмена профиля окружения: раннер обязан его получить (AD-9).
 _ENV_PROFILE = EnvProfile(
@@ -80,7 +85,7 @@ def _replayer(gateway: FakeGateway, root: Path) -> Replayer:
 # ---------------------------------------------------------------- юнит на фейках
 
 
-def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
+async def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
@@ -112,7 +117,7 @@ def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
     )
     scenario = parse_scenario(raw)
 
-    _replayer(gateway, tmp_path).run_iteration(scenario)
+    await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     assert [url for url, _ in gateway.visited] == [
         f"file://{tmp_path}/index.html",
@@ -129,7 +134,7 @@ def test_all_eight_types_execute_in_order(tmp_path: Path) -> None:
     assert gateway.drags == [(10, 20, 30, 40)]
 
 
-def test_double_click_dispatches_once_with_target_fallback(tmp_path: Path) -> None:
+async def test_double_click_dispatches_once_with_target_fallback(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset({"text:missing"})
@@ -148,14 +153,14 @@ def test_double_click_dispatches_once_with_target_fallback(tmp_path: Path) -> No
         )
     )
 
-    _replayer(gateway, tmp_path).run_iteration(scenario)
+    await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     assert gateway.actions == [
         ("double_click", "css:#cell", "", DEFAULT_STEP_TIMEOUT_MS)
     ]
 
 
-def test_before_after_values_alternate_and_alias_text_targets_across_iterations(
+async def test_before_after_values_alternate_and_alias_text_targets_across_iterations(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
@@ -181,7 +186,7 @@ def test_before_after_values_alternate_and_alias_text_targets_across_iterations(
             schema_version=3,
         )
     )
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=2, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
 
@@ -194,7 +199,7 @@ def test_before_after_values_alternate_and_alias_text_targets_across_iterations(
     ]
 
 
-def test_legacy_editor_history_replays_backward_without_consuming_pairs(tmp_path: Path) -> None:
+async def test_legacy_editor_history_replays_backward_without_consuming_pairs(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.field_values["css:#editor"] = "9"
@@ -226,7 +231,7 @@ def test_legacy_editor_history_replays_backward_without_consuming_pairs(tmp_path
         }
     }
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=3, warmup=0, env_profile=_ENV_PROFILE
     ).run(parse_scenario(json.dumps(raw)))
 
@@ -236,7 +241,7 @@ def test_legacy_editor_history_replays_backward_without_consuming_pairs(tmp_path
     ] == ["6", "4", "6"]
 
 
-def test_v6_checkbox_and_native_select_reverse_and_repeat(tmp_path: Path) -> None:
+async def test_v6_checkbox_and_native_select_reverse_and_repeat(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.choice_values["css:#color"] = "true"
@@ -273,7 +278,7 @@ def test_v6_checkbox_and_native_select_reverse_and_repeat(tmp_path: Path) -> Non
         },
     }
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=2, warmup=0, env_profile=_ENV_PROFILE
     ).run(parse_scenario(json.dumps(raw)))
 
@@ -288,7 +293,7 @@ def test_v6_checkbox_and_native_select_reverse_and_repeat(tmp_path: Path) -> Non
     assert gateway.choice_values["test-id:city"] == "msk"
 
 
-def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
+async def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
@@ -319,9 +324,9 @@ def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
     scenario = parse_scenario(json.dumps(raw))
 
     replayer = _replayer(gateway, tmp_path)
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
     gateway.choice_values["css:#flavor"] = "шоколадное"
-    replayer.run_iteration(scenario, reuse_current_start=True)
+    await replayer.run_iteration(scenario, reuse_current_start=True)
 
     assert [action[1] for action in gateway.actions] == ["text:шоколадное", "text:ванильное"]
     assert [
@@ -337,7 +342,7 @@ def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
     ]
 
 
-def test_v5_choice_cursor_does_not_advance_after_failed_click(tmp_path: Path) -> None:
+async def test_v5_choice_cursor_does_not_advance_after_failed_click(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     raw = json.loads(
@@ -364,14 +369,14 @@ def test_v5_choice_cursor_does_not_advance_after_failed_click(tmp_path: Path) ->
     gateway.missing_targets = frozenset({"text:красный", "label:красный", "css:#choice"})
 
     with pytest.raises(RunAborted):
-        replayer.run_iteration(scenario)
+        await replayer.run_iteration(scenario)
     gateway.missing_targets = frozenset()
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
 
     assert gateway.actions == [("click", "text:красный", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -> None:
+async def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset(
@@ -395,7 +400,7 @@ def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -
         )
     )
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
 
@@ -405,7 +410,7 @@ def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -
     assert all(step.harness_overhead_ms >= 0 for step in report.iterations[0].steps)
 
 
-def test_dialog_response_is_armed_before_trigger_and_waits_after_dialog(
+async def test_dialog_response_is_armed_before_trigger_and_waits_after_dialog(
     tmp_path: Path,
 ) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
@@ -422,7 +427,7 @@ def test_dialog_response_is_armed_before_trigger_and_waits_after_dialog(
         )
     )
 
-    iteration = _replayer(gateway, tmp_path).run_iteration(scenario)
+    iteration = await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     assert gateway.dialog_arms == [(True, "")]
     assert gateway.dialog_consumes == 1
@@ -435,7 +440,7 @@ def test_dialog_response_is_armed_before_trigger_and_waits_after_dialog(
     assert iteration.steps[1].step_type.value == "dialog"
 
 
-def test_missing_dialog_aborts_trigger_and_keeps_completed_steps(tmp_path: Path) -> None:
+async def test_missing_dialog_aborts_trigger_and_keeps_completed_steps(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.dialog_missing = True
@@ -452,7 +457,7 @@ def test_missing_dialog_aborts_trigger_and_keeps_completed_steps(tmp_path: Path)
     replayer = _replayer(gateway, tmp_path)
 
     with pytest.raises(RunAborted, match="не открылся") as err:
-        replayer.run_iteration(scenario)
+        await replayer.run_iteration(scenario)
 
     assert "шаг 2 (click)" in str(err.value)
     assert [step.step_number for step in replayer.completed_steps] == [1]
@@ -461,7 +466,7 @@ def test_missing_dialog_aborts_trigger_and_keeps_completed_steps(tmp_path: Path)
     assert gateway.ready_waits == 1
 
 
-def test_dialog_without_trigger_fails_explicitly(tmp_path: Path) -> None:
+async def test_dialog_without_trigger_fails_explicitly(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     scenario = parse_scenario(
@@ -469,13 +474,13 @@ def test_dialog_without_trigger_fails_explicitly(tmp_path: Path) -> None:
     )
 
     with pytest.raises(RunAborted, match="триггер"):
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
 
     assert gateway.dialog_arms == []
     assert gateway.ready_waits == 0
 
 
-def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> None:
+async def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset({"test-id:missing"})
@@ -498,7 +503,7 @@ def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> 
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.actions == []
     assert gateway.wheels == [
@@ -511,7 +516,7 @@ def test_wheel_scroll_uses_coordinates_without_target_lookup(tmp_path: Path) -> 
     assert gateway.scrolls == []
 
 
-def test_consecutive_wheel_steps_share_one_readiness_wait(tmp_path: Path) -> None:
+async def test_consecutive_wheel_steps_share_one_readiness_wait(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     event = {"x": 100, "y": 120, "delta_x": 0, "delta_y": 100, "shift": False}
@@ -523,7 +528,7 @@ def test_consecutive_wheel_steps_share_one_readiness_wait(tmp_path: Path) -> Non
         ]
     )
 
-    iteration = _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    iteration = await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert len(gateway.wheels) == 2
     assert gateway.ready_waits == 2
@@ -532,7 +537,7 @@ def test_consecutive_wheel_steps_share_one_readiness_wait(tmp_path: Path) -> Non
     assert gateway.actions == [("click", "css:#next", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_mixed_continuous_scroll_run_shares_one_readiness_wait(tmp_path: Path) -> None:
+async def test_mixed_continuous_scroll_run_shares_one_readiness_wait(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     event = {"x": 100, "y": 120, "delta_x": 0, "delta_y": 100, "shift": False}
@@ -550,7 +555,7 @@ def test_mixed_continuous_scroll_run_shares_one_readiness_wait(tmp_path: Path) -
         ]
     )
 
-    iteration = _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    iteration = await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert len(gateway.wheels) == 2
     assert gateway.scrolls == [(0, 200)]
@@ -563,7 +568,7 @@ def test_mixed_continuous_scroll_run_shares_one_readiness_wait(tmp_path: Path) -
     assert iteration.steps[3].ready_wait_ms > 0
 
 
-def test_replay_reports_recorded_duration_delta_and_page_overrun(tmp_path: Path) -> None:
+async def test_replay_reports_recorded_duration_delta_and_page_overrun(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.ready_delay_s = 0.01
@@ -578,7 +583,7 @@ def test_replay_reports_recorded_duration_delta_and_page_overrun(tmp_path: Path)
         env_profile=_ENV_PROFILE,
     )
 
-    report = runner.run(parse_scenario(json.dumps(raw)))
+    report = await runner.run(parse_scenario(json.dumps(raw)))
 
     step = report.iterations[0].steps[0]
     assert step.recorded_duration_ms == 1.0
@@ -591,7 +596,7 @@ def test_replay_reports_recorded_duration_delta_and_page_overrun(tmp_path: Path)
     assert report.page_overrun_ms == step.page_overrun_ms
 
 
-def test_targeted_scroll_tries_fallback_targets(tmp_path: Path) -> None:
+async def test_targeted_scroll_tries_fallback_targets(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset({"test-id:missing"})
@@ -608,14 +613,14 @@ def test_targeted_scroll_tries_fallback_targets(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.actions == [("scroll", "css:#scroller", "120,80", DEFAULT_STEP_TIMEOUT_MS)]
     assert gateway.scrolls == []
     assert gateway.materialize_probes == []
 
 
-def test_targets_tried_in_array_order_until_first_found(tmp_path: Path) -> None:
+async def test_targets_tried_in_array_order_until_first_found(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset({"text:нет такого", "label:тоже нет"})
@@ -632,12 +637,12 @@ def test_targets_tried_in_array_order_until_first_found(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.actions == [("click", "css:#btn", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_exhausted_targets_abort_with_step_number(tmp_path: Path) -> None:
+async def test_exhausted_targets_abort_with_step_number(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     gateway.missing_targets = frozenset({"css:#btn", "css:#other"})
@@ -653,18 +658,18 @@ def test_exhausted_targets_abort_with_step_number(tmp_path: Path) -> None:
     )
     scenario = parse_scenario(raw)
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 2" in str(err.value)
     assert "css='#btn'" in str(err.value)
     # Fail-fast: шаги после сорванного не исполняются, итерация начинается с start_path.
     assert gateway.keys_pressed == ["Tab"]
 
     runner = BenchmarkRunner(_replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE)
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_hover_exhausted_targets_skips_step_not_abort(tmp_path: Path) -> None:
+async def test_hover_exhausted_targets_skips_step_not_abort(tmp_path: Path) -> None:
     """Best-effort наведение (follow-up D-2(vii)): исчерпание кандидатов hover
     не срывает прогон — итерация успешна, номер шага в skipped_hover_steps,
     раннер даёт completed-отчёт со шагом в агрегатах; время попыток реально
@@ -688,14 +693,14 @@ def test_hover_exhausted_targets_skips_step_not_abort(tmp_path: Path) -> None:
     scenario = parse_scenario(raw)
 
     replayer = _replayer(gateway, tmp_path)
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
 
     # Перебор честный: обе попытки отвергнуты, ни одна цель не исполнена.
     assert gateway.actions == []
     assert replayer.skipped_hover_steps == (1,)
 
     replayer_for_runner = _replayer(gateway, tmp_path)
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         replayer_for_runner, repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.COMPLETED
@@ -707,14 +712,14 @@ def test_hover_exhausted_targets_skips_step_not_abort(tmp_path: Path) -> None:
     assert aggregate.min_ms >= 2 * 0.02 * 1000
 
 
-def test_hover_direct_action_failure_skips_step_not_abort(tmp_path: Path) -> None:
+async def test_hover_direct_action_failure_skips_step_not_abort(tmp_path: Path) -> None:
     """Best-effort наведение: прямой ActionFailed операции наведения вне перебора
     кандидатов — тоже пропуск, а не abort; последующие шаги исполняются."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class FailingHoverGateway(FakeGateway):
-        def hover(self, target: Target, timeout_ms: int) -> None:
+        async def hover(self, target: Target, timeout_ms: int) -> None:
             raise ActionFailed("наведение над целью не удалось: имитация прямого отказа")
 
     gateway = FailingHoverGateway(tmp_path)
@@ -728,13 +733,13 @@ def test_hover_direct_action_failure_skips_step_not_abort(tmp_path: Path) -> Non
     )
 
     replayer = _replayer(gateway, tmp_path)
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
 
     assert replayer.skipped_hover_steps == (1,)
     assert gateway.actions == []  # наведение не исполнено
     assert gateway.keys_pressed == ["Enter"]  # маршрут продолжился за пропуском
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(FailingHoverGateway(tmp_path), tmp_path),
         repeat=1,
         warmup=0,
@@ -743,7 +748,7 @@ def test_hover_direct_action_failure_skips_step_not_abort(tmp_path: Path) -> Non
     assert report.outcome is Outcome.COMPLETED
 
 
-def test_click_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
+async def test_click_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
     """Fail-fast мутирующих действий сохранён (follow-up D-2(vii) касается
     только hover): click с теми же вводными — исчерпанные кандидаты — срывает
     шаг RunAborted «шаг N (тип)» и даёт failed-отчёт, как прежде."""
@@ -764,19 +769,19 @@ def test_click_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
     )
     scenario = parse_scenario(raw)
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
     assert "(click)" in str(err.value)
     assert "кандидаты: text='нет такого', css='#btn'" in str(err.value)
     assert gateway.actions == []
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_type_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
+async def test_type_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
     """Fail-fast мутирующих действий сохранён (follow-up D-2(vii) касается
     только hover): type с теми же вводными — исчерпанные кандидаты — срывает
     шаг RunAborted «шаг N (тип)» и даёт failed-отчёт, как прежде."""
@@ -798,59 +803,59 @@ def test_type_exhausted_targets_still_aborts_fail_fast(tmp_path: Path) -> None:
     )
     scenario = parse_scenario(raw)
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
     assert "(type)" in str(err.value)
     assert "кандидаты: text='нет такого', css='#btn'" in str(err.value)
     assert gateway.actions == []
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_masked_value_passed_verbatim(tmp_path: Path) -> None:
+async def test_masked_value_passed_verbatim(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     raw = _raw(
         [_step("type", targets=[{"kind": "label", "value": "Пароль"}], value=MASKED_VALUE)]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.actions == [
         ("type", "label:Пароль", "__FBG_MASKED__", DEFAULT_STEP_TIMEOUT_MS)
     ]
 
 
-def test_keypress_is_page_level_without_targets(tmp_path: Path) -> None:
+async def test_keypress_is_page_level_without_targets(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     raw = _raw([_step("keypress", key="Escape")])
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.keys_pressed == ["Escape"]
     assert gateway.actions == []  # page-уровневое нажатие: цели не подбирались
 
 
-def test_session_error_passes_through_unmasked(tmp_path: Path) -> None:
+async def test_session_error_passes_through_unmasked(tmp_path: Path) -> None:
     """SessionError гейта — инфраструктурный отказ, не превращается в RunAborted (AD-8)."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class LockedGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        async def click(self, target: Target, timeout_ms: int) -> None:
             raise SessionError("вход не подтверждён")
 
     gateway = LockedGateway(tmp_path)
     raw = _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])])
     with pytest.raises(SessionError):
-        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
 
-def test_hover_session_error_passes_through_not_skipped(tmp_path: Path) -> None:
+async def test_hover_session_error_passes_through_not_skipped(tmp_path: Path) -> None:
     """SessionError при наведении — не best-effort пропуск (follow-up D-2(vii)):
     skip-ветка HOVER перехватывает только (RunAborted, ActionFailed); SessionError
     гейта проходит насквозь немаскированным, номер шага в пропусках не появляется."""
@@ -858,21 +863,21 @@ def test_hover_session_error_passes_through_not_skipped(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class LockedHoverGateway(FakeGateway):
-        def hover(self, target: Target, timeout_ms: int) -> None:
+        async def hover(self, target: Target, timeout_ms: int) -> None:
             raise SessionError("сессия умерла во время наведения")
 
     gateway = LockedHoverGateway(tmp_path)
     replayer = _replayer(gateway, tmp_path)
     raw = _raw([_step("hover", targets=[{"kind": "css", "value": "#btn"}])])
     with pytest.raises(SessionError):
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
     assert replayer.skipped_hover_steps == ()
 
 
 # ----------------------------------- отказ исполнения операции прогона (R8, AD-8)
 
 
-def test_page_operation_failure_aborts_with_step_number(tmp_path: Path) -> None:
+async def test_page_operation_failure_aborts_with_step_number(tmp_path: Path) -> None:
     """Отказ page-операции (keypress) → ActionFailed гейта → RunAborted
     «шаг N (тип)» и failed-отчёт: путь «ошибка мимо отчёта» закрыт (закрытие
     deferred истории 3, R8)."""
@@ -880,26 +885,26 @@ def test_page_operation_failure_aborts_with_step_number(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class FailingPressGateway(FakeGateway):
-        def press_key(self, key: str) -> None:
+        async def press_key(self, key: str) -> None:
             raise ActionFailed(f"нажатие клавиши {key!r} не удалось: имитация отказа страницы")
 
     gateway = FailingPressGateway(tmp_path)
     scenario = parse_scenario(_raw([_step("keypress", key="Enter")]))
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
     assert "(keypress)" in str(err.value)
     assert "не удалось" in str(err.value)  # дословная причина операции дошла
     # Шаг без целей дополнения-перечня не получает.
     assert "кандидаты шага" not in str(err.value)
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_element_action_failure_aborts_without_next_candidate(tmp_path: Path) -> None:
+async def test_element_action_failure_aborts_without_next_candidate(tmp_path: Path) -> None:
     """Не-таймаутный отказ элементной операции БЕЗ strict-violation → ActionFailed
     → RunAborted «шаг N (тип)»; не маскируется под TargetNotFound: следующий
     кандидат targets[] не перебирается (R8; follow-up D-1/D-2 смягчает только
@@ -908,10 +913,10 @@ def test_element_action_failure_aborts_without_next_candidate(tmp_path: Path) ->
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class BrokenClickGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        async def click(self, target: Target, timeout_ms: int) -> None:
             if target.kind is TargetKind.CSS and target.value == "#btn":
                 raise ActionFailed("действие над целью css='#btn' не удалось: имитация")
-            super().click(target, timeout_ms)
+            await super().click(target, timeout_ms)
 
     gateway = BrokenClickGateway(tmp_path)
     scenario = parse_scenario(
@@ -928,7 +933,7 @@ def test_element_action_failure_aborts_without_next_candidate(tmp_path: Path) ->
         )
     )
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
     assert "(click)" in str(err.value)
     # Диагностика срыва: полный упорядоченный перечень кандидатов шага.
@@ -936,13 +941,13 @@ def test_element_action_failure_aborts_without_next_candidate(tmp_path: Path) ->
     # Перебор кандидатов прекращён немедленно: ни один кандидат не исполнен.
     assert gateway.actions == []
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(BrokenClickGateway(tmp_path), tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
+async def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
     """Strict mode violation (typed StrictAmbiguity от гейта) продолжает перебор:
     следующий кандидат targets[] исполняется — минимальное авторизованное
     отступление от R8 (follow-up D-1/D-2: неоднозначный text не срывает шаг,
@@ -951,7 +956,7 @@ def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class AmbiguousClickGateway(FakeGateway):
-        def click(
+        async def click(
             self,
             target: Target,
             timeout_ms: int,
@@ -963,7 +968,7 @@ def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
                     "действие над целью text='Кнопка' не удалось: "
                     "strict mode violation: locator resolved to 2 elements"
                 )
-            super().click(target, timeout_ms)
+            await super().click(target, timeout_ms)
 
     gateway = AmbiguousClickGateway(tmp_path)
     raw = _raw(
@@ -978,20 +983,20 @@ def test_strict_violation_continues_to_next_candidate(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     # Перебор дошёл до живого кандидата и исполнил его.
     assert gateway.actions == [("click", "css:#btn", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_strict_violation_exhaustion_aborts_with_full_list(tmp_path: Path) -> None:
+async def test_strict_violation_exhaustion_aborts_with_full_list(tmp_path: Path) -> None:
     """Исчерпание кандидатов после strict-violation — прежний RunAborted с полным
     перечнем проверенных кандидатов, включая strict-отказавшего (AD-8, FR-22)."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class AllStrictGateway(FakeGateway):
-        def click(
+        async def click(
             self,
             target: Target,
             timeout_ms: int,
@@ -1018,7 +1023,7 @@ def test_strict_violation_exhaustion_aborts_with_full_list(tmp_path: Path) -> No
         )
     )
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
     assert "(click)" in str(err.value)
     assert "кандидаты: text='Кнопка', css='#btn'" in str(err.value)
@@ -1028,7 +1033,7 @@ def test_strict_violation_exhaustion_aborts_with_full_list(tmp_path: Path) -> No
 # ---------------- структурный якорь шага в диспатче кандидатов (follow-up V-3)
 
 
-def test_hint_reaches_dispatched_candidate_from_positional_chain(tmp_path: Path) -> None:
+async def test_hint_reaches_dispatched_candidate_from_positional_chain(tmp_path: Path) -> None:
     """Перебор передаёт кандидатам структурный якорь шага (follow-up V-3):
     последний kind=css кандидат, чьё value является цепочкой (« > »), а не
     последний кандидат массива; классовый css без цепочки якорем не служит.
@@ -1049,7 +1054,7 @@ def test_hint_reaches_dispatched_candidate_from_positional_chain(tmp_path: Path)
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     # text-кандидат исполнен первым — порядок перебора дословно прежний;
     # якорь пошёл с вызовом даже при цели, присутствовавшей с самого начала.
@@ -1057,7 +1062,7 @@ def test_hint_reaches_dispatched_candidate_from_positional_chain(tmp_path: Path)
     assert gateway.hint_calls == [("text:ИИ-решения", "nav > a:nth-child(23)")]
 
 
-def test_hint_recorded_for_every_attempted_candidate_on_exhaustion(
+async def test_hint_recorded_for_every_attempted_candidate_on_exhaustion(
     tmp_path: Path,
 ) -> None:
     """Исчерпание перебора: каждая отвергнутая попытка журналировала один и тот
@@ -1082,7 +1087,7 @@ def test_hint_recorded_for_every_attempted_candidate_on_exhaustion(
     )
 
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert str(err.value) == (
         "шаг 1 (click): цель не найдена; "
@@ -1097,7 +1102,7 @@ def test_hint_recorded_for_every_attempted_candidate_on_exhaustion(
     ]
 
 
-def test_step_without_css_chain_sends_no_hint(tmp_path: Path) -> None:
+async def test_step_without_css_chain_sends_no_hint(tmp_path: Path) -> None:
     """Шаг без цепочного css-кандидата диспетчирует кандидатов с hint=None —
     вызовы гейта дословно прежнего вида (совместимость с подменами прежней
     сигнатуры); page-операции (keypress) журнал hint не касаются вовсе."""
@@ -1117,7 +1122,7 @@ def test_step_without_css_chain_sends_no_hint(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.actions == [
         ("click", "text:Кнопка", "", DEFAULT_STEP_TIMEOUT_MS),
@@ -1130,7 +1135,7 @@ def test_step_without_css_chain_sends_no_hint(tmp_path: Path) -> None:
 # 2026-12-03)
 
 
-def test_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
+async def test_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
     """text-значения шага доезжают до гейта ожиданиями expect_texts (регрессия
     меню ДЗО): и на обычном клике (шаг 9 сценария — не choice), и после
     строгого отказа css-кандидата на переборе; ожидания собираются из всех
@@ -1153,7 +1158,7 @@ def test_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     # Исполненный кандидат первого шага несёт ожидания всех text-целей; второй
     # шаг без text-целей — пустой кортеж (прежний вид вызова). Отвергнутый
@@ -1164,7 +1169,7 @@ def test_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
     ]
 
 
-def test_choice_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
+async def test_choice_click_dispatch_carries_text_expectations(tmp_path: Path) -> None:
     """Choice-клик несёт ожидания тем же каналом: редактор выбрал вариант,
     choice_step содержит text-значение варианта (label-цель в ожидания не
     входит — сверка текстовая) — они идут в гейт вместе с choice=True."""
@@ -1195,7 +1200,7 @@ def test_choice_click_dispatch_carries_text_expectations(tmp_path: Path) -> None
         }
     }
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(json.dumps(raw)))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(json.dumps(raw)))
 
     assert gateway.click_expectations == [
         ("text:шоколадное", ("шоколадное",)),
@@ -1205,7 +1210,7 @@ def test_choice_click_dispatch_carries_text_expectations(tmp_path: Path) -> None
 # ------------------- хвост-аудит исчерпания кандидатов (follow-up V-2)
 
 
-def test_exhausted_targets_reason_gets_diagnostics_tail(tmp_path: Path) -> None:
+async def test_exhausted_targets_reason_gets_diagnostics_tail(tmp_path: Path) -> None:
     """Хвост-аудит исчерпания (follow-up V-2): прежний префикс reason дословен,
     после перечня кандидатов добавлена мгновенная диагностика каждой цели;
     порядок вердиктов = порядку targets[], диагностика вызвана ровно один раз
@@ -1232,7 +1237,7 @@ def test_exhausted_targets_reason_gets_diagnostics_tail(tmp_path: Path) -> None:
 
     started = time.monotonic()
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     elapsed_s = time.monotonic() - started
 
     assert str(err.value) == (
@@ -1243,7 +1248,7 @@ def test_exhausted_targets_reason_gets_diagnostics_tail(tmp_path: Path) -> None:
     assert gateway.diagnose_calls == [["text:нет такого", "css:#btn"]]
     assert elapsed_s < 1.0  # аудит мгновенный: сна двух попыток достаточно
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
@@ -1254,14 +1259,14 @@ def test_exhausted_targets_reason_gets_diagnostics_tail(tmp_path: Path) -> None:
     )
 
 
-def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: Path) -> None:
+async def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: Path) -> None:
     """Аудит после исчерпания на strict-violation (follow-up V-2): вердикты
     показывают живых, но неисполнимых кандидатов — скрытый единственный
     («1 совпадение, не видим») и мульти-совпадения («N совпадений, видимы M»);
     прежний перечень кандидатов сохранён дословно."""
 
     class AllStrictGateway(FakeGateway):
-        def click(
+        async def click(
             self,
             target: Target,
             timeout_ms: int,
@@ -1292,7 +1297,7 @@ def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: P
     )
 
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert str(err.value) == (
         "шаг 1 (click): цель не найдена; "
@@ -1303,7 +1308,7 @@ def test_diagnostics_tail_after_strict_exhaustion_shows_clones_state(tmp_path: P
     assert gateway.diagnose_calls == [["text:ИИ-решения", "css:a:nth-child(23)"]]
 
 
-def test_exhaustion_tail_names_current_document(tmp_path: Path) -> None:
+async def test_exhaustion_tail_names_current_document(tmp_path: Path) -> None:
     """Хвост-аудит называет документ живой сессии (регрессия HITL ИФТ
     2026-11-25): после полного перехода шага 22 цели отсутствовали, а из отчёта
     нельзя было понять, В КАКОМ документе произошло исчерпание — URL добавляется
@@ -1327,7 +1332,7 @@ def test_exhaustion_tail_names_current_document(tmp_path: Path) -> None:
     raw = _raw([_step("click", targets=[{"kind": "text", "value": "нет такого"}])])
 
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert str(err.value) == (
         "шаг 1 (click): цель не найдена; "
@@ -1337,7 +1342,7 @@ def test_exhaustion_tail_names_current_document(tmp_path: Path) -> None:
     )
 
 
-def test_exhaustion_tail_survives_document_read_failure(tmp_path: Path) -> None:
+async def test_exhaustion_tail_survives_document_read_failure(tmp_path: Path) -> None:
     """Отказ чтения URL (SessionError гейта) и порченый тип гасятся: хвост
     остаётся дословно прежним — диагностика добавочная и abort не маскирует."""
 
@@ -1356,7 +1361,7 @@ def test_exhaustion_tail_survives_document_read_failure(tmp_path: Path) -> None:
         raw = _raw([_step("click", targets=[{"kind": "text", "value": "нет такого"}])])
 
         with pytest.raises(RunAborted) as err:
-            _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+            await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
         assert str(err.value) == (
             "шаг 1 (click): цель не найдена; "
@@ -1365,7 +1370,7 @@ def test_exhaustion_tail_survives_document_read_failure(tmp_path: Path) -> None:
         )
 
 
-def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
+async def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
     """Аудит — только на исчерпании перебора (follow-up V-2): немедленный
     ActionFailed-срыв шага (R8) идёт прежним текстом без хвоста, диагностика
     не вызывается вовсе."""
@@ -1373,14 +1378,14 @@ def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
 
     class BrokenClickGateway(FakeGateway):
-        def click(self, target: Target, timeout_ms: int) -> None:
+        async def click(self, target: Target, timeout_ms: int) -> None:
             raise ActionFailed("действие над целью css='#btn' не удалось: имитация")
 
     gateway = BrokenClickGateway(tmp_path)
     raw = _raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])])
 
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert "шаг 1 (click)" in str(err.value)
     assert "кандидаты шага: css='#btn'" in str(err.value)
@@ -1391,7 +1396,7 @@ def test_action_failed_abort_has_no_diagnostics_tail(tmp_path: Path) -> None:
 # ------------------------------------------- готовность после действий
 
 
-def test_every_non_navigate_action_waits_ready(tmp_path: Path) -> None:
+async def test_every_non_navigate_action_waits_ready(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
@@ -1402,23 +1407,23 @@ def test_every_non_navigate_action_waits_ready(tmp_path: Path) -> None:
         ]
     )
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.ready_waits == 2
 
 
-def test_action_without_history_also_waits_ready(tmp_path: Path) -> None:
+async def test_action_without_history_also_waits_ready(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     raw = _raw([_step("hover", targets=[{"kind": "css", "value": "#btn"}])])
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.ready_waits == 1
 
 
-def test_readiness_timeout_aborts_step(tmp_path: Path) -> None:
+async def test_readiness_timeout_aborts_step(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
@@ -1428,28 +1433,28 @@ def test_readiness_timeout_aborts_step(tmp_path: Path) -> None:
     )
 
     with pytest.raises(RunAborted) as err:
-        _replayer(gateway, tmp_path).run_iteration(scenario)
+        await _replayer(gateway, tmp_path).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
 
-    report = BenchmarkRunner(
+    report = await BenchmarkRunner(
         _replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE
     ).run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_navigate_steps_do_not_wait_twice(tmp_path: Path) -> None:
+async def test_navigate_steps_do_not_wait_twice(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
     raw = _raw([_step("navigate", value="/a.html"), _step("navigate", value="/a.html")])
 
-    _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
 
     assert gateway.ready_waits == 0
 
 
-def test_custom_step_timeout_reaches_target_actions(tmp_path: Path) -> None:
+async def test_custom_step_timeout_reaches_target_actions(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     (tmp_path / "a.html").write_text("<html><body>a</body></html>", encoding="utf-8")
@@ -1463,7 +1468,7 @@ def test_custom_step_timeout_reaches_target_actions(tmp_path: Path) -> None:
         )
     )
 
-    Replayer(
+    await Replayer(
         gateway,
         f"file://{tmp_path}",
         step_delay_ms=0,
@@ -1477,7 +1482,7 @@ def test_custom_step_timeout_reaches_target_actions(tmp_path: Path) -> None:
 # --------------------------------- тайминги ожидания готовности
 
 
-def test_readiness_wait_is_measured_inside_step(tmp_path: Path) -> None:
+async def test_readiness_wait_is_measured_inside_step(tmp_path: Path) -> None:
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
@@ -1489,7 +1494,7 @@ def test_readiness_wait_is_measured_inside_step(tmp_path: Path) -> None:
         ]
     )
 
-    result = Replayer(
+    result = await Replayer(
         gateway,
         f"file://{tmp_path}",
         step_delay_ms=0,
@@ -1513,7 +1518,7 @@ def test_readiness_wait_is_measured_inside_step(tmp_path: Path) -> None:
         ("select_option", {"value": "opt1"}, "select_option"),
     ],
 )
-def test_probe_materializes_missing_target_then_step_executes(
+async def test_probe_materializes_missing_target_then_step_executes(
     tmp_path: Path, step_type: str, fields: dict[str, object], operation: str
 ) -> None:
     """Матрица follow-up V-1 «цель появляется при прокрутке контейнера»: все
@@ -1546,7 +1551,7 @@ def test_probe_materializes_missing_target_then_step_executes(
         step_delay_ms=0,
         materialize_probe_max_ms=1234,
     )
-    replayer.run_iteration(parse_scenario(raw))
+    await replayer.run_iteration(parse_scenario(raw))
 
     expected_value = str(fields.get("value", ""))
     assert gateway.actions == [
@@ -1563,7 +1568,7 @@ def test_probe_materializes_missing_target_then_step_executes(
     assert replayer.skipped_hover_steps == ()  # наведение исполнено, а не пропущено
 
 
-def test_probe_silent_when_target_present(tmp_path: Path) -> None:
+async def test_probe_silent_when_target_present(tmp_path: Path) -> None:
     """Матрица «цель присутствует сразу»: зонд не запускается вовсе — вызовов
     зонда нет, активаций нет, шаг исполняется прежним перебором (текст выигрывает
     первым); label-цели пред-проверкой зонда не охватываются."""
@@ -1584,7 +1589,7 @@ def test_probe_silent_when_target_present(tmp_path: Path) -> None:
     )
 
     replayer = _replayer(gateway, tmp_path)
-    replayer.run_iteration(parse_scenario(raw))
+    await replayer.run_iteration(parse_scenario(raw))
 
     assert gateway.actions == [("click", "text:Кнопка", "", DEFAULT_STEP_TIMEOUT_MS)]
     assert gateway.materialize_probes == []
@@ -1593,7 +1598,7 @@ def test_probe_silent_when_target_present(tmp_path: Path) -> None:
     assert gateway.presence_checks == [["text:Кнопка", "css:#btn"]]
 
 
-def test_probe_exits_when_non_text_css_target_present(tmp_path: Path) -> None:
+async def test_probe_exits_when_non_text_css_target_present(tmp_path: Path) -> None:
     """Патч ревью N2 (follow-up V-1): выход зонда — по ЛЮБОЙ цели шага, гвард
     запуска — только по text/css. label-кандидат присутствует с самого начала,
     text/css отсутствуют: пред-проверка их не находит, зонд получает полный
@@ -1621,7 +1626,7 @@ def test_probe_exits_when_non_text_css_target_present(tmp_path: Path) -> None:
         step_delay_ms=0,
         materialize_probe_max_ms=555,
     )
-    replayer.run_iteration(parse_scenario(raw))
+    await replayer.run_iteration(parse_scenario(raw))
 
     # Гвард запуска — только text/css-подмножество шага...
     assert gateway.presence_checks == [["text:ИИ-решения"]]
@@ -1631,7 +1636,7 @@ def test_probe_exits_when_non_text_css_target_present(tmp_path: Path) -> None:
     assert gateway.actions == [("click", "label:Поле поиска", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_probe_cap_exhausted_keeps_normal_dispatch_and_abort(tmp_path: Path) -> None:
+async def test_probe_cap_exhausted_keeps_normal_dispatch_and_abort(tmp_path: Path) -> None:
     """Матрица «цель отсутствует всегда»: зонд исчерпал кап (гейт не
     материализует) — штатный перебор с прежними таймаутами даёт прежний
     RunAborted с прежним перечнем кандидатов; активация при этом зафиксирована
@@ -1655,7 +1660,7 @@ def test_probe_cap_exhausted_keeps_normal_dispatch_and_abort(tmp_path: Path) -> 
 
     replayer = _replayer(gateway, tmp_path)
     with pytest.raises(RunAborted) as err:
-        replayer.run_iteration(scenario)
+        await replayer.run_iteration(scenario)
 
     assert "шаг 1" in str(err.value)
     assert "(click)" in str(err.value)
@@ -1667,11 +1672,11 @@ def test_probe_cap_exhausted_keeps_normal_dispatch_and_abort(tmp_path: Path) -> 
     assert replayer.materialize_probe_steps == (1,)
 
     runner = BenchmarkRunner(_replayer(gateway, tmp_path), repeat=1, warmup=0, env_profile=_ENV_PROFILE)
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
-def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
+async def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
     """Матрица «зонд выключен конфигом»: materialize_probe_max_ms=0 — прокрутки
     нет и пред-проверки нет, поведение дословно прежнее (RunAborted от перебора
     без единого касания зонда)."""
@@ -1698,7 +1703,7 @@ def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
         materialize_probe_max_ms=0,
     )
     with pytest.raises(RunAborted) as err:
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
 
     assert "кандидаты: text='нет такого', css='#btn'" in str(err.value)
     assert gateway.presence_checks == []  # пред-проверка тоже не вызывается
@@ -1709,7 +1714,7 @@ def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
 # ---------------------------- позиционный кандидат и зонд (правка 2026-12-11)
 
 
-def test_probe_gate_ignores_positional_chain_candidate(tmp_path: Path) -> None:
+async def test_probe_gate_ignores_positional_chain_candidate(tmp_path: Path) -> None:
     """Регрессия ИФТ 2026-12-11: присутствующий цепочный css-кандидат (чистая
     позиция в таблице/списке) не блокирует зонд материализации — гвард запуска
     судит только по не-позиционным text/css целям; цель не материализовалась —
@@ -1737,7 +1742,7 @@ def test_probe_gate_ignores_positional_chain_candidate(tmp_path: Path) -> None:
         step_delay_ms=0,
         materialize_probe_max_ms=777,
     )
-    replayer.run_iteration(parse_scenario(raw))
+    await replayer.run_iteration(parse_scenario(raw))
 
     # гвард запуска — только text-цель; цепочный кандидат в проверке не участвует
     assert gateway.presence_checks == [["text:cisco_anyconnect"]]
@@ -1748,7 +1753,7 @@ def test_probe_gate_ignores_positional_chain_candidate(tmp_path: Path) -> None:
     assert gateway.actions == [("click", f"css:{chain}", "", DEFAULT_STEP_TIMEOUT_MS)]
 
 
-def test_substitution_marked_when_css_executes_after_semantic_miss(tmp_path: Path) -> None:
+async def test_substitution_marked_when_css_executes_after_semantic_miss(tmp_path: Path) -> None:
     """Правка 2026-12-11: css-кандидат, исполненный после TargetNotFound
     семантической цели того же шага, помечается в диагножурнале строкой
     «возможна подмена сущности» (регрессия ИФТ: позиционный кандидат строки
@@ -1779,7 +1784,7 @@ def test_substitution_marked_when_css_executes_after_semantic_miss(tmp_path: Pat
             step_delay_ms=0,
             materialize_probe_max_ms=0,
         )
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
     finally:
         diaglog.close_diag_log()
 
@@ -1789,7 +1794,7 @@ def test_substitution_marked_when_css_executes_after_semantic_miss(tmp_path: Pat
     assert "возможна подмена сущности" in journal.read_text(encoding="utf-8")
 
 
-def test_no_substitution_mark_when_semantic_target_executes(tmp_path: Path) -> None:
+async def test_no_substitution_mark_when_semantic_target_executes(tmp_path: Path) -> None:
     """Правка 2026-12-11: семантическая цель присутствует — метки подмены нет;
     штатный перебор и журнал без добавок (метка — только после провала
     семантической цели того же шага)."""
@@ -1816,7 +1821,7 @@ def test_no_substitution_mark_when_semantic_target_executes(tmp_path: Path) -> N
             step_delay_ms=0,
             materialize_probe_max_ms=777,
         )
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
     finally:
         diaglog.close_diag_log()
 
@@ -1825,7 +1830,7 @@ def test_no_substitution_mark_when_semantic_target_executes(tmp_path: Path) -> N
     assert "возможна подмена сущности" not in journal.read_text(encoding="utf-8")
 
 
-def test_hover_probe_exhausted_still_skips_best_effort(tmp_path: Path) -> None:
+async def test_hover_probe_exhausted_still_skips_best_effort(tmp_path: Path) -> None:
     """Матрица «hover с отсутствующей целью»: зонд не нашёл цель — прежняя
     best-effort skip-ветка 2.13 дословно (прогон завершается, номер шага в
     skipped_hover_steps); активация зонда зафиксирована."""
@@ -1846,7 +1851,7 @@ def test_hover_probe_exhausted_still_skips_best_effort(tmp_path: Path) -> None:
     )
 
     replayer = _replayer(gateway, tmp_path)
-    replayer.run_iteration(parse_scenario(raw))
+    await replayer.run_iteration(parse_scenario(raw))
 
     assert gateway.actions == []  # наведение не исполнено
     assert replayer.skipped_hover_steps == (1,)  # skip как раньше
@@ -1854,7 +1859,7 @@ def test_hover_probe_exhausted_still_skips_best_effort(tmp_path: Path) -> None:
     assert gateway.materialize_probes != []
 
 
-def test_navigate_scroll_type_steps_are_not_probed(tmp_path: Path) -> None:
+async def test_navigate_scroll_type_steps_are_not_probed(tmp_path: Path) -> None:
     """Never follow-up V-1: navigate/scroll/type шаги зондом не применяются —
     ни пред-проверок, ни прокрутки; type с отсутствующими целями срывается
     fail-fast как прежде (мутирующий ввод), keypress/scroll исполняются."""
@@ -1886,7 +1891,7 @@ def test_navigate_scroll_type_steps_are_not_probed(tmp_path: Path) -> None:
         materialize_probe_max_ms=1234,
     )
     with pytest.raises(RunAborted) as err:
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
 
     assert "шаг 4" in str(err.value)
     assert "(type)" in str(err.value)
@@ -1897,7 +1902,7 @@ def test_navigate_scroll_type_steps_are_not_probed(tmp_path: Path) -> None:
     assert replayer.materialize_probe_steps == ()
 
 
-def test_step_without_text_css_targets_is_not_probed(tmp_path: Path) -> None:
+async def test_step_without_text_css_targets_is_not_probed(tmp_path: Path) -> None:
     """Шаг с целью иного вида (label-only): text/css целей нет — пред-проверке
     не по чему судить об отсутствии, зонд не запускается; исчерпание — прежний
     отказ перебора."""
@@ -1909,7 +1914,7 @@ def test_step_without_text_css_targets_is_not_probed(tmp_path: Path) -> None:
 
     replayer = _replayer(gateway, tmp_path)
     with pytest.raises(RunAborted) as err:
-        replayer.run_iteration(parse_scenario(raw))
+        await replayer.run_iteration(parse_scenario(raw))
 
     assert "кандидаты: label='Логин'" in str(err.value)
     assert gateway.presence_checks == []
@@ -1958,10 +1963,10 @@ _DEMO_PAGE: Final[str] = """<!doctype html>
 """
 
 
-@pytest.fixture(scope="module")
-def chrome_site(
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def chrome_site(
     tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[tuple[BrowserSession, Path]]:
+) -> AsyncIterator[tuple[BrowserSession, Path]]:
     """Headless системный Chrome против локальной HTML-фикстуры; без Chrome — skip."""
 
     root = tmp_path_factory.mktemp("demo-site")
@@ -1969,27 +1974,27 @@ def chrome_site(
     (root / "lazy-nav.html").write_text(_LAZY_NAV_PAGE, encoding="utf-8")
     session = BrowserSession(f"file://{root}/index.html", headless=True)
     try:
-        session.open(viewport=Viewport(width=1280, height=800))
+        await session.open(viewport=Viewport(width=1280, height=800))
     except SessionError as exc:
-        session.close()  # драйвер мог уже стартовать: не оставляем его до конца процесса
+        await session.close()  # драйвер мог уже стартовать: не оставляем его до конца процесса
         pytest.skip(f"системный Chrome недоступен: {exc}")
     # Вход подтверждается программно: гейт обходит input() (Design Notes истории).
     session.confirm_login()
     yield session, root
-    session.close()
+    await session.close()
 
 
 def _chrome_replayer(session: BrowserSession, root: Path) -> Replayer:
     return Replayer(session, f"file://{root}", step_delay_ms=0)
 
 
-def _evaluate(session: BrowserSession, expression: str) -> object:
+async def _evaluate(session: BrowserSession, expression: str) -> object:
     page = session._page  # доступ к грани страницы из теста; публичного ацессора нет
     assert page is not None
-    return page.evaluate(expression)
+    return await page.evaluate(expression)
 
 
-def test_full_scenario_executes_all_types_on_chrome(
+async def test_full_scenario_executes_all_types_on_chrome(
     chrome_site: tuple[BrowserSession, Path],
 ) -> None:
     session, root = chrome_site
@@ -2018,13 +2023,13 @@ def test_full_scenario_executes_all_types_on_chrome(
     )
     scenario = parse_scenario(raw)
 
-    _chrome_replayer(session, root).run_iteration(scenario)
+    await _chrome_replayer(session, root).run_iteration(scenario)
 
     # Клик изменил состояние страницы; маска введена дословно; опция выбрана.
-    assert _evaluate(session, "() => document.getElementById('field').value") == MASKED_VALUE
-    assert _evaluate(session, "() => document.getElementById('sel').value") == "opt2"
-    assert _evaluate(session, "() => window.scrollY") == 600
-    log = _evaluate(session, "() => document.getElementById('log').textContent")
+    assert await _evaluate(session, "() => document.getElementById('field').value") == MASKED_VALUE
+    assert await _evaluate(session, "() => document.getElementById('sel').value") == "opt2"
+    assert await _evaluate(session, "() => window.scrollY") == 600
+    log = await _evaluate(session, "() => document.getElementById('log').textContent")
     assert isinstance(log, str)
     # Второй перенос идёт после прокрутки и журнализуется page-координатами —
     # подтверждение перевода page → viewport на реальном браузере.
@@ -2040,7 +2045,7 @@ def test_full_scenario_executes_all_types_on_chrome(
     ]
 
 
-def test_chrome_uses_first_available_target_by_array_order(
+async def test_chrome_uses_first_available_target_by_array_order(
     chrome_site: tuple[BrowserSession, Path],
 ) -> None:
     session, root = chrome_site
@@ -2057,14 +2062,14 @@ def test_chrome_uses_first_available_target_by_array_order(
     )
     scenario = parse_scenario(raw)
 
-    _chrome_replayer(session, root).run_iteration(scenario)
+    await _chrome_replayer(session, root).run_iteration(scenario)
 
-    log = _evaluate(session, "() => document.getElementById('log').textContent")
+    log = await _evaluate(session, "() => document.getElementById('log').textContent")
     assert isinstance(log, str)
     assert "clicked" in log.split("|")
 
 
-def test_chrome_exhausted_targets_fail_fast(
+async def test_chrome_exhausted_targets_fail_fast(
     chrome_site: tuple[BrowserSession, Path],
 ) -> None:
     session, root = chrome_site
@@ -2072,11 +2077,11 @@ def test_chrome_exhausted_targets_fail_fast(
     scenario = parse_scenario(raw)
 
     with pytest.raises(RunAborted) as err:
-        _chrome_replayer(session, root).run_iteration(scenario)
+        await _chrome_replayer(session, root).run_iteration(scenario)
     assert "шаг 1" in str(err.value)
 
     runner = BenchmarkRunner(_chrome_replayer(session, root), repeat=1, warmup=0, env_profile=_ENV_PROFILE)
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
     assert report.outcome is Outcome.FAILED
 
 
@@ -2120,7 +2125,7 @@ _LAZY_NAV_PAGE: Final[str] = """<!doctype html>
 """
 
 
-def test_chrome_probe_materializes_lazy_nav_item_below_fold(
+async def test_chrome_probe_materializes_lazy_nav_item_below_fold(
     chrome_site: tuple[BrowserSession, Path],
 ) -> None:
     """Живое подтверждение механики зонда (follow-up V-1): пункт «Пункт 25»
@@ -2145,16 +2150,16 @@ def test_chrome_probe_materializes_lazy_nav_item_below_fold(
     scenario = parse_scenario(raw)
 
     replayer = _chrome_replayer(session, root)
-    replayer.run_iteration(scenario)
+    await replayer.run_iteration(scenario)
 
     # Клик по материализованному пункту исполнен штатным перебором (первый кандидат).
-    log = _evaluate(session, "() => document.getElementById('log').textContent")
+    log = await _evaluate(session, "() => document.getElementById('log').textContent")
     assert isinstance(log, str)
     assert log.split("|") == ["clicked:Пункт 25"]
     # Пункты появились в контейнере именно от его прокрутки зондом...
-    count = _evaluate(session, "() => document.querySelectorAll('#rail > .nav-item').length")
+    count = await _evaluate(session, "() => document.querySelectorAll('#rail > .nav-item').length")
     assert count == 30
     # ...а окно зонда не прокручивалось (Never follow-up V-1).
-    assert _evaluate(session, "() => window.scrollY") == 0
+    assert await _evaluate(session, "() => window.scrollY") == 0
     # Активация зонда — на шаге клика; navigate-шаг зондом не затронут.
     assert replayer.materialize_probe_steps == (2,)

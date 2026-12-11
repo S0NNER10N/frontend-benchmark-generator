@@ -17,6 +17,7 @@ dev = [
     # Нижние границы — версии из Stack spine; точная фиксация установки — история 9.
     "mypy>=2.4.1",
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "ruff>=0.17.5",
 ]
 
@@ -31,10 +32,18 @@ fbg = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+# Явный дефолт (предупреждение pytest-asyncio 1.5): асинхронные фикстуры по
+# умолчанию function-scope; module-scoped фикстуры (test_record_chrome) помечаются
+# loop_scope="module" в самом модуле.
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
 python_version = "3.11"
 strict = true
+# Пакет fbg стоит в .venv не-editable копией: без этого пути mypy при проверке
+# tests/ резолвил бы импорты fbg.* в устаревший site-packages, а не в src/.
+mypy_path = ["src"]
 
 # follow-up V-3: keyword hint добавлен элементным методам протокола гейта,
 # BrowserSession и базовых фейков (conftest.FakeGateway). Подмены-наследники

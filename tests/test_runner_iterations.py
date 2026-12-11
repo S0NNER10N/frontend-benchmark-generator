@@ -114,7 +114,7 @@ def _runner(
 # ------------------------------------------------------- цикл warmup + repeat
 
 
-def test_warmup_then_repeat_full_executions_metrics_only_measured(tmp_path: Path) -> None:
+async def test_warmup_then_repeat_full_executions_metrics_only_measured(tmp_path: Path) -> None:
     """repeat=3, warmup=1: 4 полных исполнения, метрик ровно 3 записи;
     warmup идут подряд до замеряемых и вне всех метрик (AD-7, матрица I/O)."""
 
@@ -126,7 +126,7 @@ def test_warmup_then_repeat_full_executions_metrics_only_measured(tmp_path: Path
     observer = RecordingObserver()
     runner = _runner(gateway, tmp_path, repeat=3, warmup=1, observer=observer)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.COMPLETED
     assert report.wall_time_ms > 0
@@ -160,14 +160,14 @@ def test_fresh_runner_publishes_empty_data(tmp_path: Path) -> None:
 # ------------------------------------------ межитерационные накладные (AD-7)
 
 
-def test_inter_iteration_overhead_identity_on_completed_run(tmp_path: Path) -> None:
+async def test_inter_iteration_overhead_identity_on_completed_run(tmp_path: Path) -> None:
     """Σ per-iteration меньше настенного ровно на inter_iteration_overhead_ms ≥ 0."""
 
     _site(tmp_path)
     scenario = parse_scenario(_raw([_step("keypress", key="Tab")]))
     runner = _runner(FakeGateway(tmp_path), tmp_path, repeat=3, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.COMPLETED
     expected = report.wall_time_ms - sum(runner.iteration_ms)
@@ -175,7 +175,7 @@ def test_inter_iteration_overhead_identity_on_completed_run(tmp_path: Path) -> N
     assert runner.inter_iteration_overhead_ms >= 0.0
 
 
-def test_inter_iteration_overhead_identity_on_aborted_run(tmp_path: Path) -> None:
+async def test_inter_iteration_overhead_identity_on_aborted_run(tmp_path: Path) -> None:
     """Тождество накладных держится и на частичном прогоне (wall > 0)."""
 
     _site(tmp_path)
@@ -191,7 +191,7 @@ def test_inter_iteration_overhead_identity_on_aborted_run(tmp_path: Path) -> Non
     gateway = FlakyClickGateway(tmp_path, ok_clicks=1)
     runner = _runner(gateway, tmp_path, repeat=2, warmup=0)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert report.wall_time_ms > 0
@@ -204,7 +204,7 @@ def test_inter_iteration_overhead_identity_on_aborted_run(tmp_path: Path) -> Non
 # ------------------------------------------------------------ срывы (AD-8)
 
 
-def test_abort_during_warmup_zero_wall_no_metrics_partial_steps_kept(tmp_path: Path) -> None:
+async def test_abort_during_warmup_zero_wall_no_metrics_partial_steps_kept(tmp_path: Path) -> None:
     """RunAborted в прогреве: failed, wall_time_ms = 0.0, метрик нет;
     частичные шаги прогрева доступны, но overhead замеряемых шагов не пополняют."""
 
@@ -222,7 +222,7 @@ def test_abort_during_warmup_zero_wall_no_metrics_partial_steps_kept(tmp_path: P
     gateway.missing_targets = frozenset({"css:#missing"})
     runner = _runner(gateway, tmp_path, repeat=2, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert report.wall_time_ms == 0.0  # метрика не начиналась
@@ -252,14 +252,14 @@ class FlakyClickGateway(FakeGateway):
         self._ok_clicks = ok_clicks
         self._click_calls = 0
 
-    def click(self, target: Target, timeout_ms: int) -> None:
+    async def click(self, target: Target, timeout_ms: int) -> None:
         self._click_calls += 1
         if self._click_calls > self._ok_clicks:
             raise TargetNotFound(f"цель {target.kind.value}={target.value!r} не найдена")
-        super().click(target, timeout_ms)
+        await super().click(target, timeout_ms)
 
 
-def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: Path) -> None:
+async def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: Path) -> None:
     """RunAborted на итерации 2 из 3: failed, wall > 0, iteration_ms — 1 запись;
     завершённые шаги сорванной итерации сохранены и входят в суммарный overhead."""
 
@@ -276,7 +276,7 @@ def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: 
     gateway = FlakyClickGateway(tmp_path, ok_clicks=2)
     runner = _runner(gateway, tmp_path, repeat=3, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert report.wall_time_ms > 0
@@ -308,7 +308,7 @@ def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: 
     ]
 
 
-def test_aborted_measured_iteration_round_trips_completed_step_metrics(
+async def test_aborted_measured_iteration_round_trips_completed_step_metrics(
     tmp_path: Path,
 ) -> None:
     _site(tmp_path)
@@ -329,7 +329,7 @@ def test_aborted_measured_iteration_round_trips_completed_step_metrics(
     gateway.missing_targets = frozenset({"css:#missing"})
     runner = _runner(gateway, tmp_path, repeat=1, warmup=0)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
     restored = parse_report(serialize_report(report))
 
     assert restored == report
@@ -354,7 +354,7 @@ def test_aborted_measured_iteration_round_trips_completed_step_metrics(
 # ------------------------------------------------- причина частичного отчёта (AD-8)
 
 
-def test_failed_reason_carries_run_aborted_message(tmp_path: Path) -> None:
+async def test_failed_reason_carries_run_aborted_message(tmp_path: Path) -> None:
     """Failed при исчерпании целей: abort_reason — дословное сообщение RunAborted
     с «шаг N» и перечнем проверенных кандидатов (человекочитаемое, AD-8)."""
 
@@ -364,7 +364,7 @@ def test_failed_reason_carries_run_aborted_message(tmp_path: Path) -> None:
     gateway.missing_targets = frozenset({"css:#missing"})
     runner = _runner(gateway, tmp_path, repeat=1, warmup=0)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert runner.abort_reason is not None
@@ -379,13 +379,13 @@ class SwitchableClickGateway(FakeGateway):
         super().__init__(root)
         self.fail = True
 
-    def click(self, target: Target, timeout_ms: int) -> None:
+    async def click(self, target: Target, timeout_ms: int) -> None:
         if self.fail:
             raise TargetNotFound(f"цель {target.kind.value}={target.value!r} не найдена")
-        super().click(target, timeout_ms)
+        await super().click(target, timeout_ms)
 
 
-def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
+async def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
     """Новый run() начинает с чистым снимком опубликованных данных: причина
     aborted-прогона перезаписывается успешным прогоном того же раннера (None),
     частичные шаги и метрики первого прогона не переживают — накладные сходятся
@@ -403,7 +403,7 @@ def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
     gateway = SwitchableClickGateway(tmp_path)
     runner = _runner(gateway, tmp_path, repeat=1, warmup=0)
 
-    first = runner.run(scenario)
+    first = await runner.run(scenario)
     assert first.outcome is Outcome.FAILED
     assert runner.abort_reason is not None and "шаг 2" in runner.abort_reason
     # Сорванная итерация успела завершить keypress — частичный шаг есть.
@@ -411,7 +411,7 @@ def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
     assert first.aborted_iterations == 1
 
     gateway.fail = False
-    second = runner.run(scenario)
+    second = await runner.run(scenario)
     assert second.outcome is Outcome.COMPLETED
     assert runner.abort_reason is None
     # Снапшот второго прогона чист: частичные шаги и метрики первого не переживают.
@@ -423,7 +423,7 @@ def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:
     assert second.aborted_iterations == 0
 
 
-def test_overhead_property_during_second_run_abort_has_no_stale_wall(tmp_path: Path) -> None:
+async def test_overhead_property_during_second_run_abort_has_no_stale_wall(tmp_path: Path) -> None:
     """Сброс _wall_ms в начале run(): свойство inter_iteration_overhead_ms,
     прочитанное во время срыва повторного прогона (observer on_abort), не
     наследует стену завершённого первого прогона — итерации нового ещё пусты."""
@@ -452,12 +452,12 @@ def test_overhead_property_during_second_run_abort_has_no_stale_wall(tmp_path: P
     observer = OverheadReader()
     runner = _runner(gateway, tmp_path, repeat=1, warmup=0, observer=observer)
     observer.runner_ref = runner
-    first = runner.run(scenario)
+    first = await runner.run(scenario)
     assert first.outcome is Outcome.COMPLETED
     assert first.wall_time_ms > 0.0
 
     gateway.fail = True
-    second = runner.run(scenario)
+    second = await runner.run(scenario)
     assert second.outcome is Outcome.FAILED
     assert reads and reads[-1] == 0.0
 
@@ -473,14 +473,14 @@ class InterruptingKeypressGateway(FakeGateway):
         self._interrupt_on = interrupt_on
         self._key_calls = 0
 
-    def press_key(self, key: str) -> None:
+    async def press_key(self, key: str) -> None:
         self._key_calls += 1
         if self._key_calls == self._interrupt_on:
             raise KeyboardInterrupt
-        super().press_key(key)
+        await super().press_key(key)
 
 
-def test_keyboard_interrupt_in_warmup_gives_cancelled_zero_wall(tmp_path: Path) -> None:
+async def test_keyboard_interrupt_in_warmup_gives_cancelled_zero_wall(tmp_path: Path) -> None:
     """Ctrl+C в прогреве: cancelled, wall 0.0, метрик нет; успевший завершиться
     шаг прерванной итерации сохранён."""
 
@@ -496,7 +496,7 @@ def test_keyboard_interrupt_in_warmup_gives_cancelled_zero_wall(tmp_path: Path) 
     gateway = InterruptingKeypressGateway(tmp_path, interrupt_on=1)  # первый keypress — в warmup
     runner = _runner(gateway, tmp_path, repeat=2, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.CANCELLED
     assert report.wall_time_ms == 0.0
@@ -513,7 +513,7 @@ def test_keyboard_interrupt_in_warmup_gives_cancelled_zero_wall(tmp_path: Path) 
     assert report.step_aggregates == ()
 
 
-def test_keyboard_interrupt_in_measured_iteration_gives_cancelled_partial(
+async def test_keyboard_interrupt_in_measured_iteration_gives_cancelled_partial(
     tmp_path: Path,
 ) -> None:
     """Ctrl+C в замере: cancelled, wall > 0, одна завершённая итерация в метрике."""
@@ -531,7 +531,7 @@ def test_keyboard_interrupt_in_measured_iteration_gives_cancelled_partial(
     gateway = InterruptingKeypressGateway(tmp_path, interrupt_on=3)
     runner = _runner(gateway, tmp_path, repeat=3, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.CANCELLED
     assert report.wall_time_ms > 0
@@ -554,16 +554,16 @@ def test_keyboard_interrupt_in_measured_iteration_gives_cancelled_partial(
 
 
 class InterruptingReadinessGateway(FakeGateway):
-    def wait_ready(self) -> None:
+    async def wait_ready(self) -> None:
         raise KeyboardInterrupt
 
 
-def test_keyboard_interrupt_from_readiness_gives_cancelled_reason(tmp_path: Path) -> None:
+async def test_keyboard_interrupt_from_readiness_gives_cancelled_reason(tmp_path: Path) -> None:
     _site(tmp_path)
     scenario = parse_scenario(_raw([_step("click", targets=[{"kind": "css", "value": "#btn"}])]))
     runner = _runner(InterruptingReadinessGateway(tmp_path), tmp_path, repeat=1, warmup=0)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.CANCELLED
     assert runner.abort_reason == CANCELLED_REASON
@@ -575,7 +575,7 @@ def test_keyboard_interrupt_from_readiness_gives_cancelled_reason(tmp_path: Path
 # ------------------------- события наблюдателя итераций и срыва (NFR-5, история 8)
 
 
-def test_observer_event_order_with_through_indices(tmp_path: Path) -> None:
+async def test_observer_event_order_with_through_indices(tmp_path: Path) -> None:
     """Порядок событий: старт → шаги → завершение каждой итерации; прогрев раньше
     замеряемых; индексы сквозные по прогону (прогрев 0, замеряемые продолжают);
     wall_ms события завершения замеряемой итерации — те же записи, что в метрике."""
@@ -585,7 +585,7 @@ def test_observer_event_order_with_through_indices(tmp_path: Path) -> None:
     observer = RecordingObserver()
     runner = _runner(FakeGateway(tmp_path), tmp_path, repeat=2, warmup=1, observer=observer)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.COMPLETED
     # Каждая итерация обёрнута стартом/завершением, шаг внутри.
@@ -613,7 +613,7 @@ def test_observer_event_order_with_through_indices(tmp_path: Path) -> None:
     assert all(ms > 0.0 for _index, ms, _warmup in observer.iteration_ends)
 
 
-def test_observer_abort_carries_run_aborted_message(tmp_path: Path) -> None:
+async def test_observer_abort_carries_run_aborted_message(tmp_path: Path) -> None:
     """Срыв шага: on_abort с дословным сообщением RunAborted (то же значение, что
     abort_reason); сорванная итерация события завершения не получает."""
 
@@ -631,7 +631,7 @@ def test_observer_abort_carries_run_aborted_message(tmp_path: Path) -> None:
     observer = RecordingObserver()
     runner = _runner(gateway, tmp_path, repeat=1, warmup=0, observer=observer)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.FAILED
     assert observer.aborts == [runner.abort_reason]
@@ -643,7 +643,7 @@ def test_observer_abort_carries_run_aborted_message(tmp_path: Path) -> None:
     assert observer.iteration_ends == []
 
 
-def test_observer_abort_carries_cancelled_reason_on_ctrl_c(tmp_path: Path) -> None:
+async def test_observer_abort_carries_cancelled_reason_on_ctrl_c(tmp_path: Path) -> None:
     """Ctrl+C внутри шага: on_abort с каноничной константой CANCELLED_REASON (AD-8)."""
 
     _site(tmp_path)
@@ -657,7 +657,7 @@ def test_observer_abort_carries_cancelled_reason_on_ctrl_c(tmp_path: Path) -> No
         observer=observer,
     )
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.CANCELLED
     assert observer.aborts == [CANCELLED_REASON]
@@ -667,7 +667,7 @@ def test_observer_abort_carries_cancelled_reason_on_ctrl_c(tmp_path: Path) -> No
 # ------------------------------------------ отчёт прогона для всех исходов (AD-9)
 
 
-def test_completed_report_carries_full_contract(tmp_path: Path) -> None:
+async def test_completed_report_carries_full_contract(tmp_path: Path) -> None:
     """Completed-отчёт: причина null, сорванных нет; итерации с wall_ms попарно
     из iteration_ms и шагами только замеряемых исполнений; агрегаты по шагам
     с числом наблюдений; профиль доезжает тем же объектом; метка времени
@@ -679,7 +679,7 @@ def test_completed_report_carries_full_contract(tmp_path: Path) -> None:
     )
     runner = _runner(FakeGateway(tmp_path), tmp_path, repeat=3, warmup=1)
 
-    report = runner.run(scenario)
+    report = await runner.run(scenario)
 
     assert report.outcome is Outcome.COMPLETED
     assert report.reason is None

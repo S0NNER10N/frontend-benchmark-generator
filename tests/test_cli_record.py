@@ -155,7 +155,7 @@ class FakeRecordSession:
         self.timestamp_ms = 0
         self.closed = False
 
-    def open(
+    async def open(
         self,
         viewport: object = None,
         injection_mode: object = None,
@@ -173,23 +173,23 @@ class FakeRecordSession:
     def confirm_login(self) -> None:
         return None
 
-    def wait_ready(self) -> None:
+    async def wait_ready(self) -> None:
         self.ready_calls += 1
 
-    def record_timestamp(self) -> int:
+    async def record_timestamp(self) -> int:
         self.timestamp_ms += 1000
         return self.timestamp_ms
 
-    def consume_record_facts(self) -> tuple[dict[str, object], ...]:
+    async def consume_record_facts(self) -> tuple[dict[str, object], ...]:
         self.consumed_calls += 1
         if self.facts_queue:
             return self.facts_queue.pop(0)
         return ()
 
-    def current_path(self) -> str:
+    async def current_path(self) -> str:
         return self.current_path_value
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed = True
 
 
