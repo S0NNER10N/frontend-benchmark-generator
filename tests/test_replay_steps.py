@@ -19,6 +19,7 @@ from typing import Final
 
 import pytest
 
+from fbg import diaglog
 from fbg.core.benchmark.errors import RunAborted
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import (
@@ -1551,9 +1552,10 @@ def test_probe_materializes_missing_target_then_step_executes(
     assert gateway.actions == [
         (operation, "text:ИИ-решения", expected_value, DEFAULT_STEP_TIMEOUT_MS)
     ]
-    # Зонд исполнен ровно один раз, до перебора, с капом конфигурации; в проверке
-    # присутствия — только text/css цели шага.
-    assert gateway.presence_checks == [["text:ИИ-решения", "css:nav > a:nth-child(23)"]]
+    # Зонд исполнен ровно один раз, до перебора, с капом конфигурации; гвард
+    # запуска — только не-позиционные text/css цели шага: цепочный css-кандидат
+    # (чистая позиция) в проверке не участвует (правка 2026-12-11).
+    assert gateway.presence_checks == [["text:ИИ-решения"]]
     assert gateway.materialize_probes == [
         (["text:ИИ-решения", "css:nav > a:nth-child(23)"], 1234)
     ]
@@ -1702,6 +1704,125 @@ def test_zero_probe_cap_disables_probe_entirely(tmp_path: Path) -> None:
     assert gateway.presence_checks == []  # пред-проверка тоже не вызывается
     assert gateway.materialize_probes == []
     assert replayer.materialize_probe_steps == ()
+
+
+# ---------------------------- позиционный кандидат и зонд (правка 2026-12-11)
+
+
+def test_probe_gate_ignores_positional_chain_candidate(tmp_path: Path) -> None:
+    """Регрессия ИФТ 2026-12-11: присутствующий цепочный css-кандидат (чистая
+    позиция в таблице/списке) не блокирует зонд материализации — гвард запуска
+    судит только по не-позиционным text/css целям; цель не материализовалась —
+    штатный перебор исполняет позиционного кандидата как прежде."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"text:cisco_anyconnect"})
+    chain = "body > div > table > tbody > tr:nth-child(6) > td:nth-child(1) > a"
+    raw = _raw(
+        [
+            _step(
+                "click",
+                targets=[
+                    {"kind": "text", "value": "cisco_anyconnect"},
+                    {"kind": "css", "value": chain},
+                ],
+            )
+        ]
+    )
+
+    replayer = Replayer(
+        gateway,
+        f"file://{tmp_path}",
+        step_delay_ms=0,
+        materialize_probe_max_ms=777,
+    )
+    replayer.run_iteration(parse_scenario(raw))
+
+    # гвард запуска — только text-цель; цепочный кандидат в проверке не участвует
+    assert gateway.presence_checks == [["text:cisco_anyconnect"]]
+    # зонд получил полный список целей (выход по любой — frozen V-1)
+    assert gateway.materialize_probes == [(["text:cisco_anyconnect", f"css:{chain}"], 777)]
+    assert replayer.materialize_probe_steps == (1,)
+    # цель не материализовалась — перебор исполнил позиционного кандидата
+    assert gateway.actions == [("click", f"css:{chain}", "", DEFAULT_STEP_TIMEOUT_MS)]
+
+
+def test_substitution_marked_when_css_executes_after_semantic_miss(tmp_path: Path) -> None:
+    """Правка 2026-12-11: css-кандидат, исполненный после TargetNotFound
+    семантической цели того же шага, помечается в диагножурнале строкой
+    «возможна подмена сущности» (регрессия ИФТ: позиционный кандидат строки
+    таблицы вёл к чужой сущности без следов в диагностике). Зонд выключен
+    капом — тест только о маркировке; контракт отчёта (report_version 2)
+    не меняется."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset({"text:ИИ-решения"})
+    raw = _raw(
+        [
+            _step(
+                "click",
+                targets=[
+                    {"kind": "text", "value": "ИИ-решения"},
+                    {"kind": "css", "value": "nav > a:nth-child(23)"},
+                ],
+            )
+        ]
+    )
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        replayer = Replayer(
+            gateway,
+            f"file://{tmp_path}",
+            step_delay_ms=0,
+            materialize_probe_max_ms=0,
+        )
+        replayer.run_iteration(parse_scenario(raw))
+    finally:
+        diaglog.close_diag_log()
+
+    assert gateway.actions == [
+        ("click", "css:nav > a:nth-child(23)", "", DEFAULT_STEP_TIMEOUT_MS)
+    ]
+    assert "возможна подмена сущности" in journal.read_text(encoding="utf-8")
+
+
+def test_no_substitution_mark_when_semantic_target_executes(tmp_path: Path) -> None:
+    """Правка 2026-12-11: семантическая цель присутствует — метки подмены нет;
+    штатный перебор и журнал без добавок (метка — только после провала
+    семантической цели того же шага)."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    raw = _raw(
+        [
+            _step(
+                "click",
+                targets=[
+                    {"kind": "text", "value": "ИИ-решения"},
+                    {"kind": "css", "value": "nav > a:nth-child(23)"},
+                ],
+            )
+        ]
+    )
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        replayer = Replayer(
+            gateway,
+            f"file://{tmp_path}",
+            step_delay_ms=0,
+            materialize_probe_max_ms=777,
+        )
+        replayer.run_iteration(parse_scenario(raw))
+    finally:
+        diaglog.close_diag_log()
+
+    assert gateway.actions == [("click", "text:ИИ-решения", "", DEFAULT_STEP_TIMEOUT_MS)]
+    assert gateway.materialize_probes == []  # text присутствовал — зонд не нужен
+    assert "возможна подмена сущности" not in journal.read_text(encoding="utf-8")
 
 
 def test_hover_probe_exhausted_still_skips_best_effort(tmp_path: Path) -> None:

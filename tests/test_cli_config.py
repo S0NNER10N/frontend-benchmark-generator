@@ -7,9 +7,11 @@ Replayer получает типизированные параметры, Bench
 
 from __future__ import annotations
 
+import io
 import json
 import signal
 import ssl
+import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -41,6 +43,7 @@ from fbg.cli.config import (
     load_config,
 )
 from fbg.cli.journal import VerboseJournal
+from fbg.cli.progress import RunProgress
 from fbg.core.benchmark.anatomy import ProgressObserver, StepTiming
 from fbg.core.benchmark.errors import CANCELLED_REASON
 from fbg.core.benchmark.runner import BenchmarkRunner
@@ -423,20 +426,32 @@ def _run_cli(*argv: str) -> int:
     return cli_main.main(["run", *argv])
 
 
+class _TtyStderr(io.StringIO):
+    """stderr-терминал: живая строка прогресса печатается только терминалом,
+    поэтому интеграционные пины подменяют sys.stderr этим потоком до _run_cli."""
+
+    def isatty(self) -> bool:
+        return True
+
+
 def test_repeat_flag_overrides_toml(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """--repeat 5 при repeat=3 в TOML: раннер получает 5 и исполняет 5 итераций."""
+    """--repeat 5 при repeat=3 в TOML: раннер получает 5 и исполняет 5 итераций;
+    живая строка прогресса показывает фактическое значение (5 замеряемых)."""
 
     _write_config(tmp_path, MINIMAL + "repeat = 3\n")
     monkeypatch.chdir(tmp_path)
     captured = _install_fakes(monkeypatch)
+    progress_stream = _TtyStderr()
+    monkeypatch.setattr(sys, "stderr", progress_stream)
     code = _run_cli(str(_scenario_file(tmp_path)), "--repeat", "5")
-    out = capsys.readouterr().out
     assert code == 0
     assert captured["repeat"] == 5
     assert len(captured["visited"]) == 10  # 5 итераций × [start_path, /a.html]
-    assert "5 итерации(й)" in out  # печать прогона показывает фактическое значение
+    value = progress_stream.getvalue()
+    assert "Итерация 1/5 · шаг 1/1" in value
+    assert "Итерация 5/5: завершена за" in value
 
 
 def test_repeat_without_flag_comes_from_toml(
@@ -639,22 +654,27 @@ def test_run_window_comes_from_scenario_viewport_not_window_keys(
 
 
 def test_warmup_and_step_delay_flow_from_toml_to_services(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """TOML warmup=2 и бюджет=45 доходят до Runner/Replayer типизированными int;
-    печать прогона упоминает прогрев (матрица I/O истории «Раннер итераций»)."""
+    живая строка прогресса помечает фазу прогрева (матрица I/O истории
+    «Раннер итераций»)."""
 
     _write_config(tmp_path, MINIMAL + "warmup = 2\n" + "step_delay_budget_ms = 45\n")
     monkeypatch.chdir(tmp_path)
     captured = _install_fakes(monkeypatch)
+    progress_stream = _TtyStderr()
+    monkeypatch.setattr(sys, "stderr", progress_stream)
     code = _run_cli(str(_scenario_file(tmp_path)))
-    out = capsys.readouterr().out
     assert code == 0
     assert captured["warmup"] == 2
     assert type(captured["warmup"]) is int
     assert captured["step_delay_ms"] == 45
     assert type(captured["step_delay_ms"]) is int
-    assert "прогрев: 2" in out
+    value = progress_stream.getvalue()
+    assert "Прогрев 1/2 · шаг 1/1" in value
+    assert "Прогрев 2/2: завершена за" in value
+    assert "Итерация 1/1 · шаг 1/1" in value
 
 
 def test_warmup_and_step_delay_defaults_reach_services(
@@ -1100,10 +1120,12 @@ def test_verbose_observer_is_single_instance_shared(
     assert captured["observer_runner"] is observer
 
 
-def test_without_verbose_there_is_no_observer(
+def test_without_verbose_observer_is_live_progress(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Без --verbose наблюдателя нет ни у одной службы, stderr без журнала."""
+    """Без --verbose наблюдатель у обеих служб один — живая строка прогресса
+    (RunProgress); в не-терминальном stderr (перехват capsys) она молчит,
+    журнала [fbg] нет."""
 
     _write_config(tmp_path, MINIMAL)
     monkeypatch.chdir(tmp_path)
@@ -1111,9 +1133,10 @@ def test_without_verbose_there_is_no_observer(
     code = _run_cli(str(_scenario_file(tmp_path)))
     err = capsys.readouterr().err
     assert code == 0
-    assert captured["observer_replayer"] is None
-    assert captured["observer_runner"] is None
-    assert "[fbg]" not in err
+    observer = captured["observer_replayer"]
+    assert isinstance(observer, RunProgress)
+    assert captured["observer_runner"] is observer
+    assert err == ""
 
 
 def test_verbose_journal_reports_abort_reason(
@@ -1130,3 +1153,93 @@ def test_verbose_journal_reports_abort_reason(
     assert code == 1  # исход failed: прогон начался, частичный отчёт записан
     assert "[fbg] итерация 0 (замеряемая): старт" in err
     assert "[fbg] прогон сорван: возврат на start_path" in err
+
+
+# --- Живая строка прогресса прогона (FR-19, второй потребитель): формат и тишина -----
+
+
+def _progress_timing(step_number: int) -> StepTiming:
+    return StepTiming(
+        step_number=step_number,
+        step_type=StepType.NAVIGATE,
+        ready_wait_ms=1.0,
+        action_dispatch_ms=2.0,
+        harness_overhead_ms=0.5,
+    )
+
+
+def test_progress_live_line_reports_iteration_and_step() -> None:
+    """Формат живой строки: фаза с позицией и шаг из общего числа; завершение
+    итерации фиксирует строку настенным временем в секундах."""
+
+    stream = io.StringIO()
+    progress = RunProgress(99, 2, 0, stream=stream, live=True)
+    progress.on_iteration_start(0, warmup=False)
+    progress.on_step(_progress_timing(12))
+    progress.on_iteration_end(0, 190_400.0, warmup=False)
+    progress.on_iteration_start(1, warmup=False)
+    progress.on_step(_progress_timing(99))
+    progress.on_iteration_end(1, 189_900.0, warmup=False)
+    assert stream.getvalue() == (
+        "\rИтерация 1/2 · шаг 0/99"
+        "\rИтерация 1/2 · шаг 12/99"
+        "\rИтерация 1/2: завершена за 190.4 с\n"
+        "\rИтерация 2/2 · шаг 0/99"
+        "\rИтерация 2/2 · шаг 99/99"
+        "\rИтерация 2/2: завершена за 189.9 с\n"
+    )
+
+
+def test_progress_warmup_phase_has_own_label_and_counters() -> None:
+    """Прогрев — отдельная метка фазы и свой счётчик; замеряемые итерации
+    нумеруются с 1 (сквозной индекс раннера в строку не уходит)."""
+
+    stream = io.StringIO()
+    progress = RunProgress(3, 1, 2, stream=stream, live=True)
+    progress.on_iteration_start(0, warmup=True)
+    progress.on_step(_progress_timing(1))
+    progress.on_iteration_end(0, 5_000.0, warmup=True)
+    progress.on_iteration_start(1, warmup=True)
+    progress.on_step(_progress_timing(3))
+    progress.on_iteration_end(1, 6_000.0, warmup=True)
+    progress.on_iteration_start(2, warmup=False)
+    progress.on_step(_progress_timing(2))
+    assert stream.getvalue() == (
+        "\rПрогрев 1/2 · шаг 0/3"
+        "\rПрогрев 1/2 · шаг 1/3"
+        "\rПрогрев 1/2: завершена за 5.0 с\n"
+        "\rПрогрев 2/2 · шаг 0/3"
+        "\rПрогрев 2/2 · шаг 3/3"
+        "\rПрогрев 2/2: завершена за 6.0 с\n"
+        "\rИтерация 1/1 · шаг 0/3"
+        "\rИтерация 1/1 · шаг 2/3"
+    )
+
+
+def test_progress_abort_settles_open_line_without_reason() -> None:
+    """Срыв гасит открытую строку переводом; причина не дублируется — её
+    печатает сводка stdout («Причина: …»)."""
+
+    stream = io.StringIO()
+    progress = RunProgress(9, 1, 0, stream=stream, live=True)
+    progress.on_iteration_start(0, warmup=False)
+    progress.on_step(_progress_timing(4))
+    progress.on_abort("шаг 5 (click): цель не найдена")
+    assert stream.getvalue() == (
+        "\rИтерация 1/1 · шаг 0/9"
+        "\rИтерация 1/1 · шаг 4/9"
+        "\n"
+    )
+
+
+def test_progress_is_silent_when_stream_is_not_a_terminal() -> None:
+    """Не-терминальный поток (перехват, труба): строка не печатается вовсе —
+    вывод прежних прогонов дословен."""
+
+    stream = io.StringIO()  # isatty() False — live выводится из терминальности потока
+    progress = RunProgress(9, 2, 0, stream=stream)
+    progress.on_iteration_start(0, warmup=False)
+    progress.on_step(_progress_timing(4))
+    progress.on_iteration_end(0, 1_000.0, warmup=False)
+    progress.on_abort("шаг 5 (click): цель не найдена")
+    assert stream.getvalue() == ""
