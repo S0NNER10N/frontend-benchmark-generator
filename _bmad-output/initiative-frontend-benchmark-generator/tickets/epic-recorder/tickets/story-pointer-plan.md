@@ -105,4 +105,4 @@ context:
 - `.venv/bin/python -m ruff check .` -- ожидание: 0 нарушений
 
 **Manual checks (if no CLI):**
-- Локальная страница с select, зоной hover, длинным телом и draggable-блоком: `xvfb-run fbg record …`, start → выбрать опцию → навести на зону → прокрутить → перетащить блок → stop: сценарий содержит select_option, hover, scroll, drag_and_drop с полями схемы; `fbg run` на той же странице завершается completed.
+- Локальная страница с select, зоной hover, длинным телом и draggable-блоком: `fbg record …`, start → выбрать опцию → навести на зону → прокрутить → перетащить блок → stop: сценарий содержит select_option, hover, scroll, drag_and_drop с полями схемы; `fbg run` на той же странице завершается completed.

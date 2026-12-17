@@ -28,7 +28,7 @@ context:
 
 **Always:** Импорты только вниз cli→core→platform, models без зависимостей (AD-2); весь код с полной типизацией, mypy --strict и ruff чисты (NFR-2); единственный parse/validate/serialize в models, строгий парсер, ошибка с номером шага, сценарий иммутабелен после загрузки — frozen (AD-11); гейт login_confirmed внутри platform.session, операции до него отклоняются (AD-3); инъекция только в режиме off на этом срезе (AD-4); Playwright/CDP только внутри platform (AD-2); Python ≥ 3.11, playwright 1.65.2 (Stack spine).
 
-**Never:** Никаких других типов шагов, кроме navigate, в исполнимой части (click/type/... придут в историях 2–3; типы в схеме уже есть); никакого автологина, headless, хранения состояния; никакой записи (это epic-recorder); no README/Xvfb (история 9); никаких сторонних TOML-парсеров и фреймворков сверх Playwright/pytest.
+**Never:** Никаких других типов шагов, кроме navigate, в исполнимой части (click/type/... придут в историях 2–3; типы в схеме уже есть); никакого автологина, headless, хранения состояния; никакой записи (это epic-recorder); no README/требования к дисплею (история 9); никаких сторонних TOML-парсеров и фреймворков сверх Playwright/pytest.
 
 ## I/O & Edge-Case Matrix
 

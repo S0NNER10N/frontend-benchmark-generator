@@ -92,4 +92,4 @@ context:
 - `.venv/bin/python -m ruff check .` -- ожидание: 0 нарушений
 
 **Manual checks (if no CLI):**
-- Локальный сайт из двух страниц со ссылкой (как в демо историй 8–10): `xvfb-run fbg record /tmp-подобный-путь/recorded.json` (в/home, не /tmp — исполнение), Enter для входа, start → клик по ссылке → stop → save → quit; затем `fbg run recorded.json` на том же сайте: прогон completed, шаг click воспроизведён; файл не содержит ничего кроме канона схемы (id, type, targets, transition, start_path, viewport, schema_version).
+- Локальный сайт из двух страниц со ссылкой (как в демо историй 8–10): `fbg record /tmp-подобный-путь/recorded.json` (в/home, не /tmp — исполнение), Enter для входа, start → клик по ссылке → stop → save → quit; затем `fbg run recorded.json` на том же сайте: прогон completed, шаг click воспроизведён; файл не содержит ничего кроме канона схемы (id, type, targets, transition, start_path, viewport, schema_version).
