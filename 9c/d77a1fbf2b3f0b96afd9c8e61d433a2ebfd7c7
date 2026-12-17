@@ -1,0 +1,87 @@
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/tickets.toml
+  s_ca848a872acd08::t_177d5a71c1bff5 136
+  s_ca848a872acd08::t_fe984a373af2ec 96-98
+_bmad-output/initiative-frontend-benchmark-generator/prd-frontend-benchmark-generator/review-testability.md
+  s_ca848a872acd08::t_bf17f2b19654d4 119-120
+  s_ca848a872acd08::t_0d7be7af4c5913 212
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-v1-navigate-plan.md
+  s_ca848a872acd08::t_cb5c06c062e506 31
+README.md
+  s_ca848a872acd08::t_3178e3756b6c86 669
+  s_ca848a872acd08::t_f7c13eeb8c968b 193
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-spa-v1-plan.md
+  s_ca848a872acd08::t_07a2e5c34d29b0 144
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-targets-plan.md
+  s_ca848a872acd08::t_e143280f230cc1 101
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/bug-data-context-positional-substitution.md
+  s_ca848a872acd08::t_f3450cea7ab09c 59
+  s_ca848a872acd08::t_11e8ed6b5af25d 80
+  s_ca848a872acd08::t_78aa3ee1d843c8 23
+_bmad-output/backlog/feature-window-size-parameterization-plan.md
+  s_ca848a872acd08::t_057c1d36435e05 55
+  s_ca848a872acd08::t_38b5cf920f3762 24
+  s_ca848a872acd08::t_b355f9336521e3 22
+  s_ca848a872acd08::t_bd7024218277e3 28
+  s_ca848a872acd08::t_b1bec40b862cac 64
+  s_ca848a872acd08::t_88e2ca9107d901 77
+  s_ca848a872acd08::t_564ebfd20b3d03 74
+_bmad-output/backlog/feature-window-size-parameterization.md
+  s_ca848a872acd08::t_4b2d29b7a81d64 16
+  s_ca848a872acd08::t_581d8601500e0f 48
+  s_ca848a872acd08::t_55edd02df63569 57
+  s_ca848a872acd08::t_0f5f7ac2b84ce3 67
+  s_ca848a872acd08::t_9c24a01cbfe47e 18
+_bmad-output/initiative-frontend-benchmark-generator/.memlog.md
+  s_ca848a872acd08::t_df68bfe352825a 19
+_bmad-output/initiative-frontend-benchmark-generator/initiative-frontend-benchmark-generator.md
+  s_ca848a872acd08::t_972d3b30b7020e 35
+_bmad-output/backlog/tickets.toml
+  s_ca848a872acd08::t_8ead305470b4cb 1-14,16-25
+  s_ca848a872acd08::t_bb038d59a39a14 15,26
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-untitled-plan.md
+  s_ca848a872acd08::t_7d80515026ecf7 125
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/bug-hard-reject-positional-data-context.md
+  s_ca848a872acd08::t_cd52d5cb2074f7 46
+  s_ca848a872acd08::t_d2e676903898bf 1-45,47-68
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-pointer-plan.md
+  s_ca848a872acd08::t_bc86d63a3af710 108
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-iterations-progress-plan.md
+  s_ca848a872acd08::t_cf3d557b50acd4 1-5
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/tickets.toml
+  s_ca848a872acd08::t_2a8e68040dec23 315-329
+_bmad-output/initiative-frontend-benchmark-generator/prd-frontend-benchmark-generator/review-tech-feasibility.md
+  s_ca848a872acd08::t_e72c9963dc6f75 150,152
+_bmad-output/initiative-frontend-benchmark-generator/architecture-frontend-benchmark-generator/reviews/review-rubric.md
+  s_ca848a872acd08::t_abb197a5d8806a 67
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/story-end-to-end-plan.md
+  s_ca848a872acd08::t_2798ee1ba3c757 95
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-refactor-sweep-plan.md
+  s_ca848a872acd08::t_7c26a962761df0 88
+  s_ca848a872acd08::t_b2ada86b867068 82
+_bmad-output/initiative-frontend-benchmark-generator/prd-frontend-benchmark-generator/prd-frontend-benchmark-generator.md
+  s_ca848a872acd08::t_b6bde261c6d03c 171-172
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/epic-benchmark-run.md
+  s_ca848a872acd08::t_08440b438d9d6b 37
+  s_ca848a872acd08::t_aeca3067786ae7 69
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/.memlog.md
+  s_ca848a872acd08::t_4d43d9af8c4d6e 17
+  s_ca848a872acd08::t_c1b79ca610aaf8 23
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-benchmark-run/tickets/story-readme-install-plan.md
+  s_ca848a872acd08::t_a71a1c8892a1a1 2,22,24,28,30,35,40,60,69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "9cd77a1fbf2b3f0b96afd9c8e61d433a2ebfd7c7",
+  "prompts": {},
+  "sessions": {
+    "s_ca848a872acd08": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "46c801ff-9baf-4c7f-9ad0-bf82d6581455",
+        "model": "Qwen4-35B"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
