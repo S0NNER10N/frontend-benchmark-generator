@@ -98,4 +98,4 @@ context:
 - `.venv/bin/python -m ruff check .` -- ожидание: 0 нарушений
 
 **Manual checks (if no CLI):**
-- Локальная страница: элемент data-testid+текст, иконочная кнопка, span с классом, поле с placeholder: `xvfb-run fbg record …` → клики/ввод → stop: у каждого шага targets[] упорядочен по стратегии; вручную сменить класс у первого элемента → `fbg run`: прогон completed без правок файла.
+- Локальная страница: элемент data-testid+текст, иконочная кнопка, span с классом, поле с placeholder: `fbg record …` → клики/ввод → stop: у каждого шага targets[] упорядочен по стратегии; вручную сменить класс у первого элемента → `fbg run`: прогон completed без правок файла.

@@ -122,4 +122,4 @@ context:
 - `.venv/bin/python -m ruff check .` -- ожидание: 0 нарушений
 
 **Manual checks (if no CLI):**
-- Локальный сайт с формой логин/пароль: `xvfb-run fbg record …`, start → ввести логин, Tab, пароль, Enter → save → quit; файл: type(логин), keypress(Tab), type("__FBG_MASKED__"), keypress(Enter); секрета в файле нет; затем `fbg run` на том же сайте: прогон completed, пароль заполнен маркером.
+- Локальный сайт с формой логин/пароль: `fbg record …`, start → ввести логин, Tab, пароль, Enter → save → quit; файл: type(логин), keypress(Tab), type("__FBG_MASKED__"), keypress(Enter); секрета в файле нет; затем `fbg run` на том же сайте: прогон completed, пароль заполнен маркером.
