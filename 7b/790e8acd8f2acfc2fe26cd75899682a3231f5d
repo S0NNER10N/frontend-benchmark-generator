@@ -1,0 +1,43 @@
+src/fbg/core/replayer/replayer.py
+  s_85c7666719b5b2::t_0f48cdc92bd5d9 263
+  s_85c7666719b5b2::t_2173b9401e51eb 930,953
+  s_85c7666719b5b2::t_86cce11795b0ff 293
+  s_85c7666719b5b2::t_244ba31b6cf099 341-349,351-352
+  s_85c7666719b5b2::t_4314f54bc6691a 450-451
+  s_85c7666719b5b2::t_e6366c5d61b589 979
+  s_85c7666719b5b2::t_78773abefddef8 1380-1384,1389-1398,1400,1402-1406
+  s_85c7666719b5b2::t_995171a2ce9fa8 664-669
+  s_85c7666719b5b2::t_9e3e9b85195bb2 958-961,972
+  s_85c7666719b5b2::t_24d4db208fc44f 1385-1388
+  s_85c7666719b5b2::t_268f146447de30 493-496
+  s_85c7666719b5b2::t_617ea814020775 190-191
+  s_85c7666719b5b2::t_17e705884cb6a2 340,350
+  s_85c7666719b5b2::t_0e950acc320630 1399,1401
+  s_85c7666719b5b2::t_ab8e1ee0174c9c 192
+  s_85c7666719b5b2::t_03f4e645ac7bdf 313-314
+tests/test_replay_steps.py
+  s_85c7666719b5b2::t_115d2f19a79017 941
+  s_85c7666719b5b2::t_31756befea4698 947-991
+  s_85c7666719b5b2::t_2bf4e7bdfd972c 399-401,405
+src/fbg/models/scenario.py
+  s_85c7666719b5b2::t_e5b7f962792dbf 807,812-844
+  s_85c7666719b5b2::t_70b79d2ab00b84 845-846
+tests/test_scenario.py
+  s_85c7666719b5b2::t_c9f1e57e19c6ca 790-821
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "7b790e8acd8f2acfc2fe26cd75899682a3231f5d",
+  "prompts": {},
+  "sessions": {
+    "s_85c7666719b5b2": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "9dd821ed-1c43-48b9-a6d5-52137577e0ed",
+        "model": "Qwen4-35B"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
