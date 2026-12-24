@@ -1,0 +1,33 @@
+_bmad-output/initiative-frontend-benchmark-generator/tickets/epic-recorder/tickets/bug-editor-value-chain-reverse-order-plan.md
+  s_85c7666719b5b2::t_eb149131bccab9 278-283,285-299
+  s_85c7666719b5b2::t_4f5046cad169bf 284
+src/fbg/core/replayer/replayer.py
+  s_85c7666719b5b2::t_3f3ff39b83ea38 289-308
+  s_85c7666719b5b2::t_e986bb9d2cc202 420-429,431-432
+  s_85c7666719b5b2::t_25b79617d256b7 430,433-438
+  s_85c7666719b5b2::t_4dcbf9e2c91e14 922-944,957
+  s_85c7666719b5b2::t_5b8a0128d44b22 945-956
+  s_85c7666719b5b2::t_17eb531bcd41f8 1346-1349
+tests/test_replay_steps.py
+  s_85c7666719b5b2::t_614ee55d6ee109 334,337-342,351,353
+  s_85c7666719b5b2::t_ef1d8d095cc942 399-405
+  s_85c7666719b5b2::t_4d90b30855b133 335-336
+  s_85c7666719b5b2::t_ce200a209b251b 1203-1209
+  s_85c7666719b5b2::t_99d2eb93324745 850-943
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5-gigacode.4",
+  "base_commit_sha": "9257207a319f1a5d2709ba5ef7ee324cdc12c0ef",
+  "prompts": {},
+  "sessions": {
+    "s_85c7666719b5b2": {
+      "agent_id": {
+        "tool": "gigacode_cli_agent",
+        "id": "9dd821ed-1c43-48b9-a6d5-52137577e0ed",
+        "model": "Qwen4-35B"
+      },
+      "human_author": "Жаров Семен Владимирович <SVZharov@sberbank.ru>"
+    }
+  }
+}
