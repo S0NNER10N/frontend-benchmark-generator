@@ -396,11 +396,13 @@ async def test_v6_editor_chain_direction_follows_iteration_parity(
     await replayer.run_iteration(scenario, iteration=0)
     await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
 
-    # Обратная итерация (0) открывает список ячейки перед кликом опции
-    # (правка прогона #8); прямая (1) — нет.
+    # Обе итерации открывают список ячейки перед кликом опции: чтение
+    # состояния закрывает открытый список (правка прогона #9), поэтому
+    # открытие нужно и прямой итерации.
     assert [action[1] for action in gateway.actions] == [
         "css:#color",
         "text:Красный",
+        "css:#color",
         "text:Белый",
     ]
 
@@ -936,8 +938,54 @@ async def test_v8_reverse_skips_cell_body_gesture_without_editor(
     forward.choice_values["css:#ice"] = "Ванильное"
     await _replayer(forward, tmp_path).run_iteration(scenario, iteration=1)
     assert [(action[0], action[1]) for action in forward.actions] == [
+        ("double_click", "css:#ice"),
         ("click", "text:Шоколадное"),
         ("click", "css:div.selected-list"),
+    ]
+
+
+async def test_v9_read_closes_open_popup_before_chain_read(tmp_path: Path) -> None:
+    """Прогон #9: записанный жест открытия оставляет список ячейки открытым,
+    дисплей ячейки скрыт и чтение отдаёт ''. Перед чтением состояния цепочки
+    реплей закрывает список Escape и затем заново открывает его для клика
+    опции, поэтому цепочка видит настоящее состояние ячейки, а направление
+    итерации сохраняется (обратная итерация откатывает, а не промахивается)."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    steps = [
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "div.select-content"},
+                {"kind": "css", "value": "body > div > div:nth-child(32)"},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Шоколадное"}],
+            value="Шоколадное",
+            before_value="Ванильное",
+            editor="editor-ice",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": "body > div > div:nth-child(32)"}],
+            "history": [{"before": "Ванильное", "after": "Шоколадное"}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:body > div > div:nth-child(32)"] = "Шоколадное"
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+    assert gateway.keys_pressed == ["Escape"]
+    assert [action[1] for action in gateway.actions] == [
+        "css:div.select-content",
+        "css:body > div > div:nth-child(32)",
+        "text:Ванильное",
     ]
 
 

@@ -787,6 +787,38 @@ def test_chip_set_state_roundtrips_through_serialization() -> None:
     assert parse_scenario(serialize_scenario(scenario)) == scenario
 
 
+def test_parse_restores_joined_chip_string_to_set() -> None:
+    """Снимок мульти-ячейки регистратора может не отдать набор, и в историю
+    попадает склейка текста чипов (innerText) одной строкой. При загрузке
+    такая склейка восстанавливается в набор по точному совпадению с
+    конкатенацией элементов записанного набора того же редактора; одиночные
+    строки и редакторы без наборов остаются строками (домен v6)."""
+
+    click = _typed_step_raw("click", value="Зеленый", editor="editor-color")
+    raw = _raw([click], schema_version=8)
+    raw["editors"] = {
+        "editor-color": {
+            "targets": click["targets"],
+            "history": [
+                {"before": "Синий Зеленый", "after": "Зеленый"},
+                {"before": "Зеленый", "after": ["Синий", "Зеленый"]},
+            ],
+        },
+        "editor-choice": {
+            "targets": click["targets"],
+            "history": [{"before": "ванильное", "after": "шоколадное"}],
+        },
+    }
+
+    scenario = parse_scenario(json.dumps(raw))
+
+    assert scenario.editors[0].history[0].before == ("Синий", "Зеленый")
+    assert scenario.editors[0].history[0].after == "Зеленый"
+    assert scenario.editors[0].history[1].before == "Зеленый"
+    assert scenario.editors[0].history[1].after == ("Синий", "Зеленый")
+    assert scenario.editors[1].history[0] == ValueChange("ванильное", "шоколадное")
+
+
 @pytest.mark.parametrize("missing", ["value", "editor"])
 def test_v5_click_choice_requires_value_and_editor(missing: str) -> None:
     step = _typed_step_raw("click", value="шоколадное", editor="editor-choice")

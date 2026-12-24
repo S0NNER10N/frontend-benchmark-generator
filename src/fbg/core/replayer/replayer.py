@@ -187,6 +187,9 @@ class Replayer:
         #: False — чётная итерация откатывает к записанному «до», True — нечётная
         #: ставит записанное «после». Ставится в начале run_iteration.
         self._chain_forward: bool = False
+        #: редакторы с открытым списком ячейки: при открытом списке дисплей
+        #: ячейки скрыт и чтение отдаёт '' — перед чтением список закрывается.
+        self._open_popup_editors: set[str] = set()
 
     @property
     def completed_steps(self) -> tuple[StepTiming, ...]:
@@ -257,6 +260,7 @@ class Replayer:
         self._text_aliases = _text_aliases(scenario.steps)
         self._editors = {editor.id: editor for editor in scenario.editors}
         self._chip_editors = _chip_editor_ids(scenario)
+        self._open_popup_editors.clear()
         # Курсор цепочки — состояние одной итерации: следующая итерация начинается
         # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
         self._editor_cursors.clear()
@@ -286,6 +290,7 @@ class Replayer:
                 previous is None or previous.type is StepType.DIALOG
             ):
                 raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
+            gesture_editor = _popup_gesture_editor(step, self._editors)
             if (
                 not self._chain_forward
                 and step.editor is None
@@ -305,6 +310,8 @@ class Replayer:
                     f"шаг {number}: обратная итерация — клик по телу "
                     f"мульти-ячейки без редактора пропускаю"
                 )
+                if gesture_editor is not None:
+                    self._open_popup_editors.discard(gesture_editor)
                 continue
             dialog_response = (
                 _dialog_response(next_step, number + 1)
@@ -330,6 +337,19 @@ class Replayer:
                 dialog_response=dialog_response,
             )
             self._completed_steps.append(timing)
+            if gesture_editor is not None:
+                closes = step.type is StepType.CLICK and any(
+                    target.kind is TargetKind.CSS
+                    and (
+                        _CLOSE_POPUP_MARKER in target.value
+                        or _MULTI_CELL_BODY_MARKER in target.value
+                    )
+                    for target in step.targets
+                )
+                if closes:
+                    self._open_popup_editors.discard(gesture_editor)
+                else:
+                    self._open_popup_editors.add(gesture_editor)
             if self._observer is not None:
                 self._observer.on_step(timing)
         result = IterationTiming(
@@ -425,9 +445,10 @@ class Replayer:
                         choice is not None
                         and editor is not None
                         and choice[1]
-                        and not self._chain_forward
                         and not boolean
                     ):
+                        # Список закрыт перед чтением состояния (_read_editor_value),
+                        # поэтому реплей открывает его сам в обе стороны.
                         # У чек-бокса списка нет: двойной клик по телу — два
                         # переключения подряд, а не открытие.
                         choice_editor = editor
@@ -469,6 +490,10 @@ class Replayer:
                         action_s += time.perf_counter() - click_started
                     if choice is not None and choice_step.editor is not None:
                         self._editor_cursors[choice_step.editor] = choice[2]
+                    if not boolean and editor is not None:
+                        # Клик именованной опции нативно закрывает список
+                        # (прогон #9): дисплей ячейки снова читаем.
+                        self._open_popup_editors.discard(editor.id)
             elif step.type is StepType.DOUBLE_CLICK:
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
@@ -636,6 +661,12 @@ class Replayer:
     ) -> str | tuple[str, ...] | None:
         if not editor.targets:
             return None
+        if editor.id in self._open_popup_editors:
+            self._open_popup_editors.discard(editor.id)
+            try:
+                await self._navigation.press_key(_ESCAPE_KEY)
+            except ActionFailed:
+                pass
         try:
             raw = await _dispatch_read(
                 self._navigation.read_value,
@@ -896,6 +927,7 @@ class Replayer:
             await self._navigation.double_click(
                 Target(TargetKind.CSS, cell), self._step_timeout_ms
             )
+            self._open_popup_editors.add(editor.id)
         option_target = Target(TargetKind.TEXT, chip)
         candidates = (option_target, *editor.targets)
         step = Step(
@@ -918,17 +950,15 @@ class Replayer:
             ),
             hint_override=None,
         )
+        self._open_popup_editors.discard(editor.id)
 
     async def _ensure_choice_list_open(self, editor: Editor, number: int) -> None:
         """Открыть список ячейки перед кликом по именованной опции (прогон #8).
 
-        В обратной итерации записанный шаг «Открыть список» может стоять в
-        сценарии после шага-значения своего редактора: клик по опции при
-        закрытом списке попадал в чипы других строк и тихо исполнялся мимо
-        ячейки, а цепочка уходила в не то состояние и заканчивалась лишним
-        стиранием. Список открывается тем же двойным кликом по телу ячейки,
-        что и добавление чипа; повторный двойной клик по уже открытому списку
-        его не закрывает.
+        Список открывается тем же двойным кликом по телу ячейки, что и
+        добавление чипа; повторный двойной клик по уже открытому списку его
+        не закрывает. Перед чтением состояния списка закрывается (прогон #9),
+        поэтому открытие нужно в обе стороны итерации.
         """
 
         cell = (
@@ -939,13 +969,14 @@ class Replayer:
         if cell is None:
             return
         _resolve_debug_log(
-            f"шаг {number}: editor={editor.id} обратная итерация — открываю "
+            f"шаг {number}: editor={editor.id} — открываю "
             "список ячейки двойным кликом перед кликом опции"
         )
         try:
             await self._navigation.double_click(
                 Target(TargetKind.CSS, cell), self._step_timeout_ms
             )
+            self._open_popup_editors.add(editor.id)
         except (TargetNotFound, ActionFailed):
             # Ячейка недоступна для открытия: клик опции исполняется как
             # записанный — перебор кандидатов шага сорвёт вслух, если опции
@@ -1346,6 +1377,33 @@ _CLEAR_CONTROL_SELECTOR = "i.mdi-close-circle"
 #: Тело мульти-ячейки с чипами (класс портала): клики по нему в обратной
 #: итерации пропускаются (прогон #8) — состояние набора задаёт цепочка.
 _MULTI_CELL_BODY_MARKER = "selected-list"
+_CLOSE_POPUP_MARKER = "select-content"
+_ESCAPE_KEY: Final[str] = "Escape"
+
+
+def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
+    """Записанный жест списка ячейки без редактора и без значения: клик или
+    двойной клик, чья цель — css-путь ячейки редактора (открытие бьёт по телу
+    или иконке ячейки, закрытие — по контейнеру списка с ячейкой второй целью).
+    Возвращает идентификатор редактора-владельца ячейки жеста или None."""
+
+    if step.editor is not None or step.value is not None:
+        return None
+    if step.type not in {StepType.CLICK, StepType.DOUBLE_CLICK}:
+        return None
+    cells = [
+        target.value
+        for target in step.targets
+        if target.kind is TargetKind.CSS and target.value.startswith("body >")
+    ]
+    if not cells:
+        return None
+    cell = cells[0]
+    for editor_id, editor in editors.items():
+        path = editor.targets[0].value if editor.targets else None
+        if path and (cell.startswith(path) or path.startswith(cell)):
+            return editor_id
+    return None
 
 
 def _chip_set(value: str | tuple[str, ...] | None) -> frozenset[str]:

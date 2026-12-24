@@ -804,8 +804,44 @@ def _parse_editors(raw: object, schema_version: int) -> tuple[Editor, ...]:
                 if len(values) > 1
                 else (ValueChange(values[0], values[0]),)
             )
+        history = _restore_joined_sets(history)
         editors.append(Editor(id=editor_id, targets=targets, history=history))
     return tuple(editors)
+
+
+def _restore_joined_sets(history: tuple[ValueChange, ...]) -> tuple[ValueChange, ...]:
+    """Восстановление наборов из склеек чипов при загрузке.
+
+    Снимок мульти-ячейки регистратора может не отдать набор (крестики чипов на
+    момент факта не зафиксированы), и в историю попадает склейка их текста
+    (innerText) одной строкой. Склейка однозначно восстанавливается: внутри
+    того же редактора она совпадает с конкатенацией элементов одного из
+    записанных наборов. Без наборов в истории строки не трогаются (домен v6)."""
+
+    sets = {
+        state
+        for change in history
+        for state in (change.before, change.after)
+        if isinstance(state, tuple)
+    }
+    if not sets:
+        return history
+
+    def restore(value: str | tuple[str, ...]) -> str | tuple[str, ...]:
+        if isinstance(value, str) and value:
+            for state in sets:
+                if value == " ".join(state):
+                    return state
+        return value
+
+    return tuple(
+        ValueChange(
+            before=restore(change.before),
+            after=restore(change.after),
+            saved=change.saved,
+        )
+        for change in history
+    )
 
 
 def _parse_state(editor_id: str, position: int, field: str, raw: object) -> str | tuple[str, ...]:
