@@ -78,6 +78,7 @@ from fbg.platform.session import (
     StrictAmbiguity,
     TargetNotFound,
     _resolve_debug_log,
+    chain_passes_data_context,
 )
 
 #: Таймаут готовности одного кандидата цели действия, мс
@@ -178,6 +179,14 @@ class Replayer:
         self._text_aliases: dict[str, tuple[str, ...]] = {}
         self._editors: dict[str, Editor] = {}
         self._editor_cursors: dict[str, int] = {}
+        #: идентификаторы мульти-ячеек текущего сценария (модель наборов, 2.26):
+        #: их состояние цепочка просит набором чипов, строкой или пустотой, и
+        #: любое состояние исполняется точечно. Ставится в начале run_iteration.
+        self._chip_editors: set[str] = set()
+        #: направление обхода цепочки значений текущей итерации (2.26/AC4):
+        #: False — чётная итерация откатывает к записанному «до», True — нечётная
+        #: ставит записанное «после». Ставится в начале run_iteration.
+        self._chain_forward: bool = False
 
     @property
     def completed_steps(self) -> tuple[StepTiming, ...]:
@@ -221,7 +230,11 @@ class Replayer:
         return tuple(self._materialize_probe_steps)
 
     async def run_iteration(
-        self, scenario: Scenario, *, reuse_current_start: bool = False
+        self,
+        scenario: Scenario,
+        *,
+        reuse_current_start: bool = False,
+        iteration: int = 0,
     ) -> IterationTiming:
         """Одна итерация реплея: возврат на start_path и исполнение всех шагов подряд.
 
@@ -240,8 +253,13 @@ class Replayer:
 
         self._completed_steps = []  # сброс на старте итерации
         self._return_start_ms = 0.0
+        self._chain_forward = iteration % 2 == 1
         self._text_aliases = _text_aliases(scenario.steps)
         self._editors = {editor.id: editor for editor in scenario.editors}
+        self._chip_editors = _chip_editor_ids(scenario)
+        # Курсор цепочки — состояние одной итерации: следующая итерация начинается
+        # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
+        self._editor_cursors.clear()
         start_url = resolve_url(scenario.start_path, self._origin)
         started = time.perf_counter()
         current_url = _document_note(self._navigation) if reuse_current_start else ""
@@ -294,12 +312,12 @@ class Replayer:
             self._completed_steps.append(timing)
             if self._observer is not None:
                 self._observer.on_step(timing)
-        iteration = IterationTiming(
+        result = IterationTiming(
             return_start_ms=return_start_ms,
             steps=tuple(self._completed_steps),
         )
         self._completed_steps = []  # успешная итерация частичных шагов не оставляет
-        return iteration
+        return result
 
     async def _execute(
         self,
@@ -350,43 +368,68 @@ class Replayer:
                 ready_s += await self._execute_navigate(step, number)
             elif step.type is StepType.CLICK:
                 editor = self._editors.get(step.editor) if step.editor is not None else None
-                choice = None
+                choice: tuple[Step, str | tuple[str, ...], int] | None = None
+                settled = True
                 if editor is not None and step.value is not None:
                     choice_started = time.perf_counter()
-                    choice = await self._next_choice(step, editor)
+                    choice = await self._next_choice(step, editor, number)
                     action_s += time.perf_counter() - choice_started
-                choice_step = choice[0] if choice is not None else step
-                # Ожидания семантической сверки структурного победителя
-                # (регрессия меню ДЗО 2026-12-03): записанные text-значения
-                # шага, какими видели элемент при записи.
-                expected_texts = tuple(
-                    target.value
-                    for target in choice_step.targets
-                    if target.kind is TargetKind.TEXT
-                )
-                click_started = time.perf_counter()
-                try:
-                    await self._execute_targeted(
-                        choice_step,
-                        number,
-                        lambda t, hint: _dispatch_choice(
-                            gateway.click,
-                            t,
-                            timeout,
-                            choice=choice is not None,
-                            hint=hint,
-                            expect_texts=expected_texts or None,
-                        ),
-                        hint_override=_chain_hint(step),
+                    settled = choice is not None
+                if not settled:
+                    _resolve_debug_log(f"шаг {number}: исполнение не требуется — пропуск")
+                elif choice is not None and editor is not None and (
+                    isinstance(choice[1], tuple) or editor.id in self._chip_editors
+                ):
+                    # Модель наборов (2.26): цепочка запросила состояние
+                    # мульти-ячейки — набор чипов, одиночное значение или
+                    # пустоту. Клик по одной опции состояние набора не задаёт
+                    # (опция лишь добавляет чип), поэтому шаг исполняется
+                    # точечно: снять лишние чипы, добавить недостающие.
+                    chip_editor = editor
+                    target_set = choice[1]
+                    _resolve_debug_log(
+                        f"шаг {number}: editor={chip_editor.id} запрошено состояние "
+                        f"{target_set!r} — точечное движение по чипам"
                     )
-                except RunAborted:
-                    if not _is_toast_click(step):
-                        raise
-                    _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск")
-                finally:
-                    action_s += time.perf_counter() - click_started
-                if choice is not None and choice_step.editor is not None:
-                    self._editor_cursors[choice_step.editor] = choice[1]
+                    action_s += await _measure_s(
+                        lambda: self._execute_chip_set(chip_editor, target_set, number)
+                    )
+                    self._editor_cursors[chip_editor.id] = choice[2]
+                else:
+                    choice_step = choice[0] if choice is not None else step
+                    # Ожидания семантической сверки структурного победителя
+                    # (регрессия меню ДЗО 2026-12-03): записанные text-значения
+                    # шага, какими видели элемент при записи.
+                    expected_texts = tuple(
+                        target.value
+                        for target in choice_step.targets
+                        if target.kind is TargetKind.TEXT
+                    )
+                    click_started = time.perf_counter()
+                    try:
+                        await self._execute_targeted(
+                            choice_step,
+                            number,
+                            lambda t, hint: _dispatch_choice(
+                                gateway.click,
+                                t,
+                                timeout,
+                                choice=choice is not None,
+                                hint=hint,
+                                expect_texts=expected_texts or None,
+                            ),
+                            hint_override=_chain_hint(step),
+                        )
+                    except RunAborted:
+                        if not _is_toast_click(step):
+                            raise
+                        _resolve_debug_log(
+                            f"шаг {number}: ephemeral toast отсутствует — пропуск"
+                        )
+                    finally:
+                        action_s += time.perf_counter() - click_started
+                    if choice is not None and choice_step.editor is not None:
+                        self._editor_cursors[choice_step.editor] = choice[2]
             elif step.type is StepType.DOUBLE_CLICK:
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
@@ -418,18 +461,26 @@ class Replayer:
                     if editor is not None
                     else (value, None)
                 )
-                select_step = replace(step, value=selected[0])
+                # У нативного select набор чипов не выражается: tuple
+                # канонизируется в склеенную строку (канон значения v6).
+                selected_value, select_cursor = selected
+                choice_text = (
+                    selected_value
+                    if isinstance(selected_value, str)
+                    else " ".join(selected_value)
+                )
+                select_step = replace(step, value=choice_text)
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
                         select_step,
                         number,
                         lambda t, hint: _dispatch_candidate(
-                            gateway.select_option, t, selected[0], timeout, hint=hint
+                            gateway.select_option, t, choice_text, timeout, hint=hint
                         ),
                     )
                 )
-                if editor is not None and selected[1] is not None:
-                    self._editor_cursors[editor.id] = selected[1]
+                if editor is not None and select_cursor is not None:
+                    self._editor_cursors[editor.id] = select_cursor
             elif step.type is StepType.HOVER:
                 # Best-effort наведение (follow-up D-2(vii)): hover не мутирует
                 # состояние страницы, поэтому исчерпание кандидатов (RunAborted
@@ -543,7 +594,7 @@ class Replayer:
 
     async def _read_editor_value(
         self, editor: Editor, hint: str | None
-    ) -> str | None:
+    ) -> str | tuple[str, ...] | None:
         if not editor.targets:
             return None
         try:
@@ -555,30 +606,71 @@ class Replayer:
             )
         except (TargetNotFound, StrictAmbiguity):
             return None
-        return raw if isinstance(raw, str) else None
+        # Модель наборов (2.26): мульти-ячейка отдаёт набор чипов (список),
+        # одиночная — строку. Набор — состояние ячейки как множества; приведение
+        # к tuple фиксирует форму для select_history_value.
+        if isinstance(raw, str):
+            return raw
+        if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+            return tuple(raw)
+        return None
 
     async def _next_select_value(
         self, step: Step, editor: Editor
-    ) -> tuple[str, int]:
+    ) -> tuple[str | tuple[str, ...], int]:
         current = await self._read_editor_value(
             replace(editor, targets=step.targets), _chain_hint(step)
         )
         selected, cursor = select_history_value(
-            editor.history, current, self._editor_cursors.get(editor.id)
+            editor.history,
+            current,
+            self._editor_cursors.get(editor.id),
+            forward=self._chain_forward,
         )
         _resolve_debug_log(
             f"select editor={editor.id}: текущее={current!r}, выбрано={selected!r}"
         )
         return selected, cursor
 
-    async def _next_choice(self, step: Step, editor: Editor) -> tuple[Step, int]:
+    async def _next_choice(
+        self, step: Step, editor: Editor, number: int
+    ) -> tuple[Step, str | tuple[str, ...], int] | None:
         boolean = step.before_value in {"true", "false"} and step.value in {"true", "false"}
         state_targets = step.targets if boolean else editor.targets
         current = await self._read_editor_value(
             replace(editor, targets=state_targets), _chain_hint(step)
         )
         selected, cursor = select_history_value(
-            editor.history, current, self._editor_cursors.get(editor.id)
+            editor.history,
+            current,
+            self._editor_cursors.get(editor.id),
+            forward=self._chain_forward,
+        )
+        # Модель наборов (2.26): когда цепочка просит набор чипов мульти-ячейки,
+        # одна именованная опция состояние не выражает — шаг исполняется точечно
+        # (добавление/снятие чипов) на стороне вызывающего, поэтому набор
+        # проходит дальше как есть, не приводясь к тексту опции.
+        if isinstance(selected, tuple):
+            _resolve_debug_log(
+                f"выбор editor={editor.id}: шаг {number}, текущее={current!r}, "
+                f"запрошен набор {selected!r}, прямо={self._chain_forward}"
+            )
+            return step, selected, cursor
+        # 2.26/AC3: у редактора, все записи истории которого есть стирания,
+        # именованная опция не записана вовсе — цепочке нечем назвать
+        # состояние, кроме пустого. Без этого ограничения она возвращает
+        # `before` такой записи, а у мульти-ячейки `before` есть склейка чипов
+        # — текст самой ячейки, а не опция; в DOM такого кандидата нет и
+        # перебор кандидатов исчерпывается срывом.
+        if selected and not any(change.after for change in editor.history):
+            _resolve_debug_log(
+                f"шаг {number}: editor={editor.id} записан только стираниями — "
+                f"цепочка просила {selected!r}, исполняю пустое состояние"
+            )
+            selected = ""
+        _resolve_debug_log(
+            f"выбор editor={editor.id}: шаг {number}, текущее={current!r}, "
+            f"выбрано={selected!r}, прямо={self._chain_forward}"
         )
         legacy_single = (
             step.before_value is None
@@ -586,8 +678,51 @@ class Replayer:
             and editor.history[0].before == editor.history[0].after
         )
         if boolean or legacy_single:
-            return replace(step, value=selected), cursor
-        preferred = [Target(TargetKind.TEXT, selected), Target(TargetKind.LABEL, selected)]
+            return replace(step, value=selected), selected, cursor
+        # 2.26/AC5: пустое состояние исполняется стиранием поля, а не кликом по
+        # пустому тексту. Именованное значение всегда достижимо выбором опции,
+        # пустота — только стиранием, поэтому ветки расходятся именно по
+        # достижимости значения, а не по тому, членом ли набора оно записано.
+        if not selected:
+            if current is not None and not current:
+                # Ячейка уже пуста: записанное действие здесь и есть стирание,
+                # а стирать нечего. Клик по чужому крестику или срыв перебора
+                # хуже, чем пропуск: состояние и так то, которое просит цепочка.
+                _resolve_debug_log(
+                    f"шаг {number}: editor={editor.id} уже пуст — стирать нечего, "
+                    "действие пропускаю"
+                )
+                return None
+            # Шаг, записанный стиранием, уже несёт крестики, которые нажал
+            # пользователь, — они точнее любого синтезированного пути.
+            if not step.value:
+                return step, selected, cursor
+            clear_target = _editor_clear_target(editor)
+            if clear_target is None:
+                _resolve_debug_log(
+                    f"шаг {number}: цепочка просит пустое состояние, но цель "
+                    f"ячейки editor={editor.id} не css-путь — стирание "
+                    f"синтезировать нечем, исполняю записанное действие шага"
+                )
+                return step, selected, cursor
+            _resolve_debug_log(
+                f"шаг {number}: цепочка просит пустое состояние — "
+                f"истираю editor={editor.id} по {clear_target.value!r}"
+            )
+            # Синтезированный путь — первый кандидат, но не единственный: у
+            # мульти-ячейки под ячейкой несколько крестиков и descendant-селектор
+            # неоднозначен, а стирание набора в один клик в принципе не
+            # выражается. Тогда перебор уходит на записанные цели шага — действие,
+            # которое пользователь действительно совершал на этой позиции.
+            return (
+                replace(step, targets=(clear_target, *step.targets), value=selected),
+                selected,
+                cursor,
+            )
+        preferred = [
+            Target(TargetKind.TEXT, selected),
+            Target(TargetKind.LABEL, selected),
+        ]
         original = (
             step.targets
             if step.value == selected
@@ -599,7 +734,151 @@ class Replayer:
             else ()
         )
         targets = tuple(preferred + [target for target in original if target not in preferred])
-        return replace(step, targets=targets, value=selected), cursor
+        return replace(step, targets=targets, value=selected), selected, cursor
+
+    async def _execute_chip_set(
+        self, editor: Editor, target: str | tuple[str, ...], number: int
+    ) -> None:
+        """Точечное движение мульти-ячейки к целевому состоянию (2.26).
+
+        Цепочка (``select_history_value``) возвращает состояние ячейки как
+        набор чипов, одиночное значение или пустоту. Переход из одного
+        состояния в другое одним кликом не выражается: реплей сверяет текущий
+        набор с целевым и добавляет недостающие чипы кликом по опции, а лишние
+        снимает кликом по крестику очистки чипа. Каждый переход — серия кликов
+        по чипам внутри одной ячейки.
+        """
+
+        current = await self._read_editor_value(editor, None)
+        current_set = _chip_set(current)
+        target_set = _chip_set(target)
+        if current_set == target_set:
+            _resolve_debug_log(
+                f"шаг {number}: editor={editor.id} уже в наборе "
+                f"{sorted(target_set)!r} — пропускаю"
+            )
+            return
+        to_remove = sorted(current_set - target_set)
+        to_add = sorted(target_set - current_set)
+        _resolve_debug_log(
+            f"шаг {number}: editor={editor.id} текущее={sorted(current_set)!r}, "
+            f"цель={sorted(target_set)!r}, снять={to_remove!r}, добавить={to_add!r}"
+        )
+        # Сначала снимаем лишние чипы (крестики), затем добавляем недостающие
+        # (опции): снятие первым гарантирует, что добавления не упрутся в
+        # предел ёмкости набора в ячейке.
+        for chip in to_remove:
+            await self._click_chip_cross(editor, chip, number)
+        for chip in to_add:
+            await self._click_chip_option(editor, chip, number)
+        # Перечитывание набора после точечного движения (правка 2.26): клик по
+        # ячейке и промах по опции проходят как «ИСПОЛНЕН», а состояние ячейки
+        # не меняется — цепочка замирает и итерация молча повторяет одно и то
+        # же состояние. Расхождение прочитанного набора с целевым — явный срыв
+        # итерации, а не тихий no-op.
+        await self._wait_after_action(number)
+        applied = _chip_set(await self._read_editor_value(editor, None))
+        if applied != target_set:
+            raise RunAborted(
+                f"шаг {number}: editor={editor.id} состояние не применилось: "
+                f"цель {sorted(target_set)!r}, прочитано {sorted(applied)!r}"
+            )
+
+    async def _click_chip_cross(self, editor: Editor, chip: str, number: int) -> None:
+        """Снять чип: клик по крестику очистки внутри ячейки (2.26).
+
+        Первый кандидат — JS-снятие: чип ищется точным текстом внутри ячейки,
+        крестик — любой вложенности внутри чипа. Форма DOM чипа зависит от SUT
+        (прогон 2.26: точный css-путь чипа в портале не совпал, descendant-путь
+        ячеек неоднозначен), поэтому разметка чипа не предполагается вовсе.
+        Запасные кандидаты — css-пути: точный контейнер чипа и крестики ячейки.
+        Клик по самой ячейке в снятии не участвует: ячейка не снимает чип, а
+        молча «исполняется» — цепочка замирает (прогон 2.26). Без единого
+        кандидата снятие недостижимо — явный срыв шага, а не тихий no-op.
+        """
+
+        cell = (
+            editor.targets[0].value
+            if editor.targets and editor.targets[0].kind is TargetKind.CSS
+            else None
+        )
+        if cell is not None and await self._navigation.click_chip_cross(cell, chip):
+            _resolve_debug_log(
+                f"шаг {number}: editor={editor.id} чип {chip!r} снят JS-кандидатом"
+            )
+            return
+        clear_target = _editor_clear_target(editor)
+        candidates = tuple(
+            candidate
+            for candidate in (_chip_cross_target(editor, chip), clear_target)
+            if candidate is not None
+        )
+        if not candidates:
+            raise RunAborted(
+                f"шаг {number}: editor={editor.id} снять чип {chip!r} нечем: "
+                "JS-кандидат чип не нашёл, css-целей ячейки нет"
+            )
+        step = Step(
+            id=f"chip-cross-{editor.id}-{number}",
+            type=StepType.CLICK,
+            targets=candidates,
+            value="",
+            editor=editor.id,
+        )
+        await self._execute_targeted(
+            step,
+            number,
+            lambda t, hint: _dispatch_choice(
+                self._navigation.click,
+                t,
+                self._step_timeout_ms,
+                choice=True,
+                hint=hint,
+            ),
+            hint_override=None,
+        )
+
+    async def _click_chip_option(self, editor: Editor, chip: str, number: int) -> None:
+        """Добавить чип: открыть список ячейки и клик по именованной опции (2.26).
+
+        Опция лежит в выпадающем списке ячейки; список открывается двойным
+        кликом по телу ячейки (владелец, 2026-12-24; прогон #6: при закрытом
+        списке text-кандидат попадал в чипы других строк — клик тихо
+        исполнялся мимо целевой ячейки, а перечитывание срывало итерацию).
+        Запасные кандидаты — text-цель с именем чипа и записанные цели ячейки.
+        """
+
+        cell = (
+            editor.targets[0].value
+            if editor.targets and editor.targets[0].kind is TargetKind.CSS
+            else None
+        )
+        if cell is not None:
+            await self._navigation.double_click(
+                Target(TargetKind.CSS, cell), self._step_timeout_ms
+            )
+        option_target = Target(TargetKind.TEXT, chip)
+        candidates = (option_target, *editor.targets)
+        step = Step(
+            id=f"chip-option-{editor.id}-{number}",
+            type=StepType.CLICK,
+            targets=candidates,
+            value=chip,
+            editor=editor.id,
+        )
+        await self._execute_targeted(
+            step,
+            number,
+            lambda t, hint: _dispatch_choice(
+                self._navigation.click,
+                t,
+                self._step_timeout_ms,
+                choice=True,
+                hint=hint,
+                expect_texts=(chip,),
+            ),
+            hint_override=None,
+        )
 
     async def _execute_type(
         self,
@@ -611,12 +890,15 @@ class Replayer:
     ) -> None:
         editor = self._editors.get(step.editor) if step.editor is not None else None
         if editor is None:
+            # TYPE — текст-поле: before_value строка или None; набор чипов сюда
+            # не приходит, tuple канонизируется в None (канон значения v6).
+            before = step.before_value if isinstance(step.before_value, str) else None
             await _dispatch_type(
                 self._navigation.enter_text,
                 target,
                 value,
                 timeout_ms,
-                step.before_value,
+                before,
                 None,
                 None,
                 hint,
@@ -631,6 +913,7 @@ class Replayer:
             editor.history,
             self._editor_cursors.get(editor.id),
             hint,
+            forward=self._chain_forward,
         )
         if cursor is not None:
             self._editor_cursors[editor.id] = cursor
@@ -672,6 +955,12 @@ class Replayer:
         семантической цели того же шага помечается в диагножурнале строкой
         «возможна подмена сущности» (правка 2026-12-11): позиция вместо имени
         может вести к чужой сущности; отчёт (report_version 2) не меняется.
+        css-кандидат, чья цепочка проходит сквозь data-контекст (таблица/список),
+        после провала семантической цели того же шага НЕ исполняется (тикет
+        2026-12-18): шаг срывается RunAborted на месте дрейфа с причиной этого
+        класса — позиция строки данных не гарантирует ту же сущность, и
+        продолжение замера означало бы замер чужих данных. Для якорей вне
+        data-контекста (формы, навигация) действует прежняя маркировка.
         Исчерпание списка — срыв шага с перечнем проверенных
         кандидатов (AD-8, FR-22), к которому добавляется мгновенный хвост-аудит
         целей (follow-up V-2): счётчик совпадений и видимость каждого кандидата
@@ -722,6 +1011,23 @@ class Replayer:
         failure_states: list[str] = []
         semantic_missed = False
         for target in targets:
+            if (
+                semantic_missed
+                and target.kind is TargetKind.CSS
+                and chain_passes_data_context(target.value)
+            ):
+                # Тикет 2.24: позиционный кандидат строки/пункта данных — не та же
+                # сущность, что при записи; исполнять его значит замерять чужие
+                # данные. Шаг срывается здесь, на месте дрейфа, вместо тихого
+                # продолжения на чужом контексте (правка 2.23 лишь маркировала
+                # такую подмену в журнале).
+                reason = (
+                    f"шаг {number} ({step.type.value}): семантическая цель шага "
+                    "отсутствует; позиционный кандидат в data-контексте "
+                    "(таблица/список) отвергнут — возможна подмена сущности"
+                )
+                _resolve_debug_log(f"{reason}; проверены кандидаты: {', '.join(tried)}")
+                raise RunAborted(reason)
             try:
                 await perform(target, hint)
                 if semantic_missed and target.kind is TargetKind.CSS:
@@ -876,6 +1182,8 @@ async def _dispatch_type(
     editor_history: Sequence[ValueChange] | None,
     editor_cursor: int | None,
     hint: str | None,
+    *,
+    forward: bool = False,
 ) -> int | None:
     if editor_history is not None:
         return await call(
@@ -884,6 +1192,7 @@ async def _dispatch_type(
             timeout_ms,
             editor_history=editor_history,
             editor_cursor=editor_cursor,
+            forward=forward,
             hint=hint,
         )
     if before_value is None:
@@ -899,6 +1208,10 @@ def _text_aliases(steps: Sequence[Step]) -> dict[str, tuple[str, ...]]:
             continue
         before = step.before_value
         after = step.value
+        if not isinstance(before, str) or not isinstance(after, str):
+            # Текстовые псевдонимы строятся лишь из строковых значений: наборы
+            # чипов (tuple) текстом не являются и в словарь псевдонимов не идут.
+            continue
         if before and after and before != after:
             for current, other in ((before, after), (after, before)):
                 values = aliases.setdefault(current, [])
@@ -937,9 +1250,109 @@ def _with_text_aliases(
             else aliases.get(target.value, ())
         )
         for value in values:
+            if not isinstance(value, str):
+                # Набор чипов (tuple) — не текстовая цель: псевдонимы
+                # расширяют лишь текстовые цели (модель наборов 2.26).
+                continue
             if value and value != target.value:
                 expanded.append(Target(kind=TargetKind.TEXT, value=value))
     return tuple(expanded)
+
+
+#: Признак контрола стирания внутри редактируемой ячейки (2.26/AC5). Селектор —
+#: хук SUT того же рода, что уже закреплённый ``.cell_editable``: он проверен по
+#: всем девяти записанным крестикам сценария hitl-scenario-et-benchmark — каждый
+#: является потомком css-пути своей ячейки и несёт класс ``mdi-close-circle``
+#: (хвост структурного пути — ``… > button > i``). Держим короткий класс, а не
+#: полный набор записи: ``v-theme--light`` привязан к теме оформления и
+#: между записью и прогоном меняется.
+_CLEAR_CONTROL_SELECTOR = "i.mdi-close-circle"
+
+
+def _chip_set(value: str | tuple[str, ...] | None) -> frozenset[str]:
+    """Нормализация состояния ячейки к множеству чипов (2.26).
+
+    Кортеж — набор как есть; строка — одиночный чип (платформа отдаёт строку,
+    когда в ячейке не больше одного чипа); ``None`` (состояние не прочитано) и
+    пустая строка — пустое множество. Нормализация нужна, чтобы разность
+    множеств считалась единообразно независимо от формы, в которой ячейка
+    вернула состояние.
+    """
+
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        return frozenset([value]) if value else frozenset()
+    return frozenset(value)
+
+
+def _editor_clear_target(editor: Editor) -> Target | None:
+    """Цель стирания редактора: крестик очистки внутри его ячейки.
+
+    Пустое состояние исполняется стиранием (2.26/AC5). Вызывается только для
+    шага, записанного как выбор именованного значения: у шага, записанного
+    стиранием, крестики уже есть в его целях и точнее этого синтезированного.
+    Ячейка описана css-путём, и крестик ищется потомком этого пути — иначе
+    пустое состояние недостижимо и шаг срывается.
+    """
+
+    if not editor.targets or editor.targets[0].kind is not TargetKind.CSS:
+        return None
+    cell = editor.targets[0].value
+    return Target(TargetKind.CSS, f"{cell} {_CLEAR_CONTROL_SELECTOR}")
+
+
+def _chip_cross_target(editor: Editor, chip: str) -> Target | None:
+    """Точный css-крестик конкретного чипа мульти-ячейки (2.26).
+
+    Контейнер чипа опознаётся как единственный потомок ячейки, который сам
+    содержит крестик и текст чипа; крестик — его потомок. Descendant-путь
+    ячейки без привязки к чипу снимает первый чип, а не нужный. None — если
+    цель ячейки не css-путь и точный кандидат синтезировать нечем.
+    """
+
+    if not editor.targets or editor.targets[0].kind is not TargetKind.CSS:
+        return None
+    cell = editor.targets[0].value
+    quoted = chip.replace('"', '\\"')
+    return Target(
+        TargetKind.CSS,
+        f'{cell} *:has(> i.mdi-close-circle):has-text("{quoted}") > i.mdi-close-circle',
+    )
+
+
+def _chip_editor_ids(scenario: Scenario) -> set[str]:
+    """Идентификаторы мульти-ячеек сценария (модель наборов, 2.26).
+
+    Мульти-ячейка узнаётся по истории с состоянием-набором чипов. Второй
+    случай — история, записанная одними стираниями, с записанными крестиками
+    в шагах: цепочке нечем назвать такое состояние, кроме пустого (``before``
+    — склейка чипов, текст ячейки, а не опция), а стирание набора одним
+    кликом не выражается, поэтому и оно исполняется точечно.
+
+    Один крестик в шагах сигнала не даёт: он есть и у ячейки с одиночным
+    значением (выпадающий список мороженого), а там записанные действия
+    достаточны — опция задаёт значение целиком.
+    """
+
+    ids: set[str] = set()
+    clear_only: set[str] = set()
+    for editor in scenario.editors:
+        if any(
+            isinstance(state, tuple)
+            for change in editor.history
+            for state in (change.before, change.after)
+        ):
+            ids.add(editor.id)
+        elif editor.history and all(not change.after for change in editor.history):
+            clear_only.add(editor.id)
+    for step in scenario.steps:
+        if step.editor in clear_only and any(
+            target.kind is TargetKind.CSS and "mdi-close-circle" in target.value
+            for target in step.targets
+        ):
+            ids.add(step.editor)
+    return ids
 
 
 def _chain_hint(step: Step) -> str | None:

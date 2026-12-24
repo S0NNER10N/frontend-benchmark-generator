@@ -144,6 +144,11 @@ class FakeLocator:
             return None
         if "fbg-covered-editable-cell" in script:
             return self.description in self._page.editable_covers
+        if "fbg-scroll-if-covered" in script:
+            self._page.scroll_probes.append(
+                (self._action_label, timeout if timeout is not None else 0.0)
+            )
+            return self.description in self._page.scroll_covers
         if "fbg-face-text" in script:
             return self._page.face_texts.get(self._action_label)
         if "fbg-choice-value" in script:
@@ -273,6 +278,11 @@ class FakePortalPage:
         self.hidden_choices: dict[str, dict[str, object] | None] = {}
         self.choice_containers: set[str] = set()
         self.editable_covers: set[str] = set()
+        #: Описания целей, центр которых закрыт чужим элементом (липкая панель
+        #: портала, прогон #5): зонд fbg-scroll-if-covered отвечает True для
+        #: этих описаний; вызовы зонда копятся в scroll_probes (метка → timeout).
+        self.scroll_covers: set[str] = set()
+        self.scroll_probes: list[tuple[str, float]] = []
         self.choice_values: dict[str, str] = {}
         self.key_events: list[tuple[str, str]] = []
         self.mouse_events: list[tuple[str, float, float]] = []
@@ -291,6 +301,13 @@ class FakePortalPage:
         #: читаются аксессором session.current_path().
         self.location_path: str = "/index.html"
         self.location_search: str = ""
+        #: Снимок документа для зонда диагностики записи
+        #: (session.record_diagnostics): объект полей либо None — «страница
+        #: вернула не объект». По умолчанию снимка нет.
+        self.record_diagnostics_value: object = None
+        #: Текст отказа чтения зонда; не None — evaluate зонда падает этим
+        #: исключением (страница недоступна, контекст уничтожен переходом).
+        self.record_diagnostics_error: str | None = None
         #: Текущая прокрутка страницы для скриптов чтения scrollX/scrollY.
         self.scroll_position: tuple[float, float] = (0.0, 0.0)
         #: Описания целей, для которых действие заканчивается таймаутом Playwright.
@@ -431,6 +448,10 @@ class FakePortalPage:
             return self.location_path + self.location_search
         if "location.pathname" in script:
             return self.location_path
+        if "document.querySelectorAll('iframe')" in script:
+            if self.record_diagnostics_error is not None:
+                raise RuntimeError(self.record_diagnostics_error)
+            return self.record_diagnostics_value
         self.evaluations.append((script, arg))
         return None
 
@@ -507,6 +528,16 @@ class FakeGateway:
         self.field_values: dict[str, str] = {}
         self.choice_values: dict[str, str] = {}
         self.read_calls: list[tuple[str, int]] = []
+        #: Мульти-ячейки чипов (модель наборов, 2.26): маркер ячейки → текущий
+        #: набор чипов. read_value отдаёт набор списком; клик по крестику снимает
+        #: именованный в точном пути (или первый при общем) чип, клик по
+        #: text/label-опции добавляет чип в единственную смоделированную ячейку.
+        self.chip_cells: dict[str, list[str]] = {}
+        #: Чипы, которые JS-снятие (правка 2.26) не находит в DOM: смоделировать
+        #: расхождение разметки без живого портала.
+        self.chip_cross_missing: frozenset[str] = frozenset()
+        #: Вызовы JS-снятия чипа: (маркер ячейки, текст чипа) в порядке вызовов.
+        self.chip_cross_calls: list[tuple[str, str]] = []
 
     async def _pause(self, seconds: float) -> None:
         """Реальная пауза для управляемой атрибуции таймингов; 0 — мгновенно."""
@@ -537,10 +568,28 @@ class FakeGateway:
         marker = self._marker(target)
         if target.kind in {TargetKind.TEXT, TargetKind.LABEL}:
             self.choice_values[marker] = target.value
+            if len(self.chip_cells) == 1:
+                chips = next(iter(self.chip_cells.values()))
+                if target.value not in chips:
+                    chips.append(target.value)
+        elif target.kind is TargetKind.CSS and "mdi-close-circle" in target.value:
+            self._remove_chip(marker, target.value)
         elif self.choice_values.get(marker) in {"true", "false"}:
             self.choice_values[marker] = (
                 "false" if self.choice_values[marker] == "true" else "true"
             )
+
+    def _remove_chip(self, marker: str, css: str) -> None:
+        """Клик по крестику мульти-ячейки: снять чип, названный точным путём
+        (:has-text), а при общем пути — первый чип набора."""
+
+        for key, chips in self.chip_cells.items():
+            if marker == key or marker.startswith(key):
+                chip = chips[0] if chips else None
+                if ':has-text("' in css:
+                    chip = css.split(':has-text("', 1)[1].split('")', 1)[0]
+                if chip in chips:
+                    chips.remove(chip)
 
     async def double_click(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
@@ -559,6 +608,7 @@ class FakeGateway:
         before_value: str | None = None,
         editor_history: Sequence[ValueChange] | None = None,
         editor_cursor: int | None = None,
+        forward: bool = False,
         hint: str | None = None,
     ) -> int | None:
         key = f"{target.kind.value}:{target.value}"
@@ -570,28 +620,54 @@ class FakeGateway:
                 raise ActionFailed("история редактора пуста")
             start = (len(history) - 1 if editor_cursor is None else editor_cursor) % len(history)
             indices = [(start - offset) % len(history) for offset in range(len(history))]
-            index = next(
-                (i for i in indices if history[i].after == current),
-                next((i for i in indices if history[i].before == current), start),
-            )
+            undo = [i for i in indices if history[i].after == current]
+            redo = [i for i in indices if history[i].before == current]
+            preferred = redo if forward else undo
+            fallback = undo if forward else redo
+            index = next(iter(preferred), next(iter(fallback), start))
             change = history[index]
-            selected = change.before if change.after == current else change.after
+            raw_selected = change.before if change.after == current else change.after
             next_cursor = (index - 1) % len(history)
         else:
-            selected = before_value if current == value and before_value is not None else value
+            raw_selected = (
+                before_value if current == value and before_value is not None else value
+            )
+        # FakeGateway имитирует гейт текст-поля: набор чипов (tuple)
+        # канонизируется в склеенную строку (канон значения v6).
+        selected = (
+            raw_selected if isinstance(raw_selected, str) else " ".join(raw_selected)
+        )
         self.field_values[key] = selected
         await self._target_action("type", target, selected, timeout_ms, hint)
         return next_cursor
 
     async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
-    ) -> str | None:
+    ) -> str | list[str] | None:
         await self._pause(self.action_delay_s)
         marker = self._marker(target)
         self.read_calls.append((marker, timeout_ms))
         if self._target_absent(marker):
             raise TargetNotFound(f"цель {marker} не найдена за {timeout_ms} мс")
+        if marker in self.chip_cells:
+            return list(self.chip_cells[marker])
         return self.choice_values.get(marker)
+
+    async def click_chip_cross(self, cell: str, chip: str) -> bool:
+        """JS-снятие чипа (правка 2.26): чип снимается точным текстом из
+        смоделированной ячейки; вызовы копятся для пинов."""
+
+        await self._pause(self.action_delay_s)
+        marker = f"{TargetKind.CSS.value}:{cell}"
+        self.chip_cross_calls.append((marker, chip))
+        if chip in self.chip_cross_missing:
+            return False
+        for key, chips in self.chip_cells.items():
+            if marker == key or marker.startswith(key) or key.startswith(marker):
+                if chip in chips:
+                    chips.remove(chip)
+                    return True
+        return False
 
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None

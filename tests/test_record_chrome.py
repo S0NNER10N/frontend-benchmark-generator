@@ -369,11 +369,11 @@ _CHECKBOX_EDITOR_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
 <body>
-  <div id="cell" class="cell_editable" data-testid="color-cell">false</div>
+  <div id="cell" class="cell_editable" data-testid="color-cell">Зеленый</div>
   <div id="menu" hidden>
     <input id="red" type="checkbox" hidden>
     <label for="red"><span class="option-text">Красный</span></label>
-    <input id="green" type="checkbox" hidden>
+    <input id="green" type="checkbox" hidden checked>
     <label for="green"><span class="option-text">Зеленый</span></label>
   </div>
   <script>
@@ -381,10 +381,12 @@ _CHECKBOX_EDITOR_PAGE: Final[str] = """<!doctype html>
     const menu = document.getElementById('menu');
     const red = document.getElementById('red');
     const green = document.getElementById('green');
+    const names = { red: 'Красный', green: 'Зеленый' };
     cell.addEventListener('dblclick', () => { menu.hidden = !menu.hidden; });
     for (const input of [red, green]) {
       input.addEventListener('change', () => {
-        cell.textContent = String(input.checked);
+        (input === red ? green : red).checked = false;
+        cell.textContent = input.checked ? names[input.id] : '';
         menu.hidden = true;
       });
     }
@@ -1506,7 +1508,7 @@ async def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
                 build_scenario("/editing.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
     finally:
         await session.close()
 
@@ -1622,7 +1624,7 @@ async def test_chrome_before_after_value_and_text_alias_cycle(
                 )
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
     finally:
         await session.close()
 
@@ -1818,7 +1820,7 @@ async def test_chrome_choice_editor_records_once_and_cycles_on_replay(
                 build_scenario("/choice-editor.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
         assert [
             (change.before, change.after) for change in scenario.editors[0].history
         ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
@@ -1843,9 +1845,13 @@ async def test_chrome_choice_editor_records_once_and_cycles_on_replay(
         await session.close()
 
 
-async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
+async def test_chrome_checkbox_editor_records_option_identity_chain(
     record_site: tuple[str, Path],
 ) -> None:
+    """2.26/AC1: контрол-чекбокс в поповере — это опция списка, а не булев
+    переключатель ячейки. В историю попадает имя выбранного значения, повтор
+    ходит по цепочке имён и разрешает шаг по text-идентичности опции."""
+
     origin, _root = record_site
     session = await _open_record_session(f"{origin}/checkbox-editor.html")
     try:
@@ -1857,7 +1863,8 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         facts = await _drain_until(
             session,
             lambda collected: sum(
-                fact.get("type") == "click" and fact.get("choice_value") == "true"
+                fact.get("type") == "click"
+                and fact.get("choice_value") in {"Красный", "Зеленый"}
                 for fact in collected
             )
             >= 2,
@@ -1866,8 +1873,8 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         choices = [step for step in steps if step.type is StepType.CLICK]
         assert len(choices) == 2
         assert [(step.before_value, step.value) for step in choices] == [
-            ("false", "true"),
-            ("false", "true"),
+            ("Зеленый", "Красный"),
+            ("Красный", "Зеленый"),
         ]
         scenario = parse_scenario(
             serialize_scenario(
@@ -1876,15 +1883,17 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         )
         assert [
             (change.before, change.after) for change in scenario.editors[0].history
-        ] == [("false", "true"), ("false", "true")]
+        ] == [("Зеленый", "Красный"), ("Красный", "Зеленый")]
         replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
 
-        await replayer.run_iteration(scenario, reuse_current_start=True)
-        assert await page.locator("#red").is_checked() is False
-        assert await page.locator("#green").is_checked() is False
-        await replayer.run_iteration(scenario, reuse_current_start=True)
-        assert await page.locator("#red").is_checked() is True
+        await replayer.run_iteration(scenario, reuse_current_start=True, iteration=0)
+        assert await page.locator("#cell").text_content() == "Зеленый"
         assert await page.locator("#green").is_checked() is True
+        assert await page.locator("#red").is_checked() is False
+        await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+        assert await page.locator("#cell").text_content() == "Зеленый"
+        assert await page.locator("#green").is_checked() is True
+        assert await page.locator("#red").is_checked() is False
     finally:
         await session.close()
 
@@ -1960,7 +1969,7 @@ async def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
                 build_scenario("/native.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
         assert "secret message" not in serialize_scenario(scenario)
     finally:
         await session.close()

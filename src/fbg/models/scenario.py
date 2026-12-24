@@ -1,11 +1,18 @@
 """Версионированный контракт сценария: строгий parse/validate/serialize.
 
-Парсер принимает схемы v1–v6. Сериализация сохраняет версию загруженного
-сценария; новые записи собираются как v6. Версия 2 добавляет ``double_click``,
+Парсер принимает схемы v1–v8. Сериализация сохраняет версию загруженного
+сценария; новые записи собираются как v8. Версия 2 добавляет ``double_click``,
 ``dialog`` и пустое ``type.value`` для очистки поля, включая contenteditable.
 Версия 3 добавляет ``before_value``; v4 — словарь ``editors`` с историями;
 v5 добавляет выборы click. V6 заменяет плоские значения редактора парами
-``before``/``after`` и распространяет истории на нативный select.
+``before``/``after`` и распространяет истории на нативный select. V7 позволяет
+``before``/``after`` истории редактора быть набором чипов (массив строк) для
+мульти-ячеек с выбором нескольких значений: состояние ячейки — множество чипов,
+а не склейка их текста; v6-сценарии с одиночными строками читаются как прежде.
+V8 добавляет слой сохранений: ``saves`` — упорядоченные события сохранения
+(путь на кнопку, таймстамп, исход запроса), а записи истории получают ``saved``
+— индекс события сохранения, которым состояние оформлено. Сценарии v1–v7 читаются
+без изменений: без ``saves`` и без ``saved`` цепочка ходит по всей истории.
 После валидации сценарий иммутабелен.
 """
 
@@ -21,8 +28,8 @@ from typing import Final, cast
 
 from fbg.models.errors import ScenarioValidationError, step_error
 
-SCHEMA_VERSION: Final[int] = 6
-_SUPPORTED_SCHEMA_VERSIONS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6})
+SCHEMA_VERSION: Final[int] = 8
+_SUPPORTED_SCHEMA_VERSIONS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6, 7, 8})
 _V2_STEP_TYPES: Final[frozenset[str]] = frozenset({"double_click", "dialog"})
 
 #: Маркер маскированного значения (NFR-6): записывается вместо секрета при записи;
@@ -33,7 +40,10 @@ MASKED_VALUE: Final[str] = "__FBG_MASKED__"
 _ABSOLUTE_SCHEMES: Final[tuple[str, ...]] = ("http://", "https://")
 
 _ROOT_KEYS: Final[frozenset[str]] = frozenset(
-    {"schema_version", "start_path", "viewport", "steps", "editors", "duration_ms"},
+    {
+        "schema_version", "start_path", "viewport", "steps", "editors",
+        "duration_ms", "saves",
+    },
 )
 _REQUIRED_ROOT_KEYS: Final[frozenset[str]] = frozenset(
     {"schema_version", "start_path", "viewport", "steps"}
@@ -176,6 +186,28 @@ class Target:
     value: str
 
 
+#: Исходы запроса сохранения (слой сохранений v8): успех открывает gate
+#: истории, неуспех и неподтверждённый исход — закрывают.
+_SAVE_OUTCOMES: Final[frozenset[str]] = frozenset({"success", "failure", "unknown"})
+_SAVE_KEYS: Final[frozenset[str]] = frozenset({"step", "targets", "timestamp", "outcome"})
+
+
+@dataclass(frozen=True)
+class SaveEvent:
+    """Событие сохранения состояния таблицы (слой сохранений v8).
+
+    ``step`` — индекс шага-триггера сохранения в ``steps[]``; ``targets`` —
+    путь на кнопку сохранения; ``timestamp`` — метка «оформленности» истории;
+    ``outcome`` — исход запроса сохранения (``_SAVE_OUTCOMES``). Записи истории
+    со ``saved`` не больше этого индекса считаются оформленными этим событием.
+    """
+
+    step: int
+    targets: tuple[Target, ...]
+    timestamp: float
+    outcome: str
+
+
 @dataclass(frozen=True)
 class Coords:
     """Смещения прокрутки окна или элемента в пикселях (scroll, AD-6)."""
@@ -223,7 +255,9 @@ class Step:
     У type необязательное before_value хранит значение до редактирования (v3+),
     а editor ссылается на неизменяемую историю в Scenario.editors (v4+).
     У click в v5 editor и value описывают выбор из истории редактора; v6 добавляет
-    before_value у click/select_option и editor у select_option.
+    before_value у click/select_option и editor у select_option. v7: before_value
+    может быть набором чипов (tuple[str, ...]) для мульти-ячейки — состояние ячейки
+    как множества, а не склейка их текста.
     """
 
     id: str
@@ -234,14 +268,58 @@ class Step:
     key: str | None = None
     coords: Coords | WheelCoords | DragCoords | None = None
     duration_ms: float | None = None
-    before_value: str | None = None
+    before_value: str | tuple[str, ...] | None = None
     editor: str | None = None
 
 
 @dataclass(frozen=True)
 class ValueChange:
-    before: str
-    after: str
+    """Переход значения редактора.
+
+    ``before``/``after`` — либо одиночное значение (``str``, семантика v6),
+    либо набор чипов (``tuple[str, ...]``) для мульти-ячеек с выбором нескольких
+    значений (2.26, модель наборов): состояние ячейки — множество чипов, а не
+    склейка их текста. Пустой кортеж — пустое состояние ячейки.
+    ``saved`` (v8+) — индекс события сохранения из ``Scenario.saves``, которым
+    состояние оформлено; None — состояние не подтверждено сохранением.
+    """
+
+    before: str | tuple[str, ...]
+    after: str | tuple[str, ...]
+    saved: int | None = None
+
+
+def _state_key(value: str | tuple[str, ...] | None) -> frozenset[str] | None:
+    """Канонический ключ состояния для сопоставления: одиночная строка и набор
+    чипов приводятся к множеству непустых нормализованных значений, поэтому
+    «Синий» и («Синий»,) совпадают, а порядок чипов в наборе не важен. None —
+    состояние не задано (нет кандидата на сопоставление)."""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        items: tuple[str, ...] = (value,)
+    else:
+        items = value
+    members = {" ".join(item.split()) for item in items if item and item.strip()}
+    return frozenset(members)
+
+
+def _states_match(left: str | tuple[str, ...] | None, right: str | tuple[str, ...] | None) -> bool:
+    """Совпадение состояний цепочки по каноническому ключу (набор чипов или
+    одиночное значение). Пустое состояние (``""``/``()``/пустой набор) даёт
+    пустой ключ и совпадает только с пустым."""
+
+    return _state_key(left) == _state_key(right)
+
+
+def _serialize_state(value: str | tuple[str, ...]) -> str | list[str]:
+    """Состояние для JSON: одиночная строка — строка (канон v6), набор чипов —
+    массив строк (канон v7). Пустой набор — пустой массив."""
+
+    if isinstance(value, str):
+        return value
+    return list(value)
 
 
 @dataclass(frozen=True)
@@ -252,13 +330,23 @@ class Editor:
 
 
 def select_history_value(
-    history: Sequence[ValueChange], current: str | None, cursor: int | None
-) -> tuple[str, int]:
-    """Выбирает обратный переход, двигаясь от последней записи к первой.
+    history: Sequence[ValueChange],
+    current: str | tuple[str, ...] | None,
+    cursor: int | None,
+    *,
+    forward: bool = False,
+) -> tuple[str | tuple[str, ...], int]:
+    """Выбирает переход истории, двигаясь от последней записи к первой.
 
-    Если состояние уже соответствует ``before`` (например, прошлый replay отменил
-    запись), выполняется прямой переход, чтобы повтор не превращался в no-op.
-    Возвращает выбранное значение и курсор предыдущей записи по кругу.
+    Направление задаётся чётностью итерации прогона (2.26/AC4): чётная итерация
+    идёт вспять и откатывает значение к ``before``, нечётная — вперёд и ставит
+    ``after``. Приоритет ветвей, а не их наличие: если состояние не совпадает ни
+    с одной записью в выгодную сторону, берётся первая совпадающая в другую —
+    откатывать уже откатанное смысла нет, повтор не должен превращаться в no-op.
+    Сопоставление — по каноническому ключу состояния (_states_match): набор чипов
+    мульти-ячейки совпадает с записанным набором независимо от порядка, одиночное
+    значение — с записанным одиночным (модель наборов, 2.26). Возвращает выбранное
+    значение (строка или набор чипов) и курсор предыдущей записи по кругу.
     """
 
     if not history:
@@ -266,14 +354,20 @@ def select_history_value(
     start = (len(history) - 1 if cursor is None else cursor) % len(history)
     indices = [(start - offset) % len(history) for offset in range(len(history))]
     if current is not None:
-        for index in indices:
-            change = history[index]
-            if change.after == current:
-                return change.before, (index - 1) % len(history)
-        for index in indices:
-            change = history[index]
-            if change.before == current:
-                return change.after, (index - 1) % len(history)
+        undo = [
+            (index, history[index].before)
+            for index in indices
+            if _states_match(history[index].after, current)
+        ]
+        redo = [
+            (index, history[index].after)
+            for index in indices
+            if _states_match(history[index].before, current)
+        ]
+        for index, value in (redo if forward else undo):
+            return value, (index - 1) % len(history)
+        for index, value in (undo if forward else redo):
+            return value, (index - 1) % len(history)
     change = history[start]
     return change.before, (start - 1) % len(history)
 
@@ -288,6 +382,7 @@ class Scenario:
     duration_ms: float | None = None
     schema_version: int = SCHEMA_VERSION
     editors: tuple[Editor, ...] = ()
+    saves: tuple[SaveEvent, ...] = ()
 
 
 def is_absolute_url(value: str) -> bool:
@@ -329,10 +424,12 @@ def parse_scenario(data: str | bytes) -> Scenario:
     viewport = _parse_viewport(root["viewport"])
     steps = _parse_steps(root["steps"], schema_version)
     editors = _parse_editors(root.get("editors", {}), schema_version)
+    saves = _parse_saves(root.get("saves", []), schema_version, len(steps))
     known_editors = {editor.id for editor in editors}
     for index, step in enumerate(steps):
         if step.editor is not None and step.editor not in known_editors:
             raise step_error(index, f"неизвестный editor {step.editor!r}")
+    _check_saved_indexes(editors, saves, schema_version)
     duration_ms = (
         _optional_duration(root["duration_ms"], "duration_ms")
         if "duration_ms" in root
@@ -345,6 +442,7 @@ def parse_scenario(data: str | bytes) -> Scenario:
         duration_ms=duration_ms,
         schema_version=schema_version,
         editors=editors,
+        saves=saves,
     )
 
 
@@ -369,7 +467,15 @@ def serialize_scenario(scenario: Scenario) -> str:
                 **(
                     {
                         "history": [
-                            {"before": change.before, "after": change.after}
+                            {
+                                "before": _serialize_state(change.before),
+                                "after": _serialize_state(change.after),
+                                **(
+                                    {"saved": change.saved}
+                                    if scenario.schema_version >= 8 and change.saved is not None
+                                    else {}
+                                ),
+                            }
                             for change in editor.history
                         ]
                     }
@@ -379,6 +485,21 @@ def serialize_scenario(scenario: Scenario) -> str:
             }
             for editor in scenario.editors
         }
+    if scenario.saves:
+        if scenario.schema_version < 8:
+            raise ValueError("saves требует schema_version=8 или новее")
+        payload["saves"] = [
+            {
+                "step": save.step,
+                "targets": [
+                    {"kind": target.kind.value, "value": target.value}
+                    for target in save.targets
+                ],
+                "timestamp": save.timestamp,
+                "outcome": save.outcome,
+            }
+            for save in scenario.saves
+        ]
     if scenario.duration_ms is not None:
         payload["duration_ms"] = scenario.duration_ms
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -577,9 +698,19 @@ def _parse_step_id(index: int, raw: object, seen_ids: set[uuid.UUID]) -> str:
 def _parse_value(
     index: int, raw: object, step_type: StepType, schema_version: int
 ) -> str:
-    empty_edit_allowed = (
-        schema_version >= 2 and step_type in {StepType.TYPE, StepType.DIALOG}
-    )
+    # Пустота — член цепочки значений редактора (2.26/AC5): клик по крестику
+    # очистки обнуляет ячейку, и пустое состояние обязано переживать запись.
+    # Для click порог 5, а не 2 — ровно там, где на click допустим editor:
+    # схема связывает value и editor инвариантом (value is None) != (editor is
+    # None), так что пустое value достижимо только у клика, привязанного к
+    # редактору, и у не-редакторских кликов контракт не ослаблен.
+    if step_type is StepType.CLICK:
+        empty_edit_allowed = schema_version >= 5
+    else:
+        empty_edit_allowed = schema_version >= 2 and step_type in {
+            StepType.TYPE,
+            StepType.DIALOG,
+        }
     if not isinstance(raw, str) or (not raw and not empty_edit_allowed):
         raise step_error(index, "поле value должно быть непустой строкой")
     if step_type is StepType.NAVIGATE and not (
@@ -595,7 +726,7 @@ def _parse_value(
 
 def _parse_before_value(
     index: int, raw: object, step_type: StepType, schema_version: int
-) -> str:
+) -> str | tuple[str, ...]:
     allowed = step_type is StepType.TYPE or (
         schema_version >= 6 and step_type in {StepType.CLICK, StepType.SELECT_OPTION}
     )
@@ -605,9 +736,16 @@ def _parse_before_value(
             "before_value допускается для type в schema_version=3+ "
             "и для click/select_option в schema_version=6",
         )
-    if not isinstance(raw, str):
-        raise step_error(index, "поле before_value должно быть строкой")
-    return raw
+    if isinstance(raw, str):
+        return raw
+    # Модель наборов (2.26, v7): before_value мульти-ячейки — набор чипов
+    # (массив строк), состояние ячейки как множества. Одиночные строки v6 и
+    # ранние читаются как прежде.
+    if schema_version >= 7 and isinstance(raw, list) and all(
+        isinstance(item, str) for item in raw
+    ):
+        return tuple(cast(list[str], raw))
+    raise step_error(index, "поле before_value должно быть строкой")
 
 
 def _parse_editor(
@@ -649,7 +787,7 @@ def _parse_editors(raw: object, schema_version: int) -> tuple[Editor, ...]:
             )
         if schema_version >= 6:
             history = tuple(
-                _parse_value_change(editor_id, position, change)
+                _parse_value_change(editor_id, position, change, schema_version)
                 for position, change in enumerate(raw_history)
             )
         else:
@@ -670,22 +808,118 @@ def _parse_editors(raw: object, schema_version: int) -> tuple[Editor, ...]:
     return tuple(editors)
 
 
-def _parse_value_change(editor_id: str, position: int, raw: object) -> ValueChange:
+def _parse_state(editor_id: str, position: int, field: str, raw: object) -> str | tuple[str, ...]:
+    """Состояние перехода: одиночная строка (канон v6) либо массив строк — набор
+    чипов мульти-ячейки (канон v7). Пустой массив — пустое состояние."""
+
+    where = f"editors.{editor_id}.history[{position}].{field}"
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return tuple(cast(list[str], raw))
+    raise ScenarioValidationError(f"{where} должен быть строкой или массивом строк")
+
+
+def _parse_value_change(
+    editor_id: str, position: int, raw: object, schema_version: int
+) -> ValueChange:
     where = f"editors.{editor_id}.history[{position}]"
-    if not isinstance(raw, dict) or frozenset(raw) != {"before", "after"}:
-        raise ScenarioValidationError(f"{where} допускает ровно поля before и after")
+    allowed = {"before", "after", "saved"} if schema_version >= 8 else {"before", "after"}
+    if not isinstance(raw, dict) or frozenset(raw) - allowed:
+        raise ScenarioValidationError(
+            f"{where} допускает поля before, after"
+            + (", saved в schema_version=8+" if schema_version >= 8 else "")
+        )
     change = cast(dict[str, object], raw)
-    before = change["before"]
-    after = change["after"]
-    if not isinstance(before, str) or not isinstance(after, str):
-        raise ScenarioValidationError(f"{where}.before и .after должны быть строками")
-    return ValueChange(before=before, after=after)
+    before = _parse_state(editor_id, position, "before", change["before"])
+    after = _parse_state(editor_id, position, "after", change["after"])
+    saved = None
+    if schema_version >= 8 and "saved" in change:
+        saved_raw = change["saved"]
+        if type(saved_raw) is not int or saved_raw < 0:
+            raise ScenarioValidationError(
+                f"{where}.saved должен быть целым числом >= 0 или отсутствовать"
+            )
+        saved = saved_raw
+    return ValueChange(before=before, after=after, saved=saved)
+
+
+def _parse_saves(raw: object, schema_version: int, steps_count: int) -> tuple[SaveEvent, ...]:
+    """Слой сохранений v8: события сохранения в порядке записи."""
+
+    if schema_version < 8:
+        if raw:
+            raise ScenarioValidationError("saves требует schema_version=8")
+        return ()
+    if not isinstance(raw, list):
+        raise ScenarioValidationError("saves должен быть массивом событий сохранения")
+    saves: list[SaveEvent] = []
+    for position, item in enumerate(raw):
+        where = f"saves[{position}]"
+        if not isinstance(item, dict) or frozenset(item) != _SAVE_KEYS:
+            raise ScenarioValidationError(
+                f"{where} допускает ровно поля step, targets, timestamp, outcome"
+            )
+        save_raw = cast(dict[str, object], item)
+        step = save_raw["step"]
+        if type(step) is not int or not 0 <= step < steps_count:
+            raise ScenarioValidationError(
+                f"{where}.step должен быть целым индексом шага в диапазоне 0..{steps_count - 1}"
+            )
+        targets = _parse_targets(position, save_raw["targets"])
+        if not targets:
+            raise ScenarioValidationError(f"{where}.targets не должен быть пустым")
+        timestamp = save_raw["timestamp"]
+        if (
+            not isinstance(timestamp, (int, float))
+            or isinstance(timestamp, bool)
+            or not math.isfinite(timestamp)
+        ):
+            raise ScenarioValidationError(f"{where}.timestamp должен быть конечным числом")
+        outcome = save_raw["outcome"]
+        if not isinstance(outcome, str) or outcome not in _SAVE_OUTCOMES:
+            known = ", ".join(sorted(_SAVE_OUTCOMES))
+            raise ScenarioValidationError(
+                f"{where}.outcome должен быть одним из {known}, получено: {outcome!r}"
+            )
+        saves.append(
+            SaveEvent(
+                step=step,
+                targets=targets,
+                timestamp=float(timestamp),
+                outcome=outcome,
+            )
+        )
+    return tuple(saves)
+
+
+def _check_saved_indexes(
+    editors: tuple[Editor, ...], saves: tuple[SaveEvent, ...], schema_version: int
+) -> None:
+    """Индекс ``saved`` указывает на существующее событие сохранения."""
+
+    for editor in editors:
+        for position, change in enumerate(editor.history):
+            if change.saved is None:
+                continue
+            if schema_version < 8 or change.saved >= len(saves):
+                raise ScenarioValidationError(
+                    f"editors.{editor.id}.history[{position}].saved="
+                    f"{change.saved} не указывает на событие saves"
+                )
 
 
 def _legacy_values(history: tuple[ValueChange, ...]) -> list[str]:
     if len(history) == 1 and history[0].before == history[0].after:
-        return [history[0].after]
-    return [history[0].before, *(change.after for change in history)]
+        after = history[0].after
+        return [after if isinstance(after, str) else " ".join(after)]
+    first = history[0].before
+    head = first if isinstance(first, str) else " ".join(first)
+    tail = [
+        change.after if isinstance(change.after, str) else " ".join(change.after)
+        for change in history
+    ]
+    return [head, *tail]
 
 
 def _parse_key(index: int, raw: object) -> str:
@@ -828,7 +1062,7 @@ def _step_payload(step: Step, schema_version: int) -> dict[str, object]:
         )
         if schema_version < 3 or not allowed:
             raise ValueError(f"before_value не применим к этому шагу (шаг id={step.id})")
-        payload["before_value"] = step.before_value
+        payload["before_value"] = _serialize_state(step.before_value)
     if step.editor is not None:
         type_allowed = step.type is StepType.TYPE and schema_version >= 4
         click_allowed = step.type is StepType.CLICK and schema_version >= 5

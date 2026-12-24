@@ -157,6 +157,24 @@ def _drag_fact(**overrides: object) -> dict[str, object]:
     )
 
 
+def _editor_state_fact(**overrides: object) -> dict[str, object]:
+    """Финальный срез набора чипов мульти-ячейки после мутации (2.26): страница
+    донесла набор чипов ячейки (editor_values — список строк) по её css-пути
+    (editor_css_path) после мутации DOM. Сборщик кладёт последний срез как
+    конечное after истории редактора (editor_final_states); шаг не создаёт."""
+
+    return _fact(
+        {
+            "type": "editor_state",
+            "epoch": 1,
+            "editor_css_path": None,
+            "editor_values": [],
+            "t": None,
+        },
+        **overrides,
+    )
+
+
 def _spa_fact() -> dict[str, object]:
     """SPA-маркер транспорта: без эпохи, границей документов не считается."""
 

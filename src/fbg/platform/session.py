@@ -54,6 +54,7 @@ from fbg.platform.injection import (
     DEFAULT_CSS_PATH_MAX_DEPTH,
     ActionInjection,
     InjectionMode,
+    record_diagnostics_script,
 )
 from fbg.platform.readiness import (
     PAGE_READY_TIMEOUT_MS,
@@ -86,6 +87,27 @@ _NO_RETRY_RESULT: Final[object] = object()
 _DATA_CONTEXT_TAGS: Final[frozenset[str]] = frozenset(
     {"table", "thead", "tbody", "tfoot", "tr", "td", "th", "ul", "ol", "li"}
 )
+
+
+def chain_passes_data_context(chain: str) -> bool:
+    """Цепочка css-кандидата проходит сквозь data-контекст (тикет 2.24).
+
+    Единая точка чтения ``_DATA_CONTEXT_TAGS`` для слоёв выше platform: core
+    спрашивает здесь, не дублируя список тегов. Цепочка — value кандидата
+    вида ``body > div > table > tbody > tr:nth-child(6) > td:nth-child(1) >
+    a``; тегами звена считается часть до ``:`` (селектор псевдокласса отбрасывается).
+    Не-цепочка (классовый css без ``" > "``) — ``False``: позиционным кандидатом
+    она не является, вопрос о data-контексте к ней не относится.
+
+    Формат звеньев не валидируется (в отличие от ``_parse_anchor_chain``):
+    отказ решения по неканоничной цепочке не должен скрывать data-контекст,
+    найденный в явном звене.
+    """
+
+    if " > " not in chain:
+        return False
+    tags = {part.split(":", 1)[0].strip().lower() for part in chain.split(" > ")}
+    return bool(tags & _DATA_CONTEXT_TAGS)
 
 
 def _resolve_debug_log(message: str) -> None:
@@ -459,15 +481,32 @@ class NavigationGateway(Protocol):
         before_value: str | None = None,
         editor_history: Sequence[ValueChange] | None = None,
         editor_cursor: int | None = None,
+        forward: bool = False,
         hint: str | None = None,
     ) -> int | None:
-        """Ввод value/before_value или обратного перехода истории редактора."""
+        """Ввод value/before_value или перехода истории редактора.
+
+        forward — направление цепочки истории для шага type (чётность итерации
+        прогона, 2.26/AC4): True — вперёд (ставит after записи), False — вспять
+        (откатывает к before). Без editor_history направление не применяется.
+        """
         ...
 
     async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
-    ) -> str | None:
-        """Текущее значение редактора через уже разрешённую цель."""
+    ) -> str | list[str] | None:
+        """Текущее значение редактора через уже разрешённую цель.
+
+        Мульти-ячейка с выбором нескольких значений (2.26) отдаёт набор чипов
+        (список строк); одиночная — строку; состояние не прочитано — None.
+        """
+        ...
+
+    async def click_chip_cross(self, cell: str, chip: str) -> bool:
+        """JS-снятие чипа мульти-ячейки (2.26): чип ищется точным текстом внутри
+        ячейки по css-пути ``cell``, крестик очистки — любой вложенности внутри
+        чипа; разметка чипа не предполагается. True — клик отправлен; False —
+        чип или его крестик в DOM не найдены."""
         ...
 
     async def select_option(
@@ -658,6 +697,7 @@ class BrowserSession:
                 cdp.on("Page.javascriptDialogClosed", self._on_record_dialog_closed)
                 self._record_cdp = cdp
                 page.on("download", self._on_record_download)
+                page.on("response", self._on_record_response)
                 page.context.on("page", self._on_record_page)
         try:
             await page.goto(
@@ -761,6 +801,7 @@ class BrowserSession:
         before_value: str | None = None,
         editor_history: Sequence[ValueChange] | None = None,
         editor_cursor: int | None = None,
+        forward: bool = False,
         hint: str | None = None,
     ) -> int | None:
         """Ввод значения с сохранением позиции обратной истории редактора."""
@@ -782,10 +823,18 @@ class BrowserSession:
                     timeout=action_timeout,
                 )
                 if editor_history is not None:
-                    selected, next_cursor = select_history_value(
+                    history_selected, next_cursor = select_history_value(
                         editor_history,
                         current if isinstance(current, str) else None,
                         editor_cursor,
+                        forward=forward,
+                    )
+                    # enter_text — текст-поле: цепочка возвращает строку; набор
+                    # чипов (tuple) канонизируется в склеенную строку (канон v6).
+                    selected = (
+                        history_selected
+                        if isinstance(history_selected, str)
+                        else " ".join(history_selected)
                     )
                 elif current == value and before_value is not None:
                     selected = before_value
@@ -797,8 +846,9 @@ class BrowserSession:
 
     async def read_value(
         self, target: Target, timeout_ms: int, *, hint: str | None = None
-    ) -> str | None:
-        """Читает значение resolved-контрола или подпись выбранной radio-группы."""
+    ) -> str | list[str] | None:
+        """Читает значение resolved-контрола, подпись radio-группы или набор
+        чипов мульти-ячейки (2.26)."""
 
         result = await self._element_action(
             target,
@@ -808,7 +858,28 @@ class BrowserSession:
             ),
             hint=hint,
         )
-        return result if isinstance(result, str) else None
+        if isinstance(result, str):
+            return result
+        # Модель наборов (2.26): мульти-ячейка отдаёт набор чипов (список строк).
+        if isinstance(result, list) and all(isinstance(item, str) for item in result):
+            return result
+        return None
+
+    async def click_chip_cross(self, cell: str, chip: str) -> bool:
+        """JS-снятие чипа мульти-ячейки (2.26): чип точным текстом, крестик
+        любой вложенности внутри чипа; разметка чипа не предполагается."""
+
+        page = self._require_run_state()
+        try:
+            result = await page.evaluate(_CHIP_CROSS_JS, [cell, chip])
+            self._raise_dialog_error()
+        except ActionFailed:
+            raise
+        except Exception as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
+            raise ActionFailed(f"JS-снятие чипа {chip!r} не удалось: {exc}") from exc
+        return bool(result)
 
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
@@ -1109,6 +1180,61 @@ class BrowserSession:
             )
         return path
 
+    async def record_diagnostics(self) -> str:
+        """Однострочная сводка о записываемом документе для журнала записи.
+
+        Потребитель — cli: строка пишется, когда сегмент закрылся без единого
+        факта, и обязана ответить, почему поток не дошёл до Python, без
+        повторного живого прогона. Снимок читается одним evaluate
+        (platform.injection.record_diagnostics_script — владелец имён биндинга
+        доставки и флага установившегося скрипта, AD-4): адрес и готовность
+        документа, наличие биндинга, признак установившегося record-скрипта,
+        наблюдение верхнего фрейма, число iframe и объём отрисованного тела.
+
+        Отказ чтения — SessionError, как у соседних аксессоров: права рвать
+        сессию записи у аксессора нет, best-effort глушит его потребитель (cli).
+        """
+
+        page = self._require_run_state()
+        try:
+            raw = await page.evaluate(record_diagnostics_script())
+        except Exception as exc:
+            raise SessionError(
+                f"диагностика записываемого документа не прочитана: {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise SessionError(
+                "диагностика записываемого документа вернула не объект, "
+                f"получено: {type(raw).__name__}"
+            )
+
+        def _value(key: str) -> str:
+            """Одно поле снимка человеческим языком: булево — да/нет, число —
+            числом, непустая строка — как есть. Отсутствие поля не должно ронять
+            строку журнала: частичный снимок всё ещё диагностика."""
+
+            found: object = raw.get(key)
+            if isinstance(found, bool):
+                return "да" if found else "нет"
+            if isinstance(found, (int, float)):
+                return str(found)
+            if isinstance(found, str) and found:
+                return found
+            return "нет данных"
+
+        return "; ".join(
+            (
+                f"адрес {_value('href')}",
+                f"готовность {_value('ready')}",
+                f"заголовок {_value('title')}",
+                f"биндинг доставки {_value('binding')}",
+                f"record-скрипт установлен {_value('installed')}",
+                f"верхний фрейм {_value('top')}",
+                f"iframe {_value('iframes')}",
+                f"символов в теле {_value('body_chars')}",
+            )
+        )
+
     async def close(self) -> None:
         """Закрывает браузер; идемпотентно. Операции прогона после close отклоняются."""
 
@@ -1212,6 +1338,38 @@ class BrowserSession:
         """
 
         self._record_facts.append({"type": "download"})
+
+    def _on_record_response(self, *payload: object) -> None:
+        """Слушатель сетевых ответов при записи (page.on('response'), v8).
+
+        Слой сохранений: для каждого xhr/fetch-ответа в поток записи идёт
+        факт {type: 'save_response', status, t}; collector сопоставляет его с
+        кликом-триггером сохранения (реестр триггеров в collector) и выводит
+        исход запроса: 2xx/3xx — успех, иначе неуспех. Ответы ресурсов
+        (document, image, …) к сохранению не относятся и факт не дают.
+        Payload (объект Response) читается только через getattr: слушатель
+        вызывается из транспорта, падение колбэка не должно рвать запись.
+        """
+
+        if self._injection_mode is not InjectionMode.RECORD:
+            return
+        response = payload[-1] if payload else None
+        if response is None:
+            return
+        request = getattr(response, "request", None)
+        resource_type = getattr(request, "resource_type", None)
+        if resource_type not in {"xhr", "fetch"}:
+            return
+        status = getattr(response, "status", None)
+        if not isinstance(status, int):
+            return
+        self._record_facts.append(
+            {
+                "type": "save_response",
+                "status": status,
+                "t": round(time.time() * 1000),
+            }
+        )
 
     async def _on_record_page(self, *payload: object) -> None:
         """Слушатель новых страниц контекста при записи (context.on('page'),
@@ -1419,6 +1577,13 @@ class BrowserSession:
             and target.kind in {TargetKind.TEXT, TargetKind.LABEL}
             else None
         )
+        if scoped_choice is None and choice_option and target.kind is TargetKind.TEXT:
+            scoped_choice = await _overlay_visible_match(candidate)
+            if scoped_choice is not None:
+                _resolve_debug_log(
+                    f"цель text={target.value!r}: видимый клон вне main "
+                    "(слой popup-меню) → choice в нём"
+                )
         face = (
             scoped_choice
             if scoped_choice is not None
@@ -1431,6 +1596,10 @@ class BrowserSession:
             )
         )
         face = await _visible_choice_control(page, face, anchor)
+        if await _scroll_if_covered(face):
+            _resolve_debug_log(
+                "центр цели закрыт чужим элементом → прокрутка в середину вьюпорта"
+            )
         if editable_cell:
             face = await _covered_editable_cell(face)
         if target.kind is TargetKind.LABEL and await _label_owner_is_container(face):
@@ -1782,6 +1951,56 @@ async def _covered_editable_cell(face: ElementFace) -> ElementFace:
     return cell
 
 
+_SCROLL_IF_COVERED_JS: Final[str] = """(element) => {
+    // fbg-scroll-if-covered
+    const rect = element.getBoundingClientRect();
+    if (!rect.width && !rect.height) return false;
+    const cover = document.elementFromPoint(
+        rect.left + rect.width / 2, rect.top + rect.height / 2
+    );
+    if (!cover || cover === element) return false;
+    if (element.contains(cover) || cover.contains(element)) return false;
+    // Прокручиваем только sticky/fixed-покрытия (липкая панель портала,
+    // прогон #5): цель формально в вьюпорте, автопрокрутка Playwright молчит,
+    // а hit-target проверки hover/click падают на чужом cover. Чужие покрытия
+    // вне sticky-слоёв прежний путь оставляют (прогон #7: лишние скроллы
+    // вверх/вниз при правке текстовой ячейки).
+    let sticky = false;
+    for (let n = cover; n && n !== document.body; n = n.parentElement) {
+        const position = getComputedStyle(n).position;
+        if (position === 'fixed' || position === 'sticky') {
+            sticky = true;
+            break;
+        }
+    }
+    if (!sticky) return false;
+    element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    return true;
+}"""
+
+
+async def _scroll_if_covered(face: ElementFace) -> bool:
+    """Прокручивает цель в середину вьюпорта, если её центр закрыт чужим
+    sticky/fixed-элементом (липкая панель/шапка портала, прогон #5, тикет 2.26).
+
+    Чужие покрытия вне sticky-слоёв прокрутку не вызывают (прогон #7: лишние
+    скроллы вверх/вниз при правке текстовой ячейки). Грань без evaluate и
+    отказ механики — False: операция идёт прежним путём, реальную непоправимость
+    закрытия вскроет сам перебор кандидатов.
+    """
+
+    evaluate = getattr(face, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        raw: object = await evaluate(
+            _SCROLL_IF_COVERED_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS
+        )
+    except Exception:
+        return False
+    return raw is True
+
+
 _FACE_TEXT_JS: Final[str] = """(element) => {
     // fbg-face-text
     const raw = element.innerText || element.textContent || '';
@@ -1828,6 +2047,34 @@ async def _face_text_conflicts(
     )
 
 
+_CHIP_CROSS_JS: Final[str] = """([cellSelector, chipText]) => {
+    // fbg-chip-cross
+    const clean = value => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim();
+    const cell = document.querySelector(cellSelector);
+    if (!cell) return false;
+    const wanted = clean(chipText);
+    // Признак чипа тот же, что у чтения набора (_CHOICE_VALUE_JS): контейнер —
+    // closest по classes чипа/тега/selected-item от крестика очистки; крестик
+    // внутри контейнера ищется на любой вложенности (chip.querySelector),
+    // а не предполагается прямым потомком (правка 2.26: прямое предположение
+    // о разметке не совпало с порталом).
+    const crosses = Array.from(cell.querySelectorAll('i.mdi-close-circle'));
+    for (const cross of crosses) {
+        const chip = cross.closest('.selected-item, [class*="tag"], [class*="chip"]') ||
+            cross.parentElement;
+        if (!chip || !cell.contains(chip)) continue;
+        const raw = clean(chip.innerText || chip.textContent || '');
+        if (raw !== wanted) continue;
+        const target = chip.querySelector('i.mdi-close-circle') || cross;
+        target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        target.click();
+        return true;
+    }
+    return false;
+}"""
+
+
 _CHOICE_VALUE_JS: Final[str] = """(element) => {
     // fbg-choice-value
     const clean = value => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim();
@@ -1846,6 +2093,28 @@ _CHOICE_VALUE_JS: Final[str] = """(element) => {
         if (selected) return labelText(selected);
         const checkboxes = Array.from(element.querySelectorAll('input[type="checkbox"]'));
         if (checkboxes.length === 1) return String(checkboxes[0].checked);
+        // Модель наборов (2.26): мульти-ячейка держит набор чипов, каждый со
+        // своим крестиком очистки. Её текстовое состояние — склейка чипов
+        // (innerText), и такая склейка не совпадает ни с одним before/after
+        // истории. Чипы читаются по крестику очистки (тот же признак, что у
+        // регистратора); меньше двух чипов набор не отдаём — одиночная ячейка
+        // описывается склейкой, как прежде.
+        const crosses = Array.from(element.querySelectorAll('i.mdi-close-circle'));
+        if (crosses.length >= 2) {
+            const texts = [];
+            const seen = new Set();
+            for (const cross of crosses) {
+                const chip = cross.closest('.selected-item, [class*="tag"], [class*="chip"]') ||
+                    cross.parentElement;
+                if (!chip) continue;
+                const raw = clean(chip.innerText || chip.textContent || '');
+                if (!raw || seen.has(raw)) continue;
+                seen.add(raw);
+                texts.push(raw);
+                if (texts.length >= 8) break;
+            }
+            if (texts.length >= 2) return texts;
+        }
         return clean(element.innerText || element.textContent);
     }
     const label = element.closest ? element.closest('label') : null;
@@ -2076,8 +2345,25 @@ async def _select_structural_clone(
 async def _choice_in_recorded_popup(
     face: ElementFace, anchor: tuple[_ChainSegment, ...]
 ) -> ElementFace | None:
-    """Выбирает текстовый вариант только внутри записанного popup-контейнера."""
+    """Выбирает текстовый вариант только внутри записанного popup-контейнера.
 
+    Контейнер сопоставляется с внешним концом родословной клона, а не со
+    сдвигом от внутреннего: записанная цель и живой клон могут лежать на
+    разной глубине под одной и той же опцией (запись берёт `label`,
+    `get_by_text` — вложенный в него `span.option-text`), и сдвиг от
+    внутреннего конца тогда съезжает на звено и не находит ничего.
+    Внешний конец обеих цепей общий — он и сразу под `body`, — поэтому
+    сопоставление по нему не зависит от глубины.
+
+    Якорь сквозь `main` — табличный/страничный, а не popup-контейнер (оверлеи
+    меню портала телепортируются под корень документа): дизамбигуация по нему
+    выбирала клоны таблицы вместо опций popup (прогон #7: hint клика по опции
+    наследовал якорь ячейки — «записанный popup» садился в чип чужой строки).
+    Такой якорь уступает место приоритету клона вне `main`.
+    """
+
+    if any(tag == "main" for tag, _ in anchor):
+        return None
     segments = anchor[:-1] if anchor[-1][0] in {"body", "html"} else anchor
     offset = 2 if len(segments) > 1 and segments[1][0] == "label" else 1
     if len(segments) <= offset:
@@ -2093,10 +2379,12 @@ async def _choice_in_recorded_popup(
     matches: list[int] = []
     for index in visible:
         chain = await _read_element_chain(face.nth(index))
-        if chain is None or len(chain) < len(segments):
+        if chain is None or len(chain) < len(container):
             continue
         matched = True
-        for anchor_segment, chain_raw in zip(container, chain[offset:], strict=False):
+        for anchor_segment, chain_raw in zip(
+            container, chain[len(chain) - len(container):], strict=False
+        ):
             chain_segment = _parse_chain_segment(chain_raw)
             if chain_segment is None:
                 matched = False
@@ -2116,6 +2404,42 @@ async def _choice_in_recorded_popup(
         return None
     _resolve_debug_log(f"choice в записанном popup → nth({matches[0]})")
     return face.nth(matches[0])
+
+
+async def _overlay_visible_match(face: ElementFace) -> ElementFace | None:
+    """Среди видимых совпадений choice-текста выбирает первый клон, чья
+    родословная не проходит через main, иначе None.
+
+    Прогон #6 (тикет 2.26): чипы чужих ячеек таблицы стоят в DOM раньше
+    popup-оверлея, поэтому разрешение text-кандидата «первое видимое» попадало
+    в чужой чип даже при открытом списке целевой ячейки — клик тихо исполнялся
+    над другой строкой, а состояние ячейки не менялось. Операции popup-слоя —
+    именно клоны вне main; когда их нет, остаётся прежний путь семантического
+    разрешения. Отказ механики чтения родословной — None (прежний путь).
+    """
+
+    try:
+        total = await face.count()
+    except Exception:
+        return None
+    for index in range(total):
+        nth = face.nth(index)
+        try:
+            if not await nth.is_visible():
+                continue
+            chain = await _read_element_chain(nth)
+        except Exception:
+            continue
+        if not chain:
+            continue
+        tags = {
+            segment[0]
+            for segment in (_parse_chain_segment(raw) for raw in chain)
+            if segment is not None
+        }
+        if "main" not in tags:
+            return nth
+    return None
 
 
 async def _resolve_single_visible(

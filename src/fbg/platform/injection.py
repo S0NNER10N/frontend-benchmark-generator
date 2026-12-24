@@ -52,6 +52,12 @@ SPA_BINDING_NAME: Final[str] = "__fbgSpaTransition"
 #: событий (JSON-строки) приёмнику, которого регистрирует сессия (AD-4).
 RECORD_BINDING_NAME: Final[str] = "__fbgRecordEvents"
 
+#: Имя window-флага установившегося record-скрипта: повторный запуск скрипта
+#: в том же окне ничего не ставит (AD-4). Имя подставляется в источник маркером
+#: и читается диагностикой пустого сегмента записи — одна точка имени для
+#: скрипта и зонда, чтобы зонд не расходился с реально стоящим в странице кодом.
+RECORD_INSTALLED_FLAG: Final[str] = "__fbgRecordInstalled"
+
 #: Предел глубины структурного css-пути записи: звеньев от body к элементу,
 #: не считая body. Дефолт follow-up D-2(v); ключ TOML css_path_max_depth
 #: (cli/config — единственная точка валидации, AD-10), источник значения —
@@ -120,9 +126,9 @@ _RECORD_SOURCE: Final[str] = """(() => {
      извне окна, — игнорируется молча; мышиные имитации переносов событий DnD
      не порождают). Смещения scroll — scrollLeft/Top элемента или scrollX/Y окна;
      координаты drag — client + scroll; значения округляются до целых. */
-  if (window.__fbgRecordInstalled) return;
+  if (window.__FBG_INSTALLED_FLAG__) return;
   if (window !== window.top) return;
-  window.__fbgRecordInstalled = true;
+  window.__FBG_INSTALLED_FLAG__ = true;
   let epoch = 1;
   try {
     epoch = (parseInt(sessionStorage.getItem('__fbgDocEpoch') || '0', 10) || 0) + 1;
@@ -370,10 +376,45 @@ _RECORD_SOURCE: Final[str] = """(() => {
     if (control instanceof HTMLInputElement) return control.type;
     return control.hasAttribute('aria-checked') ? 'checkbox' : 'option';
   };
+  // Опция выпадающего списка и инлайновый чекбокс ячейки несут один и тот же
+  // контрол — input[type=checkbox], choiceKind их не различает. Различие
+  // позиционное: опция рисуется в поповере вне редактируемой ячейки и
+  // подписана собственным текстом, инлайновый чекбокс — внутри ячейки и без
+  // текста. Булево состояние опции описывает лишь её собственный признак
+  // выбранности и теряет историю значений колонки («» → «Зелёный» → «Красный»
+  // схлопывается в false/true), поэтому опция отдаёт своё имя, а «до» остаётся
+  // неизвестным — сборщик берёт его из последнего значения редактора.
+  const choiceOptionName = (element) => {
+    if (element.closest && element.closest('.cell_editable')) return null;
+    const control = choiceControlOf(element);
+    let raw = element === control ? '' : (element.textContent || '');
+    if (!raw.trim()) raw = boundLabel(element) || '';
+    const clean = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
+    return clean.length > 0 ? clean : null;
+  };
+  // Стирание — член цепочки значений (2.26/AC5): клик по крестику очистки внутри
+  // редактируемой ячейки обнуляет редактор, и повтор обязан уметь вернуть
+  // пустое состояние. choiceValue его не несёт — контролом выбора крестик не
+  // является, поэтому признак отдаётся отдельным полем факта. У крестиков
+  // портала aria-label пуста, опираться на подпись нельзя: сверяем класс
+  // кликнутого узла и его кнопки. Вне ячейки стиранием не считается — там
+  // вьюэтовский clearable чужого поля.
+  const editorClearTarget = (element) => {
+    const cell = element.closest ? element.closest('.cell_editable') : null;
+    if (!cell) return null;
+    const control = element.closest('button, [role="button"]') || element;
+    const hints = [
+      element.className || '',
+      control.className || '',
+      control.getAttribute('aria-label') || '',
+    ].join(' ');
+    return /close-circle|clear|сброс|очист/i.test(hints) ? cell : null;
+  };
   const choiceBefore = (element) => {
     const control = choiceControlOf(element);
     if (!control) return null;
     if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      if (choiceOptionName(element) !== null) return null;
       return String(control.checked);
     }
     if (control instanceof HTMLInputElement && control.type === 'radio') {
@@ -391,6 +432,8 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const control = choiceControlOf(element);
     if (!control) return null;
     if (choiceKind(element) === 'checkbox') {
+      const option = choiceOptionName(element);
+      if (option !== null) return option;
       const before = choiceBefore(element);
       return before === null ? null : String(before !== 'true');
     }
@@ -410,6 +453,37 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const before = choiceBefore(element);
     if (before !== null) return before;
     return String(cell.innerText || cell.textContent || '').replace(/\\s+/g, ' ').trim();
+  };
+  // Модель наборов (2.26): мульти-ячейка с выбором нескольких значений держит
+  // чипы, каждый со своим крестиком очистки. Её текстовое состояние — склейка
+  // чипов (innerText), и такая склейка не совпадает ни с одним before/after
+  // истории, записанной поштучно. Чипы читаются по крестику очистки: каждый
+  // i.mdi-close-circle — descendant своего чипа, текст чипа — ближайший
+  // предок-контейнер крестика. Меньше двух чипов — набор не отдаём (одиночная
+  // ячейка описывается editorValueOf как прежде).
+  const chipTextsOf = (cell) => {
+    if (!cell || typeof cell.querySelectorAll !== 'function') return null;
+    const crosses = Array.from(cell.querySelectorAll('i.mdi-close-circle'));
+    if (crosses.length < 2) return null;
+    const texts = [];
+    const seen = new Set();
+    for (const cross of crosses) {
+      const chip = cross.closest('.selected-item, [class*="tag"], [class*="chip"]') || cross.parentElement;
+      if (!chip) continue;
+      const raw = String(chip.innerText || chip.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!raw || seen.has(raw)) continue;
+      seen.add(raw);
+      texts.push(raw);
+      if (texts.length >= 8) break;
+    }
+    return texts.length >= 2 ? texts : null;
+  };
+  // Набор чипов ячейки для факта записи: массив строк для мульти-ячейки, иначе
+  // null (сборщик берёт editor_value). Снимок снимается до мутации кликом.
+  const editorValuesOf = (element) => {
+    const cell = element.closest ? element.closest('.cell_editable') : null;
+    if (!cell) return null;
+    return chipTextsOf(cell);
   };
   const describe = (element) => {
     const field = isEditingField(element);
@@ -474,8 +548,13 @@ _RECORD_SOURCE: Final[str] = """(() => {
       choice_list: Boolean(element.closest(
         '[role="combobox"], [aria-haspopup="listbox"], [aria-expanded], .dropdown-icon'
       )),
+      editor_clear: Boolean(editorClearTarget(element)),
       editor_css_path: editorPathOf(element),
       editor_value: editorValueOf(element),
+      // Модель наборов (2.26): набор чипов мульти-ячейки до мутации кликом —
+      // «до» состояния ячейки как множества, а не склейки. null у одиночных
+      // ячеек (сборщик берёт editor_value).
+      editor_values: editorValuesOf(element),
       test_id: described.test_id,
       label: described.label,
       text: described.text,
@@ -503,6 +582,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
       epoch: epoch,
       editor_css_path: editorPathOf(element),
       editor_value: editorValueOf(element),
+      editor_values: editorValuesOf(element),
       test_id: described.test_id,
       label: described.label,
       text: described.text,
@@ -730,6 +810,90 @@ _RECORD_SOURCE: Final[str] = """(() => {
       flush(false);
     }, true);
   });
+  // Модель наборов (2.26): наблюдатель ячеек. Факт клика снимает набор чипов
+  // ДО мутации (capture-фаза), поэтому конечное состояние мульти-ячейки (после
+  // последнего клика) иначе не фиксируется: история получила бы after=кликнутой
+  // опцией, а не полным набором, и реплей не смог бы сопоставить состояние.
+  // MutationObserver читает набор ПОСЛЕ мутации DOM и отдаёт факт
+  // editor_state; дедупликация — по изменению набора (ячейка, у которой чипы
+  // не изменились, факта не даёт). Наблюдатель заводится после готовности
+  // документа: на document_start documentElement может ещё не существовать.
+  // Снимок делает только мульти-ячейку (chipTextsOf отдаёт набор при ≥ двух
+  // крестиках); одиночные ячейки состояние не меняют — их ведёт editor_value.
+  const lastChipSetSignatures = new Map();
+  let chipScanScheduled = false;
+  let chipObserverArmed = false;
+  const scanChipCells = () => {
+    chipScanScheduled = false;
+    const cells = document.querySelectorAll('.cell_editable');
+    for (const cell of cells) {
+      const texts = chipTextsOf(cell);
+      const signature = texts === null ? '' : JSON.stringify(texts);
+      if (lastChipSetSignatures.get(cell) === signature) continue;
+      lastChipSetSignatures.set(cell, signature);
+      if (texts === null) continue; // одиночная ячейка — состояние ведёт editor_value
+      buffer.push({
+        type: 'editor_state',
+        epoch: epoch,
+        editor_css_path: cssPathOf(cell),
+        editor_values: texts,
+        t: now(),
+      });
+    }
+    if (buffer.length > 0) flush(false);
+  };
+  const scheduleChipScan = () => {
+    if (chipScanScheduled) return;
+    chipScanScheduled = true;
+    // setTimeout(0) — макрозадача после всех микрозадач текущей мутации,
+    // включая перерисовку Vue: снимок видит уже обновлённый DOM ячейки.
+    setTimeout(scanChipCells, 0);
+  };
+  const mutationTouchesCell = (mutation) => {
+    let node = mutation.target;
+    if (node.nodeType === 3) node = node.parentElement; // текстовый узел
+    if (node && node.nodeType === 1 && typeof node.closest === 'function' &&
+        node.closest('.cell_editable')) {
+      return true;
+    }
+    const lists = [mutation.addedNodes, mutation.removedNodes];
+    for (const list of lists) {
+      for (const child of list) {
+        if (!child || child.nodeType !== 1) continue;
+        if (typeof child.matches === 'function' && child.matches('.cell_editable')) {
+          return true;
+        }
+        if (typeof child.querySelector === 'function' &&
+            child.querySelector('.cell_editable')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const armChipObserver = () => {
+    if (chipObserverArmed) return;
+    chipObserverArmed = true;
+    if (typeof MutationObserver !== 'function' || !document.documentElement) return;
+    const chipObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (mutationTouchesCell(mutation)) {
+          scheduleChipScan();
+          return;
+        }
+      }
+    });
+    chipObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', armChipObserver, { once: true });
+  } else {
+    armChipObserver();
+  }
   window.addEventListener('pagehide', () => flush(true));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flush(false);
@@ -768,10 +932,10 @@ def source_for(
 ) -> str:
     """Исходный код инжектируемого скрипта для режима (доставляет platform.injection).
 
-    Пределы структурного css-пути записи (follow-up D-2(v)) подставляются
-    в источник RECORD заменой уникальных маркеров — ``str.format`` запрещён,
-    источник полон фигурных скобок; OFF пределов не несёт и возвращается
-    дословно.
+    Пределы структурного css-пути записи (follow-up D-2(v)) и имя флага
+    установившегося скрипта подставляются в источник RECORD заменой
+    уникальных маркеров — ``str.format`` запрещён, источник полон фигурных
+    скобок; OFF пределов не несёт и возвращается дословно.
     """
 
     if mode is InjectionMode.OFF:
@@ -780,8 +944,40 @@ def source_for(
         source = _RECORD_SOURCE
         source = source.replace("__FBG_CSS_PATH_MAX_DEPTH__", str(css_path_max_depth))
         source = source.replace("__FBG_CSS_PATH_MAX_CHARS__", str(css_path_max_chars))
+        source = source.replace("__FBG_INSTALLED_FLAG__", RECORD_INSTALLED_FLAG)
         return source
     raise NotImplementedError(f"режим инъекции '{mode.value}' не поддерживается")
+
+
+def record_diagnostics_script() -> str:
+    """Скрипт-зонд состояния записываемого документа для журнала записи.
+
+    Потребитель — аксессор записи сессии: зонд читается один раз, когда сегмент
+    закрылся без единого факта, и должен ответить, доходит ли поток фактов до
+    Python и наблюдает ли скрипт тот документ, где происходили действия.
+    Возвращает объект одного evaluate; имена биндинга доставки и флага
+    установившегося скрипта берутся из констант модуля — единственного владельца
+    механики record (AD-4), — поэтому зонд не расходится с тем, что реально
+    стоит в странице.
+
+    Состав снимка: адрес и готовность документа, ``typeof`` биндинга доставки,
+    признак установившегося record-скрипта, признаки верхнего фрейма (скрипт
+    ставит слушатели только в нём), число iframe и объём отрисованного тела —
+    по последней видно и пустой, и ещё не отрисовавшийся документ.
+    """
+
+    return (
+        "(() => ({"
+        "href: location.href,"
+        "ready: document.readyState,"
+        "title: document.title,"
+        f"binding: typeof window.{RECORD_BINDING_NAME},"
+        f"installed: window.{RECORD_INSTALLED_FLAG} === true,"
+        "top: window === window.top,"
+        "iframes: document.querySelectorAll('iframe').length,"
+        "body_chars: document.body ? document.body.innerHTML.length : -1,"
+        "}))()"
+    )
 
 
 class ActionInjection:

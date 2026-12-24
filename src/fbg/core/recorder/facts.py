@@ -12,6 +12,15 @@ from fbg.models.scenario import DragCoords, WheelEvent
 #: platform; контрактами spine AD-11 эти формы не делает).
 _FACT_CLICK: Final[str] = "click"
 _FACT_DOUBLE_CLICK: Final[str] = "dblclick"
+#: Срез состояния мульти-ячейки после мутации (модель наборов 2.26): страница
+#: отдаёт css-путь ячейки и набор её чипов, считанный MutationObserver'ом уже
+#: ПОСЛЕ изменения DOM. Шага не даёт — это состояние-наблюдение, из которого
+#: сборщик достраивает наборы после-состояний истории редактора.
+_FACT_EDITOR_STATE: Final[str] = "editor_state"
+#: Завершение сетевого запроса при записи (слой сохранений v8): сессия даёт
+#: факт для xhr/fetch-ответов, collector сопоставляет его с кликом-триггером
+#: сохранения и выводит исход запроса.
+_FACT_SAVE_RESPONSE: Final[str] = "save_response"
 _FACT_FIELD_FOCUS: Final[str] = "field_focus"
 _FACT_FIELD_INPUT: Final[str] = "field_input"
 _FACT_FIELD_END: Final[str] = "field_end"

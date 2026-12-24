@@ -20,7 +20,9 @@ Ctrl+C, пришедший во время await-ожидания корутин
 сквозной цикл записи пули (epic-recorder): сессия в режиме record, гейт входа,
 строчные команды консоли start/stop/save/quit; сборка шагов — только
 core.recorder, сериализация — только models.serialize_scenario; диагностические
-события записи при stop печатаются строками журнала записи. Команда report —
+события записи при stop печатаются строками журнала записи, а сегмент,
+закрытый без единого факта, дополнительно получает строку-зонд состояния
+записываемого документа — иначе «фактов 0» не объясняет причину. Команда report —
 offline-рендер сохранённого JSON в HTML: конфигурация, портал и браузер не вызываются.
 """
 
@@ -37,6 +39,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Coroutine, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
@@ -65,6 +68,7 @@ from fbg.diaglog import close_diag_log, diag_log, open_diag_log
 from fbg.models.errors import ContractValidationError, ReportValidationError
 from fbg.models.report import EnvProfile, Outcome, parse_report
 from fbg.models.scenario import (
+    SaveEvent,
     Step,
     Target,
     TargetKind,
@@ -503,6 +507,23 @@ def _read_record_commands(
         _enqueue(None)
 
 
+async def _empty_segment_diagnostics(session: BrowserSession) -> str:
+    """Строка журнала для сегмента, закрывшегося без единого факта.
+
+    Пустой сегмент — единственный случай, когда «фактов 0: нет» не объясняет
+    причину: гистограмма пуста, а прогон живой. Зонд записываемого документа
+    отвечает, дошёл ли поток фактов до Python и наблюдает ли record-скрипт тот
+    документ, где происходили действия (иначе повторный живой прогон вслепую).
+    Отказ зонда глушится: диагностика не имеет права рвать сессию записи —
+    best-effort, как и сам diaglog.
+    """
+
+    try:
+        return f"Диагностика записываемого документа: {await session.record_diagnostics()}"
+    except SessionError as exc:
+        return f"Диагностика записываемого документа недоступна: {exc}"
+
+
 async def _capture_ready_facts(
     session: BrowserSession, facts: list[dict[str, object]]
 ) -> None:
@@ -549,6 +570,8 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
     start_path: str | None = None
     steps: list[Step] = []
     editor_targets: dict[str, tuple[Target, ...]] = {}
+    editor_final_states: dict[str, tuple[str, ...]] = {}
+    saves: list[SaveEvent] = []
     recording = False
     unsaved = False  # есть шаги, не попавшие в файл после последнего save
     segment_index = 0
@@ -605,8 +628,17 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
                 facts = tuple(pending_facts)
                 pending_facts.clear()
                 result = collect_result(facts, stream_from_open=False)
+                # События сохранения сегмента несут индекс шага-триггера внутри
+                # сегмента; в сценарии индекс глобальный — сдвигаем на длину
+                # уже накопленных шагов.
+                segment_offset = len(steps)
                 steps.extend(result.steps)
                 editor_targets.update(result.editor_targets)
+                editor_final_states.update(result.editor_final_states)
+                saves.extend(
+                    replace(save, step=save.step + segment_offset)
+                    for save in result.saves
+                )
                 if result.steps:
                     unsaved = True
                 _echo(
@@ -630,6 +662,8 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
                     f"{sum(fact.get('type') != FACT_READY for fact in facts)}: "
                     f"{histogram or 'нет'}."
                 )
+                if not facts:
+                    _echo(await _empty_segment_diagnostics(session))
                 segment_started = None
             elif command == "save":
                 if recording:
@@ -646,6 +680,8 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
                     viewport,
                     steps,
                     editor_targets=editor_targets,
+                    editor_final_states=editor_final_states,
+                    saves=saves,
                 )
                 output.write_text(serialize_scenario(scenario), encoding="utf-8")
                 unsaved = False

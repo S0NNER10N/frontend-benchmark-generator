@@ -15,14 +15,18 @@ from fbg.models.scenario import (
     SCHEMA_VERSION,
     Coords,
     DragCoords,
+    SaveEvent,
     StepType,
     Target,
     TargetKind,
+    ValueChange,
     Viewport,
     WheelCoords,
     WheelEvent,
+    _states_match,
     parse_scenario,
     resolve_url,
+    select_history_value,
     serialize_scenario,
 )
 
@@ -146,7 +150,7 @@ def test_missing_root_field_rejected() -> None:
         parse_scenario(json.dumps(root))
 
 
-@pytest.mark.parametrize("bad", [7, "1", True, None])
+@pytest.mark.parametrize("bad", [9, "1", True, None])
 def test_wrong_schema_version_rejected(bad: object) -> None:
     with pytest.raises(ScenarioValidationError):
         parse_scenario(json.dumps(_raw(schema_version=bad)))
@@ -489,7 +493,7 @@ def test_serialize_roundtrip_preserves_scenario() -> None:
     assert reparsed == original
     payload = json.loads(text)
     assert payload["schema_version"] == original.schema_version == 1
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 8
     assert payload["steps"][0]["targets"][0]["kind"] == "text"
 
 
@@ -671,6 +675,118 @@ def test_v6_editor_history_and_native_select_roundtrip() -> None:
     assert parse_scenario(serialized) == scenario
 
 
+#: История мульти-ячейки «Цвет» (модель наборов 2.26): последовательность
+#: состояний-наборов — {Зеленый} → {} → {Синий} → {Синий, Белый}. После
+#: последнего клика ячейка остаётся в паре чипов; это конечное after истории.
+_CHIP_HISTORY: Final[tuple[ValueChange, ...]] = (
+    ValueChange(before=("Зеленый",), after=()),
+    ValueChange(before=(), after=("Синий",)),
+    ValueChange(before=("Синий",), after=("Синий", "Белый")),
+)
+
+
+def test_states_match_normalizes_chip_sets() -> None:
+    """Канон состояния (2.26): одиночная строка и набор из одного чипа
+    совпадают; порядок чипов не важен; склейка текста чипов набором НЕ является;
+    пустое состояние (""/()/пустой набор) совпадает только с пустым."""
+
+    assert _states_match("Синий", ("Синий",))
+    assert _states_match(("Белый", "Синий"), ("Синий", "Белый"))
+    assert _states_match((), "")
+    assert _states_match("Синий  Белый", ("Синий", "Белый")) is False
+    assert _states_match("Синий Белый", ("Синий", "Белый")) is False
+    assert _states_match("", ("Синий",)) is False
+
+
+def test_select_history_value_walks_chip_sets_backward() -> None:
+    """Обратный ход (чётная итерация) откатывает набор к before совпавшей
+    записи: из {Синий, Белый} цепочка просит {Синий} (before последней записи)."""
+
+    selected, cursor = select_history_value(
+        _CHIP_HISTORY, ("Синий", "Белый"), None, forward=False
+    )
+    assert selected == ("Синий",)
+    assert cursor == (2 - 1) % 3
+
+
+def test_select_history_value_walks_chip_sets_forward() -> None:
+    """Прямой ход (нечётная итерация) двигает набор к after записи before
+    которой совпал с текущим состоянием: из {Синий} — к {Синий, Белый}."""
+
+    selected, cursor = select_history_value(
+        _CHIP_HISTORY, ("Синий",), None, forward=True
+    )
+    assert selected == ("Синий", "Белый")
+    assert cursor == (2 - 1) % 3
+
+
+def test_select_history_value_set_match_ignores_order() -> None:
+    """Сопоставление набора с записью истории не зависит от порядка чипов:
+    текущее {Белый, Синий} совпадает с записанным {Синий, Белый}."""
+
+    ordered, _ = select_history_value(_CHIP_HISTORY, ("Синий", "Белый"), None)
+    shuffled, _ = select_history_value(_CHIP_HISTORY, ("Белый", "Синий"), None)
+    assert ordered == shuffled
+
+
+def test_select_history_value_concatenation_falls_back_to_chain() -> None:
+    """Склейка чипов «Синий Белый» не совпадает ни с одним набором истории
+    (корень бага v6): цепочка не находит совпадения и падает в канонический
+    откат — before последней записи, а не в набор {Синий, Белый}."""
+
+    selected, cursor = select_history_value(
+        _CHIP_HISTORY, "Синий Белый", None, forward=True
+    )
+    # Откат: history[start].before при start = len-1 — это ("Синий",), а не
+    # набор after последней записи; склейка никогда не «проигрывает» набор.
+    assert selected == ("Синий",)
+    assert cursor == (2 - 1) % 3
+
+
+def test_chip_set_state_roundtrips_through_serialization() -> None:
+    """Канон v7 (2.26): состояние-набор, переходящее через JSON, становится
+    массивом строк и читается обратно в tuple; одиночные строки остаются
+    строками; пустой набор — пустой массив."""
+
+    click = _typed_step_raw(
+        "click",
+        value="Белый",
+        before_value=["Синий", "Белый"],
+        editor="editor-color",
+    )
+    raw = _raw([click], schema_version=7)
+    raw["editors"] = {
+        "editor-color": {
+            "targets": click["targets"],
+            "history": [
+                {"before": ["Зеленый"], "after": []},
+                {"before": [], "after": ["Синий"]},
+                {"before": ["Синий"], "after": ["Синий", "Белый"]},
+            ],
+        }
+    }
+
+    scenario = parse_scenario(json.dumps(raw))
+
+    assert scenario.schema_version == 7
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        (("Зеленый",), ()),
+        ((), ("Синий",)),
+        (("Синий",), ("Синий", "Белый")),
+    ]
+    assert scenario.steps[0].before_value == ("Синий", "Белый")
+
+    payload = json.loads(serialize_scenario(scenario))
+    assert payload["editors"]["editor-color"]["history"][2] == {
+        "before": ["Синий"],
+        "after": ["Синий", "Белый"],
+    }
+    assert payload["steps"][0]["before_value"] == ["Синий", "Белый"]
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
 @pytest.mark.parametrize("missing", ["value", "editor"])
 def test_v5_click_choice_requires_value_and_editor(missing: str) -> None:
     step = _typed_step_raw("click", value="шоколадное", editor="editor-choice")
@@ -711,4 +827,111 @@ def test_v3_rejects_editors_root() -> None:
     raw = _raw([_typed_step_raw("type", value="6")], schema_version=3)
     raw["editors"] = {}
     with pytest.raises(ScenarioValidationError, match="editors требует schema_version=4"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_v8_saves_and_saved_marks_roundtrip() -> None:
+    """Слой сохранений v8: события сохранения корнем и метка ``saved`` в
+    истории редактора переживают сериализацию без потерь."""
+
+    raw = _raw(
+        [
+            _typed_step_raw(
+                "type",
+                targets=[{"kind": "css", "value": "textarea.age"}],
+                value="8",
+                before_value="30",
+                editor="editor-age",
+            )
+        ],
+        schema_version=8,
+    )
+    raw["editors"] = {
+        "editor-age": {
+            "targets": [{"kind": "css", "value": "textarea.age"}],
+            "history": [{"before": "30", "after": "8", "saved": 0}],
+        },
+    }
+    raw["saves"] = [
+        {
+            "step": 0,
+            "targets": [{"kind": "label", "value": "Сохранить"}],
+            "timestamp": 1234.5,
+            "outcome": "success",
+        },
+    ]
+
+    parsed = parse_scenario(json.dumps(raw))
+
+    assert parsed.saves == (
+        SaveEvent(
+            step=0,
+            targets=(Target(TargetKind.LABEL, "Сохранить"),),
+            timestamp=1234.5,
+            outcome="success",
+        ),
+    )
+    assert parsed.editors[0].history[0].saved == 0
+    serialized = serialize_scenario(parsed)
+    assert json.loads(serialized)["saves"][0]["outcome"] == "success"
+    assert parse_scenario(serialized) == parsed
+
+
+def test_v8_rejects_unknown_save_outcome() -> None:
+    raw = _raw(
+        [_typed_step_raw("type", targets=[{"kind": "css", "value": "#a"}], value="8")],
+        schema_version=8,
+    )
+    raw["saves"] = [
+        {
+            "step": 0,
+            "targets": [{"kind": "label", "value": "Сохранить"}],
+            "timestamp": 1.0,
+            "outcome": "ok",
+        },
+    ]
+
+    with pytest.raises(ScenarioValidationError, match="outcome"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_v7_rejects_saves_root() -> None:
+    raw = _raw(
+        [_typed_step_raw("type", targets=[{"kind": "css", "value": "#a"}], value="8")],
+        schema_version=7,
+    )
+    raw["saves"] = [
+        {
+            "step": 0,
+            "targets": [{"kind": "label", "value": "Сохранить"}],
+            "timestamp": 1.0,
+            "outcome": "success",
+        },
+    ]
+
+    with pytest.raises(ScenarioValidationError, match="schema_version=8"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_v7_rejects_saved_mark_in_history() -> None:
+    raw = _raw(
+        [
+            _typed_step_raw(
+                "type",
+                targets=[{"kind": "css", "value": "#a"}],
+                value="8",
+                before_value="30",
+                editor="editor-age",
+            )
+        ],
+        schema_version=7,
+    )
+    raw["editors"] = {
+        "editor-age": {
+            "targets": [{"kind": "css", "value": "#a"}],
+            "history": [{"before": "30", "after": "8", "saved": 0}],
+        },
+    }
+
+    with pytest.raises(ScenarioValidationError, match="допускает поля"):
         parse_scenario(json.dumps(raw))
