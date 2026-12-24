@@ -286,6 +286,26 @@ class Replayer:
                 previous is None or previous.type is StepType.DIALOG
             ):
                 raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
+            if (
+                not self._chain_forward
+                and step.editor is None
+                and step.type is StepType.CLICK
+                and not step.value
+                and any(
+                    target.kind is TargetKind.CSS
+                    and _MULTI_CELL_BODY_MARKER in target.value
+                    for target in step.targets
+                )
+            ):
+                # Прогон #8: в обратной итерации центр этого клика попадал в
+                # чип и снимал его, а цепочка, прочитав опустевшую ячейку,
+                # возвращала чип обратно — набор расходился с записанным.
+                # Жест записи значения не несёт: состояние даёт цепочка.
+                _resolve_debug_log(
+                    f"шаг {number}: обратная итерация — клик по телу "
+                    f"мульти-ячейки без редактора пропускаю"
+                )
+                continue
             dialog_response = (
                 _dialog_response(next_step, number + 1)
                 if next_step is not None and next_step.type is StepType.DIALOG
@@ -397,6 +417,25 @@ class Replayer:
                     self._editor_cursors[chip_editor.id] = choice[2]
                 else:
                     choice_step = choice[0] if choice is not None else step
+                    boolean = step.before_value in {"true", "false"} and step.value in {
+                        "true",
+                        "false",
+                    }
+                    if (
+                        choice is not None
+                        and editor is not None
+                        and choice[1]
+                        and not self._chain_forward
+                        and not boolean
+                    ):
+                        # У чек-бокса списка нет: двойной клик по телу — два
+                        # переключения подряд, а не открытие.
+                        choice_editor = editor
+                        action_s += await _measure_s(
+                            lambda: self._ensure_choice_list_open(
+                                choice_editor, number
+                            )
+                        )
                     # Ожидания семантической сверки структурного победителя
                     # (регрессия меню ДЗО 2026-12-03): записанные text-значения
                     # шага, какими видели элемент при записи.
@@ -880,6 +919,42 @@ class Replayer:
             hint_override=None,
         )
 
+    async def _ensure_choice_list_open(self, editor: Editor, number: int) -> None:
+        """Открыть список ячейки перед кликом по именованной опции (прогон #8).
+
+        В обратной итерации записанный шаг «Открыть список» может стоять в
+        сценарии после шага-значения своего редактора: клик по опции при
+        закрытом списке попадал в чипы других строк и тихо исполнялся мимо
+        ячейки, а цепочка уходила в не то состояние и заканчивалась лишним
+        стиранием. Список открывается тем же двойным кликом по телу ячейки,
+        что и добавление чипа; повторный двойной клик по уже открытому списку
+        его не закрывает.
+        """
+
+        cell = (
+            editor.targets[0].value
+            if editor.targets and editor.targets[0].kind is TargetKind.CSS
+            else None
+        )
+        if cell is None:
+            return
+        _resolve_debug_log(
+            f"шаг {number}: editor={editor.id} обратная итерация — открываю "
+            "список ячейки двойным кликом перед кликом опции"
+        )
+        try:
+            await self._navigation.double_click(
+                Target(TargetKind.CSS, cell), self._step_timeout_ms
+            )
+        except (TargetNotFound, ActionFailed):
+            # Ячейка недоступна для открытия: клик опции исполняется как
+            # записанный — перебор кандидатов шага сорвёт вслух, если опции
+            # в DOM нет; тихий пропуск здесь недопустим.
+            _resolve_debug_log(
+                f"шаг {number}: editor={editor.id} список не открылся — "
+                "клик опции исполняется без открытия"
+            )
+
     async def _execute_type(
         self,
         step: Step,
@@ -1267,6 +1342,10 @@ def _with_text_aliases(
 #: полный набор записи: ``v-theme--light`` привязан к теме оформления и
 #: между записью и прогоном меняется.
 _CLEAR_CONTROL_SELECTOR = "i.mdi-close-circle"
+
+#: Тело мульти-ячейки с чипами (класс портала): клики по нему в обратной
+#: итерации пропускаются (прогон #8) — состояние набора задаёт цепочка.
+_MULTI_CELL_BODY_MARKER = "selected-list"
 
 
 def _chip_set(value: str | tuple[str, ...] | None) -> frozenset[str]:

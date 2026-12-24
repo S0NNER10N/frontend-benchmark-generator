@@ -331,7 +331,15 @@ async def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
     gateway.choice_values["css:#flavor"] = "шоколадное"
     await replayer.run_iteration(scenario, reuse_current_start=True)
 
-    assert [action[1] for action in gateway.actions] == ["text:шоколадное", "text:ванильное"]
+    # Обратная итерация открывает список ячейки перед кликом опции (правка
+    # прогона #8): в действиях и журнале hint-проброса двойной клик идёт
+    # перед кликом опции.
+    assert [action[1] for action in gateway.actions] == [
+        "css:#flavor",
+        "text:шоколадное",
+        "css:#flavor",
+        "text:ванильное",
+    ]
     assert [
         (change.before, change.after) for change in scenario.editors[0].history
     ] == [("шоколадное", "ванильное")]
@@ -340,7 +348,9 @@ async def test_v5_choice_cycles_by_current_value_and_prioritizes_selected_text(
         ("css:#flavor", 250),
     ]
     assert gateway.hint_calls == [
+        ("css:#flavor", None),
         ("text:шоколадное", "body > div > label:nth-child(2) > span"),
+        ("css:#flavor", None),
         ("text:ванильное", "body > div > label:nth-child(2) > span"),
     ]
 
@@ -386,7 +396,13 @@ async def test_v6_editor_chain_direction_follows_iteration_parity(
     await replayer.run_iteration(scenario, iteration=0)
     await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
 
-    assert [action[1] for action in gateway.actions] == ["text:Красный", "text:Белый"]
+    # Обратная итерация (0) открывает список ячейки перед кликом опции
+    # (правка прогона #8); прямая (1) — нет.
+    assert [action[1] for action in gateway.actions] == [
+        "css:#color",
+        "text:Красный",
+        "text:Белый",
+    ]
 
 
 async def test_v6_empty_chain_value_is_executed_as_clearing(
@@ -831,6 +847,100 @@ async def test_v7_chip_add_opens_cell_list_before_option_click(
     assert gateway.chip_cells["css:#color"] == ["Зеленый"]
 
 
+async def test_v8_reverse_single_value_option_opens_cell_list_first(
+    tmp_path: Path,
+) -> None:
+    """2.26 правка (прогон #8): в обратной итерации записанный шаг «Открыть
+    список» может стоять в сценарии после шага-значения своего редактора.
+    Клик по опции при закрытом списке попадал в чипы других строк и тихо
+    исполнялся мимо ячейки, а цепочка, прочитав прежнее состояние, уходила в
+    не то состояние и заканчивалась лишним стиранием. Список открывается
+    двойным кликом по телу ячейки перед кликом по опции."""
+
+    (tmp_path / "index.html").write_text(
+        "<html><body>start</body></html>", encoding="utf-8"
+    )
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#ice"] = "Шоколадное"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[{"kind": "text", "value": "Шоколадное"}],
+                    value="Шоколадное",
+                    before_value="Ванильное",
+                    editor="editor-ice",
+                ),
+            ],
+            schema_version=8,
+        )
+    )
+    raw["editors"] = {
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": "#ice"}],
+            "history": [{"before": "Ванильное", "after": "Шоколадное"}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+    assert [(action[0], action[1]) for action in gateway.actions] == [
+        ("double_click", "css:#ice"),
+        ("click", "text:Ванильное"),
+    ]
+    assert gateway.choice_values["text:Ванильное"] == "Ванильное"
+
+
+async def test_v8_reverse_skips_cell_body_gesture_without_editor(
+    tmp_path: Path,
+) -> None:
+    """2.26 правка (прогон #8): в обратной итерации записанный клик по телу
+    мульти-ячейки без редактора попадал в чип и снимал его, а цепочка,
+    прочитав опустевшую ячейку, возвращала чип обратно — набор расходился с
+    записанным. Жест значения не несёт: в обратной итерации он пропускается,
+    в прямой — исполняется как записанный."""
+
+    (tmp_path / "index.html").write_text(
+        "<html><body>start</body></html>", encoding="utf-8"
+    )
+    steps = [
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Шоколадное"}],
+            value="Шоколадное",
+            before_value="Ванильное",
+            editor="editor-ice",
+        ),
+        _step("click", targets=[{"kind": "css", "value": "div.selected-list"}]),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": "#ice"}],
+            "history": [{"before": "Ванильное", "after": "Шоколадное"}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#ice"] = "Шоколадное"
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+    assert [(action[0], action[1]) for action in gateway.actions] == [
+        ("double_click", "css:#ice"),
+        ("click", "text:Ванильное"),
+    ]
+
+    forward = FakeGateway(tmp_path)
+    forward.choice_values["css:#ice"] = "Ванильное"
+    await _replayer(forward, tmp_path).run_iteration(scenario, iteration=1)
+    assert [(action[0], action[1]) for action in forward.actions] == [
+        ("click", "text:Шоколадное"),
+        ("click", "css:div.selected-list"),
+    ]
+
+
 async def test_v7_chip_removal_unreachable_aborts_iteration(tmp_path: Path) -> None:
     """2.26 правка (прогон 3): JS-кандидат чип не нашёл и css-крестики ячейки
     отсутствуют — снятие недостижимо: явный срыв шага с перечнем кандидатов,
@@ -1090,7 +1200,13 @@ async def test_v5_choice_cursor_does_not_advance_after_failed_click(tmp_path: Pa
     gateway.missing_targets = frozenset()
     await replayer.run_iteration(scenario)
 
-    assert gateway.actions == [("click", "text:красный", "", DEFAULT_STEP_TIMEOUT_MS)]
+    # Обратная итерация сначала открывает список ячейки (правка прогона #8);
+    # в сорванном прогоне ячейка тоже отсутствовала, но двойной клик не
+    # исполняется и в действия не попадает.
+    assert gateway.actions == [
+        ("double_click", "css:#choice", "", DEFAULT_STEP_TIMEOUT_MS),
+        ("click", "text:красный", "", DEFAULT_STEP_TIMEOUT_MS),
+    ]
 
 
 async def test_missing_ephemeral_toast_close_does_not_abort_scenario(tmp_path: Path) -> None:
