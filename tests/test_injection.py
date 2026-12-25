@@ -104,7 +104,8 @@ def test_record_source_listens_actions_capture_only() -> None:
     страницы): клик, фокус/увод фокуса, ввод, клавиши, change нативного select,
     наведение, прокрутка окна или элемента и пара dragstart/dragend; слушатель
     scroll висит на window в capture-фазе, пара drag зарегистрирована одним
-    блоком forEach. Wheel перехватывается с дельтами и Shift; прочие события
+    блоком forEach. Wheel перехватывается с дельтами и Shift; pointerdown
+    снимает состояние checkbox до toggle; прочие события
     (mousemove/mousedown/submit/keypress) вне перехвата."""
 
     source = source_for(InjectionMode.RECORD)
@@ -118,6 +119,7 @@ def test_record_source_listens_actions_capture_only() -> None:
         "'keydown'",
         "'change'",
         "'mouseover'",
+        "'pointerdown'",
     ):
         assert f"document.addEventListener({event}" in normalized, (
             f"нет capture-слушателя {event}"
@@ -129,7 +131,7 @@ def test_record_source_listens_actions_capture_only() -> None:
     assert "addEventListener(name" in normalized
     assert "document.addEventListener('wheel'" in normalized
     # capture-фаза закрывает каждый слушатель действий, включая dblclick.
-    assert normalized.count("}, true);") == 11
+    assert normalized.count("}, true);") == 12
     for forbidden in ("'mousemove'", "'mousedown'", "'submit'", "'keypress'"):
         assert forbidden not in source, f"вне перехвата: слушатель {forbidden}"
 
@@ -368,7 +370,7 @@ def test_record_source_captures_contenteditable_and_double_click() -> None:
     assert "element.closest('[contenteditable]')" in normalized
     assert "editingValue(element)" in normalized
     assert "type: 'dblclick'" in normalized
-    assert "if (event.detail > 1) return;" in normalized
+    assert "if (event.detail === 2) return;" in normalized
     assert normalized.count("css_path: described.css_path,") == 6
 
 

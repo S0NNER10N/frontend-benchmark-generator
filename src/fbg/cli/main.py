@@ -570,7 +570,7 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
     start_path: str | None = None
     steps: list[Step] = []
     editor_targets: dict[str, tuple[Target, ...]] = {}
-    editor_final_states: dict[str, tuple[str, ...]] = {}
+    editor_final_states: dict[str, str | tuple[str, ...]] = {}
     saves: list[SaveEvent] = []
     recording = False
     unsaved = False  # есть шаги, не попавшие в файл после последнего save

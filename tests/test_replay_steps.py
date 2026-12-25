@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -28,6 +28,7 @@ from fbg.core.replayer.replayer import (
     DEFAULT_STEP_TIMEOUT_MS,
     Replayer,
     _chip_editor_ids,
+    _editors_for_replay,
 )
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import (
@@ -43,6 +44,7 @@ from fbg.platform.session import (
     BrowserSession,
     SessionError,
     StrictAmbiguity,
+    _scroll_if_covered,
 )
 
 from .conftest import FakeGateway
@@ -81,6 +83,23 @@ def _raw(steps: list[dict[str, object]], schema_version: int = 1) -> str:
 
 def _replayer(gateway: FakeGateway, root: Path) -> Replayer:
     return Replayer(gateway, f"file://{root}", step_delay_ms=0)
+
+
+class _SwitcherGateway(FakeGateway):
+    async def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+        expect_texts: Sequence[str] = (),
+    ) -> None:
+        await super().click(
+            target, timeout_ms, hint=hint, choice=choice, expect_texts=expect_texts
+        )
+        if target == Target(TargetKind.CSS, "button.arch-switcher__trigger"):
+            self.missing_targets = frozenset()
 
 
 # ---------------------------------------------------------------- юнит на фейках
@@ -410,15 +429,15 @@ async def test_v6_editor_chain_direction_follows_iteration_parity(
 async def test_v6_empty_chain_value_is_executed_as_clearing(
     tmp_path: Path,
 ) -> None:
-    """2.26/AC5: пустое состояние — член цепочки (в записи оно приходит как «до»
-    пустой ячейки), но исполнять его выбором нельзя: кандидат text='' подходит
-    любому элементу без текста и «срабатывает» на первом попавшемся. Пустота
-    достижима только стиранием, поэтому цепочка ведёт кликом по крестику
-    очистки внутри ячейки редактора, а не по тексту опции."""
+    """2.26/AC5 + прогон 10: пустое состояние — член цепочки (в записи оно
+    приходит как «до» пустой ячейки), но исполнять его выбором нельзя: опция
+    в открытом списке переключает чип произвольно, а крестик чипа под
+    открытым списком скрыт. Пустота достижима только снятием чипа — точечным,
+    JS-кандидатом первым, без перебора записанных целей шага."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.choice_values["css:#color"] = "Зеленый"
+    gateway.chip_cells["css:#color"] = ["Зеленый"]
     raw = json.loads(
         _raw(
             [
@@ -443,9 +462,8 @@ async def test_v6_empty_chain_value_is_executed_as_clearing(
 
     await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
 
-    assert [(action[0], action[1]) for action in gateway.actions] == [
-        ("click", "css:#color i.mdi-close-circle")
-    ]
+    assert gateway.actions == []
+    assert gateway.chip_cross_calls == [("css:#color", "Зеленый")]
 
 
 async def test_v6_recorded_clear_step_keeps_its_own_crosses(tmp_path: Path) -> None:
@@ -494,19 +512,18 @@ async def test_v6_recorded_clear_step_keeps_its_own_crosses(tmp_path: Path) -> N
     ]
 
 
-async def test_v6_ambiguous_synthesized_clear_falls_back_to_recorded_targets(
+async def test_v6_ambiguous_synthesized_clear_removes_chips_pointwise(
     tmp_path: Path,
 ) -> None:
-    """2.26/AC5: синтезированный путь стирания — первый кандидат, но не
-    единственный. У мульти-ячейки под ячейкой несколько крестиков и путь
-    неоднозначен, а стирание набора в один клик в принципе не выражается;
-    тогда перебор уходит на записанные цели шага — действие, которое
-    пользователь совершал на этой позиции, — вместо срыва на исчерпании."""
+    """2.26/AC5 + прогон 10: у мульти-ячейки под ячейкой несколько крестиков и
+    descendant-путь стирания неоднозначен, а стирание набора в один клик не
+    выражается. Стирание исполняется точечно — снятием чипов (JS-кандидат
+    первым); записанные цели шага в переборе не участвуют: опция в открытом
+    списке переключает чип произвольно."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     gateway = FakeGateway(tmp_path)
-    gateway.choice_values["css:#color"] = "Синий Белый"
-    gateway.missing_targets = frozenset({"css:#color i.mdi-close-circle"})
+    gateway.chip_cells["css:#color"] = ["Синий Белый"]
     raw = json.loads(
         _raw(
             [
@@ -534,11 +551,8 @@ async def test_v6_ambiguous_synthesized_clear_falls_back_to_recorded_targets(
 
     await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
 
-    assert [marker for marker, _ in gateway.hint_calls] == [
-        "css:#color i.mdi-close-circle",
-        "css:label.options-item",
-    ]
-    assert [action[1] for action in gateway.actions] == ["css:label.options-item"]
+    assert gateway.actions == []
+    assert gateway.chip_cross_calls == [("css:#color", "Синий Белый")]
 
 
 async def test_v7_chip_editor_single_target_moves_pointwise(tmp_path: Path) -> None:
@@ -595,9 +609,9 @@ async def test_v7_chip_editor_single_target_moves_pointwise(tmp_path: Path) -> N
 
     # Снятие чипов — JS-кандидат (правка 2.26): клик по css-крестику в
     # действиях не остаётся, клик по ячейке в снятии не участвует вовсе;
-    # добавление чипа сначала открывает список ячейки (правка прогона #6).
+    # добавление чипа открывает список кликом по иконке-стрелке ячейки.
     assert [(action[0], action[1]) for action in gateway.actions] == [
-        ("double_click", "css:#color"),
+        ("click", "css:#color i.mdi-chevron-down"),
         ("click", "text:Синий"),
     ]
     assert gateway.chip_cross_calls == [
@@ -703,7 +717,10 @@ async def test_v7_editor_cursor_reset_at_iteration_start(tmp_path: Path) -> None
     replayer._editor_cursors["editor-color"] = 0
     await replayer.run_iteration(scenario, iteration=0)
 
-    assert [action[1] for action in gateway.actions] == ["css:#color", "text:C"]
+    assert [action[1] for action in gateway.actions] == [
+        "css:#color i.mdi-chevron-down",
+        "text:C",
+    ]
     assert gateway.chip_cross_calls == [("css:#color", "Z")]
     assert gateway.chip_cells["css:#color"] == ["C"]
 
@@ -767,6 +784,138 @@ async def test_v7_type_step_walks_chain_in_iteration_direction(
     ]
 
 
+async def test_v8_type_steps_replay_recorded_ticks_in_both_directions(
+    tmp_path: Path,
+) -> None:
+    """Schema v8: история TYPE-редактора восстанавливается по записанным
+    step.value — опережение по before следующего фокуса теряло такты очистки
+    и набранного «FE». Обратная итерация идёт к исходному тексту, прямая —
+    к конечному, с промежуточными состояниями."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    steps = [
+        _step(
+            "type",
+            targets=[{"kind": "css", "value": "textarea.name"}],
+            value=value,
+            before_value=before,
+            editor="editor-name",
+        )
+        for before, value in (
+            ("AB CD EF", ""),
+            ("F", "FE"),
+            (" ", " FE DC"),
+            (" FE DC", " FE DC BA"),
+        )
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-name": {
+            "targets": [{"kind": "css", "value": "textarea.name"}],
+            "history": [
+                {"before": "AB CD EF", "after": "F"},
+                {"before": "F", "after": " "},
+                {"before": " ", "after": " FE DC"},
+                {"before": " FE DC", "after": " FE DC BA"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    gateway.field_values["css:textarea.name"] = " FE DC BA"
+    replayer = _replayer(gateway, tmp_path)
+    await replayer.run_iteration(scenario, iteration=0)
+    assert [action[2] for action in gateway.actions if action[0] == "type"] == [
+        " FE DC",
+        "FE",
+        "",
+        "AB CD EF",
+    ]
+
+    gateway.actions.clear()
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert [action[2] for action in gateway.actions if action[0] == "type"] == [
+        "",
+        "FE",
+        " FE DC",
+        " FE DC BA",
+    ]
+
+
+async def test_v8_click_history_normalization_repairs_stale_final_multi_set(
+    tmp_path: Path,
+) -> None:
+    """Schema v8: история CLICK-редактора нормализуется по шагам и не держит
+    устаревший конечный мульти-набор. Обратная итерация возвращает A
+    (Белый+Синий), прямая приходит к записанному одиночному «Красный»."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    steps = [
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "#color i.mdi-close-circle"},
+                {"kind": "css", "value": "#color"},
+            ],
+            value="",
+            before_value=["Белый", "Синий"],
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "#color i.mdi-close-circle"},
+                {"kind": "css", "value": "#color"},
+            ],
+            value="",
+            before_value="Синий",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "Красный"},
+                {"kind": "css", "value": "#color"},
+            ],
+            value="Красный",
+            before_value="",
+            editor="editor-color",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [
+                {"before": ["Белый", "Синий"], "after": "Синий"},
+                {"before": "Синий", "after": ""},
+                {"before": "", "after": ["Белый", "Синий"]},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    normalized = _editors_for_replay(scenario)["editor-color"]
+    assert [
+        (change.before, change.after) for change in normalized.history
+    ] == [
+        (("Белый", "Синий"), "Синий"),
+        ("Синий", ""),
+        ("", "Красный"),
+    ]
+
+    reverse = FakeGateway(tmp_path)
+    reverse.chip_cells["css:#color"] = ["Красный"]
+    await _replayer(reverse, tmp_path).run_iteration(scenario, iteration=0)
+    assert sorted(reverse.chip_cells["css:#color"]) == ["Белый", "Синий"]
+
+    forward = FakeGateway(tmp_path)
+    forward.chip_cells["css:#color"] = ["Белый", "Синий"]
+    await _replayer(forward, tmp_path).run_iteration(scenario, iteration=1)
+    assert forward.chip_cells["css:#color"] == ["Красный"]
+
+
 async def test_v7_chip_set_unapplied_state_aborts_iteration(tmp_path: Path) -> None:
     """2.26 правка (прогон 3): клик, не изменивший состояние ячейки, не
     проходит как «ИСПОЛНЕН» — после точечного движения набор перечитывается,
@@ -808,10 +957,11 @@ async def test_v7_chip_set_unapplied_state_aborts_iteration(tmp_path: Path) -> N
 async def test_v7_chip_add_opens_cell_list_before_option_click(
     tmp_path: Path,
 ) -> None:
-    """2.26 правка (прогон #6): добавление чипа сначала открывает список ячейки
-    двойным кликом по её телу (владелец, 2026-12-24), затем клик по опции —
-    при закрытом списке text-кандидат попадал в чипы других строк: клик тихо
-    исполнялся мимо целевой ячейки, а перечитывание срывало итерацию."""
+    """2.26 правка (прогон #6 + #12): добавление чипа открывает список кликом
+    по иконке-стрелке в углу ячейки (двойной клик по телу бьёт в центр ячейки
+    и при чипе там попадает в крестик, снимая значение), затем клик по опции
+    и закрытие меню — при закрытом списке text-кандидат попадал в чипы других
+    строк, а оставшееся открытым меню перекрывало следующую ячейку."""
 
     (tmp_path / "index.html").write_text(
         "<html><body>start</body></html>", encoding="utf-8"
@@ -843,9 +993,10 @@ async def test_v7_chip_add_opens_cell_list_before_option_click(
     await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
 
     assert [(action[0], action[1]) for action in gateway.actions] == [
-        ("double_click", "css:#color"),
+        ("click", "css:#color i.mdi-chevron-down"),
         ("click", "text:Зеленый"),
     ]
+    assert gateway.popup_dismiss_calls == 1
     assert gateway.chip_cells["css:#color"] == ["Зеленый"]
 
 
@@ -893,6 +1044,65 @@ async def test_v8_reverse_single_value_option_opens_cell_list_first(
         ("click", "text:Ванильное"),
     ]
     assert gateway.choice_values["text:Ванильное"] == "Ванильное"
+
+
+async def test_v8_double_click_opens_menu_when_next_click_targets_absent(
+    tmp_path: Path,
+) -> None:
+    """Записанный double_click по триггеру меню без редактора (следствие
+    потерянного третьего клика быстрой серии) закрывает toggle-меню; если
+    непозиционные цели следующего клика отсутствуют в DOM, реплей добавляет
+    одиночный клик по записанной цели double_click, и выбор строки проходит."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _SwitcherGateway(tmp_path)
+    gateway.missing_targets = frozenset(
+        {
+            "text:Berezka",
+            "text:ecogroup.berezka",
+            "css:button.arch-switcher-menu__row",
+        }
+    )
+    scenario = parse_scenario(
+        _raw(
+            [
+                _step(
+                    "double_click",
+                    targets=[
+                        {"kind": "css", "value": "button.arch-switcher__trigger"},
+                        {"kind": "text", "value": "СПб 21"},
+                    ],
+                ),
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "Berezka"},
+                        {"kind": "text", "value": "ecogroup.berezka"},
+                        {"kind": "css", "value": "button.arch-switcher-menu__row"},
+                    ],
+                ),
+            ],
+            schema_version=8,
+        )
+    )
+
+    await _replayer(gateway, tmp_path).run_iteration(scenario)
+
+    assert gateway.actions == [
+        (
+            "double_click",
+            "css:button.arch-switcher__trigger",
+            "",
+            DEFAULT_STEP_TIMEOUT_MS,
+        ),
+        (
+            "click",
+            "css:button.arch-switcher__trigger",
+            "",
+            DEFAULT_STEP_TIMEOUT_MS,
+        ),
+        ("click", "text:Berezka", "", DEFAULT_STEP_TIMEOUT_MS),
+    ]
 
 
 async def test_v8_reverse_skips_cell_body_gesture_without_editor(
@@ -944,12 +1154,13 @@ async def test_v8_reverse_skips_cell_body_gesture_without_editor(
     ]
 
 
-async def test_v9_read_closes_open_popup_before_chain_read(tmp_path: Path) -> None:
-    """Прогон #9: записанный жест открытия оставляет список ячейки открытым,
-    дисплей ячейки скрыт и чтение отдаёт ''. Перед чтением состояния цепочки
-    реплей закрывает список Escape и затем заново открывает его для клика
-    опции, поэтому цепочка видит настоящее состояние ячейки, а направление
-    итерации сохраняется (обратная итерация откатывает, а не промахивается)."""
+async def test_v9_chain_read_uses_state_read_before_open_gesture(
+    tmp_path: Path,
+) -> None:
+    """Прогон #9: при открытом списке дисплей ячейки скрыт и живое чтение
+    отдаёт '' (портал Escape не слушает). Состояние ячейки для цепочки
+    читается ДО записанного жеста открытия списка и кэшируется до клика
+    опции; жест закрытия списка состояния не читает."""
 
     (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
     steps = [
@@ -967,6 +1178,13 @@ async def test_v9_read_closes_open_popup_before_chain_read(tmp_path: Path) -> No
             before_value="Ванильное",
             editor="editor-ice",
         ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "div.select-content"},
+                {"kind": "css", "value": "body > div > div:nth-child(32)"},
+            ],
+        ),
     ]
     raw = json.loads(_raw(steps, schema_version=8))
     raw["editors"] = {
@@ -981,12 +1199,60 @@ async def test_v9_read_closes_open_popup_before_chain_read(tmp_path: Path) -> No
     gateway.choice_values["css:body > div > div:nth-child(32)"] = "Шоколадное"
     await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
 
-    assert gateway.keys_pressed == ["Escape"]
+    assert gateway.keys_pressed == []
+    assert len(gateway.read_calls) == 1
     assert [action[1] for action in gateway.actions] == [
         "css:div.select-content",
         "css:body > div > div:nth-child(32)",
         "text:Ванильное",
+        "css:div.select-content",
     ]
+
+
+async def test_v11_open_gesture_skipped_when_chain_needs_closed_popup(
+    tmp_path: Path,
+) -> None:
+    """Прогон 11: при открытом списке чипы ячейки исчезают из DOM, поэтому
+    стирание по крестику требует закрытого списка. Решение цепочки принимается
+    на предчтении (до записанного жеста открытия): когда цепочка просит
+    пустое состояние, жест открытия пропускается, а стирание исполняется на
+    закрытом списке."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    steps = [
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "div.selected-list"},
+                {"kind": "css", "value": "body > div > div:nth-child(32)"},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Зеленый"}],
+            value="Зеленый",
+            before_value="Зеленый",
+            editor="editor-color",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "body > div > div:nth-child(32)"}],
+            "history": [{"before": "Зеленый", "after": ""}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:body > div > div:nth-child(32)"] = ["Зеленый"]
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+    assert gateway.actions == []
+    assert gateway.chip_cross_calls == [
+        ("css:body > div > div:nth-child(32)", "Зеленый")
+    ]
+    assert len(gateway.read_calls) == 2
 
 
 async def test_v7_chip_removal_unreachable_aborts_iteration(tmp_path: Path) -> None:
@@ -1132,6 +1398,176 @@ async def test_v7_chip_detection_ignores_lone_cross_in_steps() -> None:
     assert _chip_editor_ids(scenario) == {"editor-clear", "editor-color"}
 
 
+async def test_v12_option_choice_on_chip_page_marks_single_value_editor_chip() -> None:
+    """2.26 (прогон #12, одиночные ячейки мороженого и цвета): именованный выбор
+    опции поповера на чиповой странице делает редактор чиповым, даже если его
+    история — одиночные значения. Текстовая опция без css-маркера опции и
+    выбор на странице без чиповых маркеров чиповыми редакторами не становятся."""
+
+    steps = [
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": "div.selected-list"}],
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "Красный"},
+                {"kind": "css", "value": "span.option-text"},
+            ],
+            value="Красный",
+            before_value="Зеленый",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Красный"}],
+            value="Красный",
+            before_value="Синий",
+            editor="editor-text",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [{"before": "Зеленый", "after": "Красный"}],
+        },
+        "editor-text": {
+            "targets": [{"kind": "css", "value": "#text"}],
+            "history": [{"before": "Синий", "after": "Красный"}],
+        },
+    }
+
+    assert _chip_editor_ids(parse_scenario(json.dumps(raw))) == {"editor-color"}
+
+    raw["steps"] = raw["steps"][1:]
+    assert _chip_editor_ids(parse_scenario(json.dumps(raw))) == set()
+
+
+async def test_v12_single_value_chip_editors_move_pointwise_both_directions(
+    tmp_path: Path,
+) -> None:
+    """2.26 (прогон #12): одиночные ячейки мороженого и цвета с историей
+    «снятие выбранного → выбор нового» повторяются точечно: обратная итерация
+    снимает чип JS-кандидатом и добавляет опцию из поповера (стрелка + опция +
+    закрытие меню), прямая — обратно. Жесты списка чиповых ячеек пропускаются,
+    иначе клик по телу снимал бы чип крестиком и уводил цепочку."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    cell_color = "body > div > div:nth-child(24)"
+    cell_ice = "body > div > div:nth-child(14)"
+    gateway.chip_cells[f"css:{cell_color}"] = ["Зеленый"]
+    gateway.chip_cells[f"css:{cell_ice}"] = ["ванильное"]
+    steps = [
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "div.selected-list"},
+                {"kind": "css", "value": f"{cell_color} > div"},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "Красный"},
+                {"kind": "css", "value": "span.option-text"},
+                {"kind": "css", "value": "body > div:nth-child(4) > label:nth-child(1) > span"},
+            ],
+            value="Красный",
+            before_value="Зеленый",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "Зеленый"},
+                {"kind": "css", "value": "span.option-text"},
+                {"kind": "css", "value": "body > div:nth-child(4) > label:nth-child(2) > span"},
+            ],
+            value="Зеленый",
+            before_value="",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "div.select-content"},
+                {"kind": "css", "value": f"{cell_color} > div"},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "i.mdi-close-circle"},
+                {"kind": "css", "value": f"{cell_ice} > div > button > i"},
+            ],
+            value="",
+            before_value="шоколадное",
+            editor="editor-ice",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "ванильное"},
+                {"kind": "css", "value": "span.option-text"},
+                {"kind": "css", "value": "body > div:nth-child(4) > label:nth-child(3) > span"},
+            ],
+            value="ванильное",
+            before_value="",
+            editor="editor-ice",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": cell_color}],
+            "history": [
+                {"before": "Красный", "after": ""},
+                {"before": "", "after": "Зеленый"},
+            ],
+        },
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": cell_ice}],
+            "history": [
+                {"before": "шоколадное", "after": ""},
+                {"before": "", "after": "ванильное"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    replayer = _replayer(gateway, tmp_path)
+    await replayer.run_iteration(scenario, iteration=0)
+    assert gateway.chip_cells[f"css:{cell_color}"] == ["Красный"]
+    assert gateway.chip_cells[f"css:{cell_ice}"] == ["шоколадное"]
+    assert [(action[0], action[1]) for action in gateway.actions] == [
+        ("click", f"css:{cell_color} i.mdi-chevron-down"),
+        ("click", "text:Красный"),
+        ("click", f"css:{cell_ice} i.mdi-chevron-down"),
+        ("click", "text:шоколадное"),
+    ]
+    assert gateway.popup_dismiss_calls == 2
+
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert gateway.chip_cells[f"css:{cell_color}"] == ["Зеленый"]
+    assert gateway.chip_cells[f"css:{cell_ice}"] == ["ванильное"]
+    assert [(action[0], action[1]) for action in gateway.actions[4:]] == [
+        ("click", f"css:{cell_color} i.mdi-chevron-down"),
+        ("click", "text:Зеленый"),
+        ("click", f"css:{cell_ice} i.mdi-chevron-down"),
+        ("click", "text:ванильное"),
+    ]
+    assert gateway.chip_cross_calls == [
+        (f"css:{cell_color}", "Зеленый"),
+        (f"css:{cell_ice}", "ванильное"),
+        (f"css:{cell_color}", "Красный"),
+        (f"css:{cell_ice}", "шоколадное"),
+    ]
+    assert gateway.popup_dismiss_calls == 4
+
+
 async def test_v6_clear_only_editor_clears_instead_of_chasing_the_cell_text(
     tmp_path: Path,
 ) -> None:
@@ -1173,6 +1609,58 @@ async def test_v6_clear_only_editor_clears_instead_of_chasing_the_cell_text(
     # по крестику в действиях не остаётся.
     assert [action[1] for action in gateway.actions] == []
     assert gateway.chip_cross_calls == [("css:#color", "Синий")]
+
+
+async def test_v8_clear_only_single_chip_editor_restores_and_clears_value(
+    tmp_path: Path,
+) -> None:
+    """Одиночное значение-чип в редакторе из одних стираний не склейка:
+    обратная итерация возвращает чип через стрелку и опцию, прямая — снимает
+    его точечно, а не затирает в пустое состояние в обе стороны."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#ice"] = []
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "css", "value": "i.mdi-close-circle"},
+                        {"kind": "css", "value": "#ice > div > button > i"},
+                    ],
+                    value="",
+                    before_value="шоколадное",
+                    editor="editor-ice",
+                )
+            ],
+            schema_version=8,
+        )
+    )
+    raw["editors"] = {
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": "#ice"}],
+            "history": [{"before": "шоколадное", "after": ""}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    replayer = _replayer(gateway, tmp_path)
+    await replayer.run_iteration(scenario, iteration=0)
+    assert gateway.chip_cells["css:#ice"] == ["шоколадное"]
+    assert [(action[0], action[1]) for action in gateway.actions] == [
+        ("click", "css:#ice i.mdi-chevron-down"),
+        ("click", "text:шоколадное"),
+    ]
+    assert gateway.popup_dismiss_calls == 1
+    assert gateway.chip_cross_calls == []
+
+    gateway.actions.clear()
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert gateway.chip_cells["css:#ice"] == []
+    assert gateway.actions == []
+    assert gateway.chip_cross_calls == [("css:#ice", "шоколадное")]
 
 
 async def test_v6_empty_cell_is_not_cleared_again(tmp_path: Path) -> None:
@@ -3129,3 +3617,52 @@ async def test_chrome_probe_materializes_lazy_nav_item_below_fold(
     assert await _evaluate(session, "() => window.scrollY") == 0
     # Активация зонда — на шаге клика; navigate-шаг зондом не затронут.
     assert replayer.materialize_probe_steps == (2,)
+
+
+_SAME_CELL_COVER_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><style>
+  body { margin: 0; }
+  #spacer { height: 520px; }
+  #cell { position: sticky; top: 10px; margin-left: 20px; width: 240px; height: 100px;
+          border: 1px solid #888; background: #fff; z-index: 1; }
+  #target-inside { position: absolute; left: 20px; top: 20px; width: 200px; height: 60px;
+                   background: #eef; }
+  #cover-inside { position: absolute; left: 0; top: 0; width: 240px; height: 100px; }
+  #outside { margin-left: 400px; margin-top: 40px; width: 200px; height: 60px; background: #fee; }
+  #banner { position: fixed; left: 380px; top: 600px; width: 240px; height: 160px;
+            background: rgba(0, 0, 255, .2); z-index: 2; }
+  #tail { height: 2000px; }
+</style></head>
+<body>
+  <div id="spacer"></div>
+  <div class="cell_editable" id="cell">
+    <div id="target-inside">имя</div>
+    <div id="cover-inside"></div>
+  </div>
+  <div id="outside">вне ячейки</div>
+  <div id="banner"></div>
+  <div id="tail"></div>
+</body>
+</html>
+"""
+
+
+async def test_chrome_scroll_probe_ignores_cover_inside_same_editable_cell(
+    chrome_site: tuple[BrowserSession, Path],
+) -> None:
+    """Живой Chrome: внутренний слой той же закреплённой .cell_editable не
+    повод прокручивать страницу (source покрытия и цели — одна ячейка), а
+    чужое sticky/fixed-покрытие вне ячейки по-прежнему прокручивает цель."""
+
+    session, root = chrome_site
+    (root / "same-cell-cover.html").write_text(_SAME_CELL_COVER_PAGE, encoding="utf-8")
+    await session.goto(f"file://{root}/same-cell-cover.html")
+    page = session._page
+    assert page is not None
+
+    assert await _scroll_if_covered(page.locator("#target-inside")) is False
+    assert await page.evaluate("() => window.scrollY") == 0
+
+    assert await _scroll_if_covered(page.locator("#outside")) is True
+    assert await page.evaluate("() => window.scrollY") != 0

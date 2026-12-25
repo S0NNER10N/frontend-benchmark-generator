@@ -149,6 +149,8 @@ class FakeLocator:
                 (self._action_label, timeout if timeout is not None else 0.0)
             )
             return self.description in self._page.scroll_covers
+        if "fbg-center-covered" in script:
+            return self.description in self._page.center_covers
         if "fbg-face-text" in script:
             return self._page.face_texts.get(self._action_label)
         if "fbg-choice-value" in script:
@@ -283,6 +285,9 @@ class FakePortalPage:
         #: этих описаний; вызовы зонда копятся в scroll_probes (метка → timeout).
         self.scroll_covers: set[str] = set()
         self.scroll_probes: list[tuple[str, float]] = []
+        #: Описания целей, центр которых закрыт чужим элементом по зонду
+        #: fbg-center-covered: наведение по такой цели пропускается сразу.
+        self.center_covers: set[str] = set()
         self.choice_values: dict[str, str] = {}
         self.key_events: list[tuple[str, str]] = []
         self.mouse_events: list[tuple[str, float, float]] = []
@@ -538,6 +543,11 @@ class FakeGateway:
         self.chip_cross_missing: frozenset[str] = frozenset()
         #: Вызовы JS-снятия чипа: (маркер ячейки, текст чипа) в порядке вызовов.
         self.chip_cross_calls: list[tuple[str, str]] = []
+        #: Вызовы закрытия меню выбора после добавления чипа (2.26).
+        self.popup_dismiss_calls: int = 0
+        #: Ячейка, чей список чипов открыт кликом по стрелке: опция добавляет
+        #: чип именно ей, а закрытие меню сбрасывает привязку.
+        self.open_chip_cell: str | None = None
 
     async def _pause(self, seconds: float) -> None:
         """Реальная пауза для управляемой атрибуции таймингов; 0 — мгновенно."""
@@ -566,10 +576,21 @@ class FakeGateway:
         await self._target_action("click", target, "", timeout_ms, hint)
         self.click_expectations.append((self._marker(target), tuple(expect_texts)))
         marker = self._marker(target)
+        if target.kind is TargetKind.CSS:
+            for key in self.chip_cells:
+                if marker.startswith(f"{key} ") and "mdi-chevron-down" in target.value:
+                    self.open_chip_cell = key
+                    break
         if target.kind in {TargetKind.TEXT, TargetKind.LABEL}:
             self.choice_values[marker] = target.value
-            if len(self.chip_cells) == 1:
-                chips = next(iter(self.chip_cells.values()))
+            if self.open_chip_cell in self.chip_cells:
+                chip_key: str | None = self.open_chip_cell
+            elif len(self.chip_cells) == 1:
+                chip_key = next(iter(self.chip_cells))
+            else:
+                chip_key = None
+            if chip_key is not None:
+                chips = self.chip_cells[chip_key]
                 if target.value not in chips:
                     chips.append(target.value)
         elif target.kind is TargetKind.CSS and "mdi-close-circle" in target.value:
@@ -668,6 +689,14 @@ class FakeGateway:
                     chips.remove(chip)
                     return True
         return False
+
+    async def dismiss_choice_popup(self) -> None:
+        """Закрытие меню выбора (clickOutside): в подмене меню нет — no-op,
+        вызовы копятся для пинов."""
+
+        await self._pause(self.action_delay_s)
+        self.popup_dismiss_calls += 1
+        self.open_chip_cell = None
 
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None

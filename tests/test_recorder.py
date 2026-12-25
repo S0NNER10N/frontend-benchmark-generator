@@ -2308,6 +2308,22 @@ def test_physical_double_click_folds_constituent_clicks() -> None:
     assert steps[0].duration_ms == 200.0
 
 
+def test_triple_click_keeps_extra_click_after_double_click() -> None:
+    descriptor = {"test_id": "switcher", "text": None}
+    steps = collect_steps(
+        [
+            _click_fact(**descriptor, detail=1, t=100),
+            _double_click_fact(**descriptor, t=150),
+            _click_fact(**descriptor, detail=3, t=200),
+            {"type": "ready", "t": 300},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK, StepType.CLICK]
+    assert steps[0].targets[0] == Target(TargetKind.TEST_ID, "switcher")
+    assert steps[1].targets[0] == Target(TargetKind.TEST_ID, "switcher")
+
+
 def test_spa_materialized_constituent_folds_with_transition_and_earliest_start() -> None:
     steps = collect_steps(
         [
@@ -2634,6 +2650,40 @@ def test_type_step_preserves_before_value_from_focus() -> None:
     assert parse_scenario(serialize_scenario(scenario)) == scenario
 
 
+def test_build_scenario_type_history_keeps_intermediate_input_states() -> None:
+    """Ввод текста v8: история непрерывна по введённым значениям — промежуточные
+    такты (очистка поля, набранное «FE») не теряются в опережении по before
+    следующего фокуса, а before следующего шага берётся из after предыдущего."""
+
+    targets = (Target(TargetKind.CSS, "textarea.name"),)
+    steps = tuple(
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.TYPE,
+            targets=targets,
+            value=value,
+            before_value=before,
+            editor="editor-name",
+        )
+        for before, value in (
+            ("AB CD EF", ""),
+            ("F", "FE"),
+            (" ", " FE DC"),
+            (" FE DC", " FE DC BA"),
+        )
+    )
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        ("AB CD EF", ""),
+        ("", "FE"),
+        ("FE", " FE DC"),
+        (" FE DC", " FE DC BA"),
+    ]
+
+
 def test_collector_editor_state_fact_becomes_final_state() -> None:
     """Факт editor_state (срез набора чипов после мутации, 2.26) кладётся в
     editor_final_states по идентификатору редактора и шага не создаёт."""
@@ -2733,6 +2783,77 @@ def test_build_scenario_without_final_state_keeps_clicked_option() -> None:
     ] == [
         (("Зеленый",), ("Синий",)),
         (("Синий",), "Белый"),
+    ]
+
+
+def test_collector_editor_state_single_chip_and_empty_replace_multi_set() -> None:
+    """Уход чиповой ячейки из мульти-набора в одиночный чип и пустоту приходит
+    строкой и заменяет устаревший набор в editor_final_states."""
+
+    cell = "div.cell_editable:nth-child(15)"
+    multi = _editor_state_fact(
+        editor_css_path=cell, editor_values=["Белый", "Синий"]
+    )
+    single = collect_result(
+        [multi, _editor_state_fact(editor_css_path=cell, editor_values="Красный")]
+    )
+    empty = collect_result(
+        [
+            multi,
+            _editor_state_fact(editor_css_path=cell, editor_values="Красный"),
+            _editor_state_fact(editor_css_path=cell, editor_values=""),
+        ]
+    )
+    assert single.editor_final_states == ((single.editor_final_states[0][0], "Красный"),)
+    assert empty.editor_final_states == ((empty.editor_final_states[0][0], ""),)
+
+
+def test_build_scenario_final_single_chip_replaces_stale_multi_set() -> None:
+    """Финальный срез одиночного чипа перекрывает устаревший мульти-набор
+    истории: после последнего шага становится записанный «Красный», а не
+    застрявший набор A."""
+
+    cell = Target(TargetKind.CSS, "div.cell_editable:nth-child(15)")
+    cross = Target(TargetKind.CSS, "div.cell_editable:nth-child(15) i.mdi-close-circle")
+    option = Target(TargetKind.TEXT, "Красный")
+    steps = [
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(cross, cell),
+            value="",
+            before_value=("Белый", "Синий"),
+            editor="editor-color",
+        ),
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(cross, cell),
+            value="",
+            before_value="Синий",
+            editor="editor-color",
+        ),
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(option, cell),
+            value="Красный",
+            before_value="",
+            editor="editor-color",
+        ),
+    ]
+    scenario = build_scenario(
+        "/form",
+        Viewport(width=1280, height=800),
+        steps,
+        editor_final_states={"editor-color": "Красный"},
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        (("Белый", "Синий"), "Синий"),
+        ("Синий", ""),
+        ("", "Красный"),
     ]
 
 
@@ -2936,6 +3057,102 @@ def test_clear_affordance_outside_editor_stays_an_ordinary_click() -> None:
     )
 
     assert step.value is None and step.editor is None
+
+
+def test_checked_option_click_toggles_chip_off_in_value_chain() -> None:
+    """2.26: клик по уже выбранной опции поповера снимает выбор (toggle-off).
+    Состояние ячейки после клика — пустое, а «до» берётся из памяти редактора,
+    которую ведёт предыдущий жест; без этого история получала самопереход
+    «Красный → Красный» и теряла пустое состояние."""
+
+    steps = collect_steps(
+        [
+            _double_click_fact(
+                text="Красный",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Красный",
+            ),
+            _click_fact(
+                text="Красный",
+                choice_value="Красный",
+                choice_checked=True,
+                choice_list=True,
+                t=100,
+            ),
+            _click_fact(
+                text="Зеленый",
+                choice_value="Зеленый",
+                choice_checked=False,
+                choice_list=True,
+                t=200,
+            ),
+        ]
+    )
+    clicks = [step for step in steps if step.type is StepType.CLICK]
+
+    assert [step.value for step in clicks] == ["", "Зеленый"]
+    assert [step.before_value for step in clicks] == ["Красный", ""]
+    assert all(step.editor is not None for step in clicks)
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+    restored = parse_scenario(serialize_scenario(scenario))
+    assert [
+        (change.before, change.after) for change in restored.editors[0].history
+    ] == [("Красный", ""), ("", "Зеленый")]
+
+
+def test_checked_option_click_removes_option_from_chip_set() -> None:
+    """2.26: снятие выбранной опции мульти-ячейки убирает её из набора:
+    «до» — набор с чипом, «после» — оставшийся одиночный чип."""
+
+    steps = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="#multi-cell",
+                editor_css_path="body > div.multi",
+                editor_values=["Красный", "Белый"],
+            ),
+            _click_fact(
+                text="Красный",
+                choice_value="Красный",
+                choice_checked=True,
+                choice_list=True,
+                t=100,
+            ),
+        ]
+    )
+    click = [step for step in steps if step.type is StepType.CLICK][-1]
+
+    assert click.value == "Белый"
+    assert click.before_value == ("Красный", "Белый")
+    assert click.editor is not None
+
+
+def test_unchecked_option_click_uses_remembered_before() -> None:
+    """2.26: обычный выбор другой опции (choice_checked=False) берёт «до» из
+    памяти редактора, а не из choice_before — память знает текущее состояние
+    после предыдущих действий с ячейкой."""
+
+    steps = collect_steps(
+        [
+            _double_click_fact(
+                text="Красный",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Красный",
+            ),
+            _click_fact(
+                text="Зеленый",
+                choice_value="Зеленый",
+                choice_checked=False,
+                choice_before="Красный",
+                choice_list=True,
+            ),
+        ]
+    )
+    click = [step for step in steps if step.type is StepType.CLICK][-1]
+
+    assert click.value == "Зеленый"
+    assert click.before_value == "Красный"
 
 
 def test_empty_value_survives_the_record_round_trip() -> None:

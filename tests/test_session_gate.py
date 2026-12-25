@@ -1999,6 +1999,22 @@ async def test_hover_scrolls_target_covered_by_sticky_panel_before_operation() -
     assert [action[0] for action in page.actions] == ["hover"]
 
 
+async def test_hover_covered_center_skips_without_waiting() -> None:
+    """Центр цели закрыт чужим элементом и прокрутка его не освободила:
+    наведение не ждёт таймаут hit-target, а сразу отдаёт TargetNotFound —
+    перебор кандидатов и best-effort пропуск hover идут без ожидания."""
+
+    page = FakePortalPage()
+    page.center_covers = {"css:label.wrapper"}
+    session = await _confirmed_session(page)
+
+    with pytest.raises(TargetNotFound):
+        await session.hover(Target(TargetKind.CSS, "label.wrapper"), 5000)
+
+    assert page.actions == []
+    assert page.scroll_probes == [("css:label.wrapper", _CHAIN_EVAL_TIMEOUT_MS)]
+
+
 async def test_scroll_cover_probe_mechanics_failure_is_tolerated() -> None:
     """Отказ механики зонда (evaluate падает) и грань без evaluate — False, не
     SessionError: операция идёт прежним путём, реальную непоправимость закрытия

@@ -187,9 +187,11 @@ class Replayer:
         #: False — чётная итерация откатывает к записанному «до», True — нечётная
         #: ставит записанное «после». Ставится в начале run_iteration.
         self._chain_forward: bool = False
-        #: редакторы с открытым списком ячейки: при открытом списке дисплей
-        #: ячейки скрыт и чтение отдаёт '' — перед чтением список закрывается.
-        self._open_popup_editors: set[str] = set()
+        #: состояние ячейки, прочитанное до записанного жеста открытия списка
+        #: (прогон #9): при открытом списке дисплей ячейки скрыт и чтение
+        #: отдаёт '', поэтому первое чтение редактора в итерации берётся из
+        #: кэша, а не из живого чтения при открытом списке.
+        self._cached_current: dict[str, str | tuple[str, ...] | None] = {}
 
     @property
     def completed_steps(self) -> tuple[StepTiming, ...]:
@@ -258,9 +260,9 @@ class Replayer:
         self._return_start_ms = 0.0
         self._chain_forward = iteration % 2 == 1
         self._text_aliases = _text_aliases(scenario.steps)
-        self._editors = {editor.id: editor for editor in scenario.editors}
+        self._editors = _editors_for_replay(scenario)
         self._chip_editors = _chip_editor_ids(scenario)
-        self._open_popup_editors.clear()
+        self._cached_current.clear()
         # Курсор цепочки — состояние одной итерации: следующая итерация начинается
         # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
         self._editor_cursors.clear()
@@ -291,6 +293,12 @@ class Replayer:
             ):
                 raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
             gesture_editor = _popup_gesture_editor(step, self._editors)
+            if gesture_editor is not None and gesture_editor in self._chip_editors:
+                _resolve_debug_log(
+                    f"шаг {number}: editor={gesture_editor} — жест списка чиповой "
+                    "ячейки, состояние задаёт цепочка, пропускаю"
+                )
+                continue
             if (
                 not self._chain_forward
                 and step.editor is None
@@ -310,9 +318,32 @@ class Replayer:
                     f"шаг {number}: обратная итерация — клик по телу "
                     f"мульти-ячейки без редактора пропускаю"
                 )
-                if gesture_editor is not None:
-                    self._open_popup_editors.discard(gesture_editor)
                 continue
+            if gesture_editor is not None and not _popup_close_click(step):
+                gesture_editor_obj = self._editors[gesture_editor]
+                gesture_current = await self._read_editor_value(
+                    gesture_editor_obj, None
+                )
+                self._cached_current[gesture_editor] = gesture_current
+                _resolve_debug_log(
+                    f"шаг {number}: жест открытия списка — состояние ячейки "
+                    f"прочитано до открытия"
+                )
+                if _chain_needs_closed_popup(
+                    gesture_editor_obj,
+                    gesture_current,
+                    self._editor_cursors.get(gesture_editor),
+                    self._chain_forward,
+                    gesture_editor in self._chip_editors,
+                ):
+                    # Стирание и снятие чипов кликают по крестику, а при
+                    # открытом списке чипы ячейки из DOM исчезают (прогон 11):
+                    # список открывать нельзя, состояние даёт цепочка.
+                    _resolve_debug_log(
+                        f"шаг {number}: editor={gesture_editor} — цепочке нужен "
+                        "закрытый список, жест открытия пропускаю"
+                    )
+                    continue
             dialog_response = (
                 _dialog_response(next_step, number + 1)
                 if next_step is not None and next_step.type is StepType.DIALOG
@@ -335,21 +366,9 @@ class Replayer:
                 wait_after=wait_after,
                 readiness_baseline_ms=readiness_baseline,
                 dialog_response=dialog_response,
+                next_step=next_step,
             )
             self._completed_steps.append(timing)
-            if gesture_editor is not None:
-                closes = step.type is StepType.CLICK and any(
-                    target.kind is TargetKind.CSS
-                    and (
-                        _CLOSE_POPUP_MARKER in target.value
-                        or _MULTI_CELL_BODY_MARKER in target.value
-                    )
-                    for target in step.targets
-                )
-                if closes:
-                    self._open_popup_editors.discard(gesture_editor)
-                else:
-                    self._open_popup_editors.add(gesture_editor)
             if self._observer is not None:
                 self._observer.on_step(timing)
         result = IterationTiming(
@@ -367,6 +386,7 @@ class Replayer:
         wait_after: bool = True,
         readiness_baseline_ms: float | None = None,
         dialog_response: tuple[bool, str | None] | None = None,
+        next_step: Step | None = None,
     ) -> StepTiming:
         """Диспетчер по типу шага (таксономия AD-6) с разложением окна шага (AD-7).
 
@@ -408,7 +428,10 @@ class Replayer:
                 ready_s += await self._execute_navigate(step, number)
             elif step.type is StepType.CLICK:
                 editor = self._editors.get(step.editor) if step.editor is not None else None
-                choice: tuple[Step, str | tuple[str, ...], int] | None = None
+                choice: (
+                    tuple[Step, str | tuple[str, ...], int, str | tuple[str, ...] | None]
+                    | None
+                ) = None
                 settled = True
                 if editor is not None and step.value is not None:
                     choice_started = time.perf_counter()
@@ -432,7 +455,9 @@ class Replayer:
                         f"{target_set!r} — точечное движение по чипам"
                     )
                     action_s += await _measure_s(
-                        lambda: self._execute_chip_set(chip_editor, target_set, number)
+                        lambda: self._execute_chip_set(
+                            chip_editor, target_set, number, current=choice[3]
+                        )
                     )
                     self._editor_cursors[chip_editor.id] = choice[2]
                 else:
@@ -490,10 +515,6 @@ class Replayer:
                         action_s += time.perf_counter() - click_started
                     if choice is not None and choice_step.editor is not None:
                         self._editor_cursors[choice_step.editor] = choice[2]
-                    if not boolean and editor is not None:
-                        # Клик именованной опции нативно закрывает список
-                        # (прогон #9): дисплей ячейки снова читаем.
-                        self._open_popup_editors.discard(editor.id)
             elif step.type is StepType.DOUBLE_CLICK:
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
@@ -604,6 +625,25 @@ class Replayer:
                 )
             if step.type is not StepType.NAVIGATE and wait_after:
                 ready_s += await self._wait_after_action(number)
+            if (
+                step.type is StepType.DOUBLE_CLICK
+                and await self._needs_opening_click(step, next_step)
+            ):
+                _resolve_debug_log(
+                    f"шаг {number}: после double_click цель следующего шага "
+                    "отсутствует — одиночный клик по триггеру"
+                )
+                action_s += await _measure_s(
+                    lambda: self._execute_targeted(
+                        step,
+                        number,
+                        lambda t, hint: _dispatch_candidate(
+                            gateway.click, t, timeout, hint=hint
+                        ),
+                    )
+                )
+                if wait_after:
+                    ready_s += await self._wait_after_action(number)
         except ActionFailed as exc:
             raise RunAborted(
                 f"шаг {number} ({step.type.value}): {exc}{_targets_note(step)}"
@@ -661,12 +701,8 @@ class Replayer:
     ) -> str | tuple[str, ...] | None:
         if not editor.targets:
             return None
-        if editor.id in self._open_popup_editors:
-            self._open_popup_editors.discard(editor.id)
-            try:
-                await self._navigation.press_key(_ESCAPE_KEY)
-            except ActionFailed:
-                pass
+        if editor.id in self._cached_current:
+            return self._cached_current.pop(editor.id)
         try:
             raw = await _dispatch_read(
                 self._navigation.read_value,
@@ -704,7 +740,7 @@ class Replayer:
 
     async def _next_choice(
         self, step: Step, editor: Editor, number: int
-    ) -> tuple[Step, str | tuple[str, ...], int] | None:
+    ) -> tuple[Step, str | tuple[str, ...], int, str | tuple[str, ...] | None] | None:
         boolean = step.before_value in {"true", "false"} and step.value in {"true", "false"}
         state_targets = step.targets if boolean else editor.targets
         current = await self._read_editor_value(
@@ -725,17 +761,23 @@ class Replayer:
                 f"выбор editor={editor.id}: шаг {number}, текущее={current!r}, "
                 f"запрошен набор {selected!r}, прямо={self._chain_forward}"
             )
-            return step, selected, cursor
+            return step, selected, cursor, current
         # 2.26/AC3: у редактора, все записи истории которого есть стирания,
         # именованная опция не записана вовсе — цепочке нечем назвать
         # состояние, кроме пустого. Без этого ограничения она возвращает
         # `before` такой записи, а у мульти-ячейки `before` есть склейка чипов
         # — текст самой ячейки, а не опция; в DOM такого кандидата нет и
-        # перебор кандидатов исчерпывается срывом.
-        if selected and not any(change.after for change in editor.history):
+        # перебор кандидатов исчерпывается срывом. Одиночное значение-чип
+        # («Синий», «шоколадное») склейкой не является и достижимо выбором
+        # опции — его стирать нельзя, иначе обратная итерация не вернёт чип.
+        if (
+            isinstance(selected, str)
+            and len(selected.split()) > 1
+            and not any(change.after for change in editor.history)
+        ):
             _resolve_debug_log(
                 f"шаг {number}: editor={editor.id} записан только стираниями — "
-                f"цепочка просила {selected!r}, исполняю пустое состояние"
+                f"склейка {selected!r} не опция, исполняю пустое состояние"
             )
             selected = ""
         _resolve_debug_log(
@@ -748,7 +790,7 @@ class Replayer:
             and editor.history[0].before == editor.history[0].after
         )
         if boolean or legacy_single:
-            return replace(step, value=selected), selected, cursor
+            return replace(step, value=selected), selected, cursor, current
         # 2.26/AC5: пустое состояние исполняется стиранием поля, а не кликом по
         # пустому тексту. Именованное значение всегда достижимо выбором опции,
         # пустота — только стиранием, поэтому ветки расходятся именно по
@@ -766,7 +808,7 @@ class Replayer:
             # Шаг, записанный стиранием, уже несёт крестики, которые нажал
             # пользователь, — они точнее любого синтезированного пути.
             if not step.value:
-                return step, selected, cursor
+                return step, selected, cursor, current
             clear_target = _editor_clear_target(editor)
             if clear_target is None:
                 _resolve_debug_log(
@@ -774,21 +816,19 @@ class Replayer:
                     f"ячейки editor={editor.id} не css-путь — стирание "
                     f"синтезировать нечем, исполняю записанное действие шага"
                 )
-                return step, selected, cursor
+                return step, selected, cursor, current
             _resolve_debug_log(
                 f"шаг {number}: цепочка просит пустое состояние — "
-                f"истираю editor={editor.id} по {clear_target.value!r}"
+                f"стираю editor={editor.id} снятием чипов"
             )
-            # Синтезированный путь — первый кандидат, но не единственный: у
-            # мульти-ячейки под ячейкой несколько крестиков и descendant-селектор
-            # неоднозначен, а стирание набора в один клик в принципе не
-            # выражается. Тогда перебор уходит на записанные цели шага — действие,
-            # которое пользователь действительно совершал на этой позиции.
-            return (
-                replace(step, targets=(clear_target, *step.targets), value=selected),
-                selected,
-                cursor,
-            )
+            # Стирание — снятие чипов, а не клик по опции: записанный жест уже
+            # открыл список ячейки, опция в открытом списке переключает чип
+            # произвольно (прогон 10), а крестик чипа под открытым списком
+            # скрыт. Снятие точечное (JS-первым), записанные цели шага в
+            # переборе стирания не участвуют.
+            await self._execute_chip_set(editor, "", number, current=current)
+            self._editor_cursors[editor.id] = cursor
+            return None
         preferred = [
             Target(TargetKind.TEXT, selected),
             Target(TargetKind.LABEL, selected),
@@ -804,10 +844,15 @@ class Replayer:
             else ()
         )
         targets = tuple(preferred + [target for target in original if target not in preferred])
-        return replace(step, targets=targets, value=selected), selected, cursor
+        return replace(step, targets=targets, value=selected), selected, cursor, current
 
     async def _execute_chip_set(
-        self, editor: Editor, target: str | tuple[str, ...], number: int
+        self,
+        editor: Editor,
+        target: str | tuple[str, ...],
+        number: int,
+        *,
+        current: str | tuple[str, ...] | None = None,
     ) -> None:
         """Точечное движение мульти-ячейки к целевому состоянию (2.26).
 
@@ -817,9 +862,13 @@ class Replayer:
         набор с целевым и добавляет недостающие чипы кликом по опции, а лишние
         снимает кликом по крестику очистки чипа. Каждый переход — серия кликов
         по чипам внутри одной ячейки.
+
+        ``current`` — состояние, уже прочитанное цепочкой: при открытом списке
+        живое чтение отдаёт '' и повторное чтение здесь соврало бы о наборе.
         """
 
-        current = await self._read_editor_value(editor, None)
+        if current is None:
+            current = await self._read_editor_value(editor, None)
         current_set = _chip_set(current)
         target_set = _chip_set(target)
         if current_set == target_set:
@@ -911,11 +960,13 @@ class Replayer:
     async def _click_chip_option(self, editor: Editor, chip: str, number: int) -> None:
         """Добавить чип: открыть список ячейки и клик по именованной опции (2.26).
 
-        Опция лежит в выпадающем списке ячейки; список открывается двойным
-        кликом по телу ячейки (владелец, 2026-12-24; прогон #6: при закрытом
-        списке text-кандидат попадал в чипы других строк — клик тихо
-        исполнялся мимо целевой ячейки, а перечитывание срывало итерацию).
-        Запасные кандидаты — text-цель с именем чипа и записанные цели ячейки.
+        Список открывается кликом по иконке-стрелке в углу ячейки (владелец,
+        2026-12-24: список открывают двойной клик по телу или иконка в углу):
+        двойной клик по телу бьёт в центр ячейки и при чипе там попадает в
+        крестик, снимая чужое значение. После выбора опции меню закрывается
+        внешним событием указателя, чтобы слой popup-меню не перекрыл
+        следующую ячейку. Запасные кандидаты — text-цель с именем чипа и
+        записанные цели ячейки.
         """
 
         cell = (
@@ -924,10 +975,10 @@ class Replayer:
             else None
         )
         if cell is not None:
-            await self._navigation.double_click(
-                Target(TargetKind.CSS, cell), self._step_timeout_ms
+            await self._navigation.click(
+                Target(TargetKind.CSS, f"{cell} i.mdi-chevron-down"),
+                self._step_timeout_ms,
             )
-            self._open_popup_editors.add(editor.id)
         option_target = Target(TargetKind.TEXT, chip)
         candidates = (option_target, *editor.targets)
         step = Step(
@@ -950,14 +1001,14 @@ class Replayer:
             ),
             hint_override=None,
         )
-        self._open_popup_editors.discard(editor.id)
+        await self._navigation.dismiss_choice_popup()
 
     async def _ensure_choice_list_open(self, editor: Editor, number: int) -> None:
         """Открыть список ячейки перед кликом по именованной опции (прогон #8).
 
         Список открывается тем же двойным кликом по телу ячейки, что и
         добавление чипа; повторный двойной клик по уже открытому списку его
-        не закрывает. Перед чтением состояния списка закрывается (прогон #9),
+        не закрывает. Состояние ячейки цепочка читает до открытия списка,
         поэтому открытие нужно в обе стороны итерации.
         """
 
@@ -976,7 +1027,6 @@ class Replayer:
             await self._navigation.double_click(
                 Target(TargetKind.CSS, cell), self._step_timeout_ms
             )
-            self._open_popup_editors.add(editor.id)
         except (TargetNotFound, ActionFailed):
             # Ячейка недоступна для открытия: клик опции исполняется как
             # записанный — перебор кандидатов шага сорвёт вслух, если опции
@@ -1171,6 +1221,40 @@ class Replayer:
                 f"{diagnostics}"
             )
         raise RunAborted(f"шаг {number} ({step.type.value}): цель не найдена (кандидаты не заданы)")
+
+    async def _needs_opening_click(
+        self, step: Step, next_step: Step | None
+    ) -> bool:
+        """Нужен ли одиночный клик после double_click без редактора.
+
+        Записанный double_click по нередактируемому элементу (кнопке-триггеру
+        меню) мог потерять третий клик быстрой серии: двойной клик закрывает
+        toggle-меню, а следующая цель меню отсутствует. Если следующий шаг —
+        клик без редактора и значения, а его непозиционные цели отсутствуют в
+        DOM, повторяем одиночный клик по записанной цели double_click.
+        """
+
+        if next_step is None or next_step.type is not StepType.CLICK:
+            return False
+        if next_step.editor is not None or next_step.value is not None:
+            return False
+        if _popup_gesture_editor(step, self._editors) is not None:
+            return False
+        if any(
+            target.kind is TargetKind.CSS and ".cell_editable" in target.value
+            for target in step.targets
+        ):
+            return False
+        gate_targets = [
+            target
+            for target in next_step.targets
+            if not (target.kind is TargetKind.CSS and " > " in target.value)
+        ]
+        if not gate_targets:
+            gate_targets = list(next_step.targets)
+        if not gate_targets:
+            return False
+        return not await self._navigation.targets_present(gate_targets)
 
     async def _materialize_probe(
         self, step: Step, number: int, targets: Sequence[Target] | None = None
@@ -1378,7 +1462,18 @@ _CLEAR_CONTROL_SELECTOR = "i.mdi-close-circle"
 #: итерации пропускаются (прогон #8) — состояние набора задаёт цепочка.
 _MULTI_CELL_BODY_MARKER = "selected-list"
 _CLOSE_POPUP_MARKER = "select-content"
-_ESCAPE_KEY: Final[str] = "Escape"
+
+#: Маркеры чиповой страницы и опций её поповера (модель наборов 2.26):
+#: страница с чипами (крестики, тело мульти-ячейки, контейнер списка) и
+#: шаг выбора именованной опции поповера (css-маркер опции) выдают
+#: чиповый редактор даже при истории из одиночных значений — значение
+#: такого редактора задаётся точечно и проверяется перечитыванием.
+_CHIP_PAGE_MARKERS = (
+    _CLEAR_CONTROL_SELECTOR,
+    _MULTI_CELL_BODY_MARKER,
+    _CLOSE_POPUP_MARKER,
+)
+_OPTION_TARGET_MARKERS = ("option-text", "options-item")
 
 
 def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
@@ -1404,6 +1499,49 @@ def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
         if path and (cell.startswith(path) or path.startswith(cell)):
             return editor_id
     return None
+
+
+def _chain_needs_closed_popup(
+    editor: Editor,
+    current: str | tuple[str, ...] | None,
+    cursor: int | None,
+    forward: bool,
+    chip_editor: bool,
+) -> bool:
+    """Нужен ли цепочке закрытый список ячейки. Стирание пустого состояния и
+    точечное снятие чипов кликают по крестику чипа, а при открытом списке
+    чипы ячейки из DOM исчезают (прогон 11) — открытие списка им вредит.
+    Решение повторяет выбор ``_next_choice`` по тому же состоянию и курсору."""
+
+    selected, _ = select_history_value(
+        editor.history, current, cursor, forward=forward
+    )
+    if selected == "" and current:
+        return True
+    if isinstance(selected, tuple):
+        return True
+    return chip_editor and bool(selected)
+
+
+def _popup_close_click(step: Step) -> bool:
+    """Записанный клик без редактора и значения по контейнеру списка или телу
+    мульти-ячейки: жест закрытия списка. Состояние ячейки перед ним не читается —
+    список ещё может быть открыт и дисплей ячейки скрыт."""
+
+    if (
+        step.type is not StepType.CLICK
+        or step.editor is not None
+        or step.value is not None
+    ):
+        return False
+    return any(
+        target.kind is TargetKind.CSS
+        and (
+            _CLOSE_POPUP_MARKER in target.value
+            or _MULTI_CELL_BODY_MARKER in target.value
+        )
+        for target in step.targets
+    )
 
 
 def _chip_set(value: str | tuple[str, ...] | None) -> frozenset[str]:
@@ -1458,6 +1596,107 @@ def _chip_cross_target(editor: Editor, chip: str) -> Target | None:
     )
 
 
+def _click_final_after(
+    before: str | tuple[str, ...],
+    step: Step,
+    stored: str | tuple[str, ...],
+    multi: bool,
+) -> str | tuple[str, ...]:
+    """Конечное состояние последнего CLICK-перехода v8 по записанному шагу.
+
+    Для чиповой мульти-ячейки value последнего клика может быть как новой
+    опцией (добавление чипа), так и результатом снятия (строка-остаток).
+    Исходное состояние сохраняется, если значение шага не противоречит ему;
+    иначе после строится по множеству чипов, а устаревший срез отбрасывается.
+    """
+
+    value = step.value
+    if not isinstance(value, str) or value in {"true", "false"}:
+        return stored
+    if not multi:
+        if isinstance(before, str) and value == before:
+            return stored
+        return value
+    before_set = _chip_set(before)
+    value_set = _chip_set(value)
+    if not value_set:
+        return stored
+    if before_set and value_set < before_set:
+        return value
+    combined = before_set | value_set
+    if _chip_set(stored) == combined:
+        return stored
+    if len(combined) == 1:
+        return next(iter(combined))
+    return tuple(sorted(combined))
+
+
+def _editors_for_replay(scenario: Scenario) -> dict[str, Editor]:
+    """Редакторы сценария с нормализованной историей переходов v8.
+
+    Для TYPE-редактора история восстанавливается по step.value: before первой
+    записи сохраняется, after каждой равен step.value, before следующей — after
+    предыдущей, saved берётся из исходной записи. Для CLICK-редактора с тем же
+    числом шагов и записей истории цепочка также делается непрерывной: after
+    промежуточного шага — before следующего, после последнего берётся по
+    записанному значению шага (а для чиповой ячейки — по объединению с
+    текущим набором), чем отбрасывается устаревший конечный срез истории.
+    """
+
+    editors = {editor.id: editor for editor in scenario.editors}
+    if scenario.schema_version < 8:
+        return editors
+    type_values: dict[str, list[str]] = {}
+    click_steps: dict[str, list[Step]] = {}
+    for step in scenario.steps:
+        if step.editor is None:
+            continue
+        if step.type is StepType.TYPE and isinstance(step.value, str):
+            type_values.setdefault(step.editor, []).append(step.value)
+        elif step.type is StepType.CLICK and step.value is not None:
+            click_steps.setdefault(step.editor, []).append(step)
+    result: dict[str, Editor] = {}
+    for editor_id, editor in editors.items():
+        values = type_values.get(editor_id)
+        if (
+            values is not None
+            and len(values) == len(editor.history)
+            and editor.history
+            and all(
+                isinstance(change.before, str) and isinstance(change.after, str)
+                for change in editor.history
+            )
+        ):
+            chain: list[ValueChange] = []
+            before = editor.history[0].before
+            for value, change in zip(values, editor.history, strict=True):
+                chain.append(ValueChange(before=before, after=value, saved=change.saved))
+                before = value
+            result[editor_id] = replace(editor, history=tuple(chain))
+            continue
+        clicks = click_steps.get(editor_id)
+        if clicks is None or len(clicks) != len(editor.history) or not editor.history:
+            result[editor_id] = editor
+            continue
+        multi = any(
+            isinstance(state, tuple)
+            for change in editor.history
+            for state in (change.before, change.after)
+        )
+        chain = []
+        before = editor.history[0].before
+        for index, (step, change) in enumerate(zip(clicks, editor.history, strict=True)):
+            if index < len(clicks) - 1:
+                following = clicks[index + 1].before_value
+                after = following if following is not None else change.after
+            else:
+                after = _click_final_after(before, step, change.after, multi)
+            chain.append(ValueChange(before=before, after=after, saved=change.saved))
+            before = after
+        result[editor_id] = replace(editor, history=tuple(chain))
+    return result
+
+
 def _chip_editor_ids(scenario: Scenario) -> set[str]:
     """Идентификаторы мульти-ячеек сценария (модель наборов, 2.26).
 
@@ -1467,9 +1706,19 @@ def _chip_editor_ids(scenario: Scenario) -> set[str]:
     — склейка чипов, текст ячейки, а не опция), а стирание набора одним
     кликом не выражается, поэтому и оно исполняется точечно.
 
-    Один крестик в шагах сигнала не даёт: он есть и у ячейки с одиночным
-    значением (выпадающий список мороженого), а там записанные действия
-    достаточны — опция задаёт значение целиком.
+    Один крестик в шагах сам по себе сигнала не даёт: он есть и у ячейки с
+    одиночным значением (выпадающий список мороженого), а без именованного
+    выбора опции поповера её записанные действия достаточны — опция задаёт
+    значение целиком.
+
+    Третий случай — чиповая страница (в шагах есть маркеры чипов и их
+    поповера): редактор с именованным выбором опции поповера (css-маркер
+    опции в целях его шага) тоже чиповый, даже если история состоит из
+    одиночных значений. Снятие и добавление опции в поповере без возврата
+    состояния ячейки после действия (перечитывание) и без точечного движения
+    по чипам тихо расходится с цепочкой: опция-переключатель снимает
+    выбранный чип, а не ставит значение. Гейт чиповой страницы отличает
+    такие редакторы от радио/чекбокс-полей форм.
     """
 
     ids: set[str] = set()
@@ -1487,6 +1736,28 @@ def _chip_editor_ids(scenario: Scenario) -> set[str]:
         if step.editor in clear_only and any(
             target.kind is TargetKind.CSS and "mdi-close-circle" in target.value
             for target in step.targets
+        ):
+            ids.add(step.editor)
+    chip_page = any(
+        target.kind is TargetKind.CSS
+        and any(marker in target.value for marker in _CHIP_PAGE_MARKERS)
+        for step in scenario.steps
+        for target in step.targets
+    )
+    if not chip_page:
+        return ids
+    for step in scenario.steps:
+        if (
+            step.editor is not None
+            and step.editor not in ids
+            and step.type is StepType.CLICK
+            and step.value
+            and step.value not in {"true", "false"}
+            and any(
+                target.kind is TargetKind.CSS
+                and any(marker in target.value for marker in _OPTION_TARGET_MARKERS)
+                for target in step.targets
+            )
         ):
             ids.add(step.editor)
     return ids

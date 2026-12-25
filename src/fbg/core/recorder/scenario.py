@@ -39,6 +39,9 @@ def build_scenario(
     (editor_final_states, факт editor_state). До финального среза after
     выводится опережением (lookahead) по before следующего шага; если before
     следующего шага не записан, after остаётся кликнутой опцией (канон v6).
+    Для TYPE-шагов (v8) история непрерывна по записанным ``step.value``:
+    before следующего ввода — after предыдущего, промежуточные такты ввода не
+    теряются.
 
     Слой сохранений v8: правка внутри интервала, закрытого кликом-триггером
     сохранения с неуспехом или неизвестным исходом запроса (до ближайшего
@@ -110,6 +113,34 @@ def build_scenario(
             # а не оформленность, и оно остаётся after предыдущей записи.
             if any(start < position < end for start, end in closed_ranges):
                 continue
+            saved = next(
+                (
+                    save_position
+                    for save_position, save in enumerate(saves)
+                    if save.outcome == "success" and save.step > position
+                ),
+                None,
+            )
+            if step.type is StepType.TYPE:
+                # Ввод текста (v8): before первого шага — состояние фокуса;
+                # далее цепочка непрерывна по введённым значениям, иначе
+                # промежуточные такты ввода теряются в опережении по before
+                # следующего шага (before следующего — состояние портала).
+                if history:
+                    type_before = history[-1].after
+                elif step.before_value is not None:
+                    type_before = step.before_value
+                else:
+                    type_before = step_value
+                type_after = (
+                    final_states.get(editor_id, step_value)
+                    if index == len(editor_steps) - 1
+                    else step_value
+                )
+                history.append(
+                    ValueChange(before=type_before, after=type_after, saved=saved)
+                )
+                continue
             before = step.before_value
             if before is None:
                 before = history[-1].after if history else step_value
@@ -119,14 +150,6 @@ def build_scenario(
                     after = step_value
             else:
                 after = final_states.get(editor_id, step_value)
-            saved = next(
-                (
-                    save_position
-                    for save_position, save in enumerate(saves)
-                    if save.outcome == "success" and save.step > position
-                ),
-                None,
-            )
             history.append(ValueChange(before=before, after=after, saved=saved))
         editor_states[editor_id] = (targets, history)
     editors = tuple(

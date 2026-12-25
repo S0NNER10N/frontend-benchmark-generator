@@ -397,24 +397,45 @@ _RECORD_SOURCE: Final[str] = """(() => {
   // пустое состояние. choiceValue его не несёт — контролом выбора крестик не
   // является, поэтому признак отдаётся отдельным полем факта. У крестиков
   // портала aria-label пуста, опираться на подпись нельзя: сверяем класс
-  // кликнутого узла и его кнопки. Вне ячейки стиранием не считается — там
-  // вьюэтовский clearable чужого поля.
+  // кликнутого узла и его кнопки, а также наличие крестика внутри самой
+  // кнопки-обёртки. Клик по контейнеру списка внутри ячейки стиранием не
+  // считается, хотя крестики у него в потомках: проверка только у button.
+  // Вне ячейки стиранием не считается — там вьюэтовский clearable чужого поля.
   const editorClearTarget = (element) => {
     const cell = element.closest ? element.closest('.cell_editable') : null;
     if (!cell) return null;
-    const control = element.closest('button, [role="button"]') || element;
+    const control = element.closest('button, [role="button"]');
+    const hintNode = control || element;
     const hints = [
       element.className || '',
-      control.className || '',
-      control.getAttribute('aria-label') || '',
+      hintNode.className || '',
+      hintNode.getAttribute('aria-label') || '',
     ].join(' ');
-    return /close-circle|clear|сброс|очист/i.test(hints) ? cell : null;
+    if (/close-circle|clear|сброс|очист/i.test(hints)) return cell;
+    if (control && control.querySelector('i.mdi-close-circle')) return cell;
+    return null;
   };
+  let lastChoicePress = null;
+  document.addEventListener('pointerdown', (event) => {
+    const element = event.target;
+    lastChoicePress = null;
+    if (!element || typeof element.closest !== 'function') return;
+    const control = choiceControlOf(element);
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      lastChoicePress = { control: control, checked: control.checked };
+    }
+  }, true);
   const choiceBefore = (element) => {
     const control = choiceControlOf(element);
     if (!control) return null;
     if (control instanceof HTMLInputElement && control.type === 'checkbox') {
       if (choiceOptionName(element) !== null) return null;
+      if (lastChoicePress && lastChoicePress.control === control) {
+        return String(lastChoicePress.checked);
+      }
+      // Нативный checkbox переключает checked до dispatching click, поэтому
+      // при прямом клике по input capture-фаза видит уже новое состояние.
+      if (element === control) return String(!control.checked);
       return String(control.checked);
     }
     if (control instanceof HTMLInputElement && control.type === 'radio') {
@@ -443,6 +464,29 @@ _RECORD_SOURCE: Final[str] = """(() => {
     const clean = raw.replace(/\\s+/g, ' ').trim().slice(0, 200);
     return clean.length > 0 ? clean : null;
   };
+  const choiceBoolState = (control) => {
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      return String(control.checked);
+    }
+    return control.hasAttribute('aria-checked')
+      ? String(control.getAttribute('aria-checked') === 'true') : null;
+  };
+  // Опция-переключатель поповера: клик по выбранной опции снимает её выбор.
+  // Флаг «опция была выбрана до клика» читается на capture-фазе, до toggle
+  // контрола; radio и опции без признака выбранности не снимаются (null).
+  const choiceChecked = (element) => {
+    if (choiceOptionName(element) === null) return null;
+    const control = choiceControlOf(element);
+    if (!control) return null;
+    if (control instanceof HTMLInputElement && control.type === 'checkbox') {
+      if (lastChoicePress && lastChoicePress.control === control) {
+        return lastChoicePress.checked;
+      }
+      return element === control ? !control.checked : control.checked;
+    }
+    return control.hasAttribute('aria-checked')
+      ? control.getAttribute('aria-checked') === 'true' : null;
+  };
   const editorPathOf = (element) => {
     const cell = element.closest ? element.closest('.cell_editable') : null;
     return cell ? cssPathOf(cell) : null;
@@ -461,10 +505,10 @@ _RECORD_SOURCE: Final[str] = """(() => {
   // i.mdi-close-circle — descendant своего чипа, текст чипа — ближайший
   // предок-контейнер крестика. Меньше двух чипов — набор не отдаём (одиночная
   // ячейка описывается editorValueOf как прежде).
-  const chipTextsOf = (cell) => {
-    if (!cell || typeof cell.querySelectorAll !== 'function') return null;
+  const chipListOf = (cell) => {
+    if (!cell || typeof cell.querySelectorAll !== 'function') return [];
     const crosses = Array.from(cell.querySelectorAll('i.mdi-close-circle'));
-    if (crosses.length < 2) return null;
+    if (!crosses.length) return [];
     const texts = [];
     const seen = new Set();
     for (const cross of crosses) {
@@ -476,6 +520,10 @@ _RECORD_SOURCE: Final[str] = """(() => {
       texts.push(raw);
       if (texts.length >= 8) break;
     }
+    return texts;
+  };
+  const chipTextsOf = (cell) => {
+    const texts = chipListOf(cell);
     return texts.length >= 2 ? texts : null;
   };
   // Набор чипов ячейки для факта записи: массив строк для мульти-ячейки, иначе
@@ -524,7 +572,8 @@ _RECORD_SOURCE: Final[str] = """(() => {
   let lastChoiceLabel = null;
   document.addEventListener('click', (event) => {
     const element = event.target;
-    if (event.detail > 1) return;
+    // Второй клик жеста несёт факт dblclick; клики 3+ (тройное нажатие) — отдельные шаги.
+    if (event.detail === 2) return;
     if (!element || typeof element.closest !== 'function') return;
     if (element instanceof HTMLSelectElement) selectValues.set(element, element.value);
     const control = choiceControlOf(element);
@@ -534,16 +583,32 @@ _RECORD_SOURCE: Final[str] = """(() => {
       return;
     }
     const described = describe(element);
-    const value = choiceValue(element);
+    const booleanCheckbox = choiceKind(element) === 'checkbox' &&
+      choiceOptionName(element) === null;
+    const value = booleanCheckbox ? null : choiceValue(element);
+    const before = choiceBefore(element);
     const label = element.closest('label');
-    lastChoiceLabel = value && label && label.control === control
-      ? { control: control, t: event.timeStamp } : null;
-    buffer.push({
+    const labelTriggered = Boolean(
+      (booleanCheckbox || value) && label && label.control === control &&
+      element !== control
+    );
+    const labelMarker = {};
+    lastChoiceLabel = labelTriggered
+      ? { control: control, t: event.timeStamp, marker: labelMarker } : null;
+    if (labelTriggered) {
+      setTimeout(() => {
+        if (lastChoiceLabel && lastChoiceLabel.marker === labelMarker) {
+          lastChoiceLabel = null;
+        }
+      }, 0);
+    }
+    const fact = {
       type: 'click',
       epoch: epoch,
       detail: event.detail,
       choice_value: value,
-      choice_before: choiceBefore(element),
+      choice_before: before,
+      choice_checked: choiceChecked(element),
       choice_kind: choiceKind(element),
       choice_list: Boolean(element.closest(
         '[role="combobox"], [aria-haspopup="listbox"], [aria-expanded], .dropdown-icon'
@@ -570,8 +635,28 @@ _RECORD_SOURCE: Final[str] = """(() => {
       // Метка события (D-2(iii)): материал порога транзитных наведений
       // сборщика — серия закрывается этим действием по дельте до hover.
       t: eventTime(event),
-    });
-    flush(false);
+    };
+    lastChoicePress = null;
+    if (booleanCheckbox) {
+      // Итоговое состояние читается после default action (toggle label/input):
+      // capture-фаза для прямого input уже видит новое checked, а для label —
+      // прежнее, поэтому фактическую пару даёт только отложенное чтение.
+      const stateControl = control;
+      setTimeout(() => {
+        if (stateControl) {
+          const after = choiceBoolState(stateControl);
+          if (after !== null) {
+            fact.choice_value = after;
+            fact.choice_before = before;
+          }
+        }
+        buffer.push(fact);
+        flush(false);
+      }, 0);
+    } else {
+      buffer.push(fact);
+      flush(false);
+    }
   }, true);
   document.addEventListener('dblclick', (event) => {
     const element = event.target;
@@ -818,25 +903,33 @@ _RECORD_SOURCE: Final[str] = """(() => {
   // editor_state; дедупликация — по изменению набора (ячейка, у которой чипы
   // не изменились, факта не даёт). Наблюдатель заводится после готовности
   // документа: на document_start documentElement может ещё не существовать.
-  // Снимок делает только мульти-ячейку (chipTextsOf отдаёт набор при ≥ двух
-  // крестиках); одиночные ячейки состояние не меняют — их ведёт editor_value.
+  // Мульти-ячейка сопровождается и после ухода из мульти-набора: одиночный
+  // чип и пустота тоже пишутся срезом, иначе в editor_final_states остаётся
+  // устаревший набор. Обычные одиночные ячейки ведёт editor_value.
   const lastChipSetSignatures = new Map();
+  const trackedChipPaths = new Set();
   let chipScanScheduled = false;
   let chipObserverArmed = false;
   const scanChipCells = () => {
     chipScanScheduled = false;
     const cells = document.querySelectorAll('.cell_editable');
     for (const cell of cells) {
-      const texts = chipTextsOf(cell);
-      const signature = texts === null ? '' : JSON.stringify(texts);
-      if (lastChipSetSignatures.get(cell) === signature) continue;
-      lastChipSetSignatures.set(cell, signature);
-      if (texts === null) continue; // одиночная ячейка — состояние ведёт editor_value
+      const texts = chipListOf(cell);
+      const isMulti = texts.length >= 2;
+      const path = cssPathOf(cell);
+      const signature = JSON.stringify(texts);
+      if (lastChipSetSignatures.get(path) === signature) continue;
+      lastChipSetSignatures.set(path, signature);
+      if (isMulti) {
+        trackedChipPaths.add(path);
+      } else if (!trackedChipPaths.has(path)) {
+        continue; // одиночная ячейка — состояние ведёт editor_value
+      }
       buffer.push({
         type: 'editor_state',
         epoch: epoch,
-        editor_css_path: cssPathOf(cell),
-        editor_values: texts,
+        editor_css_path: path,
+        editor_values: isMulti ? texts : (texts.length === 1 ? texts[0] : ''),
         t: now(),
       });
     }
@@ -888,6 +981,7 @@ _RECORD_SOURCE: Final[str] = """(() => {
       subtree: true,
       characterData: true,
     });
+    scheduleChipScan();
   };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', armChipObserver, { once: true });

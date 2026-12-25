@@ -509,6 +509,12 @@ class NavigationGateway(Protocol):
         чип или его крестик в DOM не найдены."""
         ...
 
+    async def dismiss_choice_popup(self) -> None:
+        """Закрыть открытое меню выбора внешним событием указателя (clickOutside
+        слоя меню): клик по телу ячейки ради закрытия рискует попасть в крестик
+        чипа. Best-effort: меню не открыто — no-op."""
+        ...
+
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
     ) -> None:
@@ -790,6 +796,7 @@ class BrowserSession:
             timeout_ms,
             lambda face, action_timeout: face.hover(timeout=action_timeout),
             hint=hint,
+            covered_hover_skip=True,
         )
 
     async def enter_text(
@@ -880,6 +887,19 @@ class BrowserSession:
                 raise ActionFailed(self._dialog_error) from exc
             raise ActionFailed(f"JS-снятие чипа {chip!r} не удалось: {exc}") from exc
         return bool(result)
+
+    async def dismiss_choice_popup(self) -> None:
+        """Закрывает открытое меню выбора синтетическим внешним pointerdown."""
+
+        page = self._require_run_state()
+        try:
+            await page.evaluate(_DISMISS_POPUP_JS)
+        except ActionFailed:
+            raise
+        except Exception as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
+            return
 
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None
@@ -1486,6 +1506,7 @@ class BrowserSession:
         editable_cell: bool = False,
         choice_option: bool = False,
         expect_texts: Sequence[str] = (),
+        covered_hover_skip: bool = False,
     ) -> object:
         """Действие над целью с автоожиданием готовности Playwright (R7).
 
@@ -1599,6 +1620,15 @@ class BrowserSession:
         if await _scroll_if_covered(face):
             _resolve_debug_log(
                 "центр цели закрыт чужим элементом → прокрутка в середину вьюпорта"
+            )
+        if covered_hover_skip and await _center_covered(face):
+            _resolve_debug_log(
+                f"цель {target.kind.value}={target.value!r}: центр закрыт "
+                "чужим элементом → наведение пропускаю"
+            )
+            raise TargetNotFound(
+                f"цель {target.kind.value}={target.value!r}: центр закрыт "
+                "чужим элементом, наведение пропущено"
             )
         if editable_cell:
             face = await _covered_editable_cell(face)
@@ -1960,6 +1990,9 @@ _SCROLL_IF_COVERED_JS: Final[str] = """(element) => {
     );
     if (!cover || cover === element) return false;
     if (element.contains(cover) || cover.contains(element)) return false;
+    const cell = element.closest ? element.closest('.cell_editable') : null;
+    const coverCell = cover.closest ? cover.closest('.cell_editable') : null;
+    if (cell && cell === coverCell) return false;
     // Прокручиваем только sticky/fixed-покрытия (липкая панель портала,
     // прогон #5): цель формально в вьюпорте, автопрокрутка Playwright молчит,
     // а hit-target проверки hover/click падают на чужом cover. Чужие покрытия
@@ -1977,6 +2010,33 @@ _SCROLL_IF_COVERED_JS: Final[str] = """(element) => {
     element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
     return true;
 }"""
+
+
+_CENTER_COVERED_JS: Final[str] = """(element) => {
+    // fbg-center-covered
+    if (!element.getClientRects().length) return false;
+    const rect = element.getBoundingClientRect();
+    const cover = document.elementFromPoint(
+        rect.left + rect.width / 2, rect.top + rect.height / 2
+    );
+    if (!cover || cover === element || element.contains(cover)) return false;
+    return true;
+}"""
+
+
+async def _center_covered(face: ElementFace) -> bool:
+    """Закрыт ли центр цели чужим элементом (hit-target наведения)."""
+
+    evaluate = getattr(face, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        raw: object = await evaluate(
+            _CENTER_COVERED_JS, timeout=_CHAIN_EVAL_TIMEOUT_MS
+        )
+    except Exception:
+        return False
+    return raw is True
 
 
 async def _scroll_if_covered(face: ElementFace) -> bool:
@@ -2072,6 +2132,20 @@ _CHIP_CROSS_JS: Final[str] = """([cellSelector, chipText]) => {
         return true;
     }
     return false;
+}"""
+
+
+_DISMISS_POPUP_JS: Final[str] = """() => {
+    // fbg-dismiss-popup
+    const target = document.body || document.documentElement;
+    if (!target) return false;
+    const opts = { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' };
+    for (const type of ['pointerdown', 'mousedown', 'click']) {
+        const EventCtor = type.startsWith('pointer') && typeof PointerEvent === 'function'
+            ? PointerEvent : MouseEvent;
+        target.dispatchEvent(new EventCtor(type, opts));
+    }
+    return true;
 }"""
 
 

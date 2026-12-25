@@ -92,6 +92,26 @@ _SAVE_TRIGGER_TARGETS: Final[frozenset[tuple[TargetKind, str]]] = frozenset(
 _BOOLEAN_CHOICE_VALUES: Final[frozenset[str]] = frozenset({"true", "false"})
 
 
+def _option_removed(
+    previous: str | tuple[str, ...], option: str
+) -> str | tuple[str, ...]:
+    """Состояние ячейки после снятия выбранной опции поповера (toggle-off):
+    из набора чипов опция вычитается, одиночное значение обнуляется. Если
+    опции в известном состоянии нет — состояние не меняется."""
+
+    if isinstance(previous, tuple):
+        remaining = tuple(item for item in previous if item != option)
+    elif previous == option:
+        remaining = ()
+    else:
+        return previous
+    if not remaining:
+        return ""
+    if len(remaining) == 1:
+        return remaining[0]
+    return remaining
+
+
 def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> bool:
     """Условие сворачивания быстрого двойного клика с вложенными целями (2.20).
 
@@ -225,12 +245,12 @@ def _classify(
     #: редакторе. Набор читается из факта editor_values (мульти-ячейка), строка —
     #: из editor_value (одиночная ячейка).
     editor_values: dict[str, str | tuple[str, ...]] = {}
-    #: Конечное состояние мульти-ячейки (модель наборов 2.26): последний срез
-    #: набора чипов после мутации (факт editor_state) по идентификатору
-    #: редактора. Это after последнего действия истории — состояние, в котором
-    #: ячейка остаётся после всех записанных кликов; без него цепочка не
-    #: сопоставляет текущее (конечное) состояние ячейки при повторе.
-    editor_final_states: dict[str, tuple[str, ...]] = {}
+    #: Конечное состояние чиповой ячейки (модель наборов 2.26): последний срез
+    #: после мутации (факт editor_state) по идентификатору редактора — набор
+    #: чипов, одиночный чип или пустота. Это after последнего действия истории
+    #: — состояние, в котором ячейка остаётся после всех записанных кликов;
+    #: без него цепочка не сопоставляет текущее (конечное) состояние при повторе.
+    editor_final_states: dict[str, str | tuple[str, ...]] = {}
     #: Ожидания кликов-триггеров сохранения (слой сохранений v8): якорь факта,
     #: метка клика и цели. Исход выводит первый xhr/fetch-ответ после клика и
     #: переносит ожидание в resolved_saves; на конце потока без ответа —
@@ -534,14 +554,18 @@ def _classify(
             seen_fact = True
             continue
         if fact_type == _FACT_EDITOR_STATE:
-            # Модель наборов (2.26): срез состояния мульти-ячейки после мутации.
+            # Модель наборов (2.26): срез состояния чиповой ячейки после мутации.
             # Шага не даёт и открытые серии/шаги не закрывает — это состояние-
             # наблюдение. Последний срез по редактору становится конечным after
             # его истории (editor_final_states). Идентификатор редактора тот же,
             # что у кликов: assign_editor по editor_css_path ячейки.
             seen_fact = True
             editor_state_values = fact.get("editor_values")
-            if (
+            if isinstance(editor_state_values, str):
+                state_editor = assign_editor((), fact)
+                if state_editor is not None:
+                    editor_final_states[state_editor] = editor_state_values
+            elif (
                 isinstance(editor_state_values, list)
                 and all(isinstance(item, str) for item in editor_state_values)
             ):
@@ -673,10 +697,25 @@ def _classify(
                 step_value: str | None = choice_value
                 if step_value is None and clears_editor:
                     step_value = ""
+                previous_state: str | tuple[str, ...] | None = None
+                removed_state: str | tuple[str, ...] | None = None
+                if (
+                    fact.get("choice_checked") is True
+                    and not boolean_choice
+                    and step_editor is not None
+                    and choice_value is not None
+                ):
+                    known = editor_values.get(step_editor)
+                    previous_state = known if known is not None else choice_value
+                    removed_state = _option_removed(previous_state, choice_value)
+                    if isinstance(removed_state, str):
+                        step_value = removed_state
                 changes_value = step_value is not None
                 before_value: str | tuple[str, ...] | None = None
                 if changes_value and step_editor is not None:
-                    if choice_before is not None:
+                    if previous_state is not None:
+                        before_value = previous_state
+                    elif choice_before is not None:
                         before_value = choice_before
                     elif chip_set is not None:
                         # Мульти-ячейка: «до» — набор чипов до мутации, а не
@@ -686,7 +725,9 @@ def _classify(
                     else:
                         before_value = editor_values.get(step_editor, step_value)
                     editor_values[step_editor] = (
-                        step_value if step_value is not None else ""
+                        removed_state
+                        if removed_state is not None
+                        else step_value if step_value is not None else ""
                     )
                 pending = _PendingStep(
                     step_type=StepType.CLICK,
