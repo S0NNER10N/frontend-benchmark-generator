@@ -3633,8 +3633,11 @@ def test_collector_editor_state_and_dblclick_preserve_growing_chip_set() -> None
 
 def test_collector_boolean_noop_click_does_not_create_editor_transition() -> None:
     """Пункт 2: булев клик без смены состояния (before == after, например
-    клик по обёртке label без переключения input) не привязывается к редактору
-    и не создаёт ложную запись false→false в истории."""
+    клик по обёртке label без переключения input) не создаёт ложную запись
+    false→false в истории. Внутри редактируемой ячейки (.cell_editable) сам
+    сырой клик по обёртке также не материализуется (иначе повтор кликает в
+    центр label и переключает input до шага цепочки), не поглощая при этом
+    предшествующий обычный клик; вне ячейки сырой клик остаётся без редактора."""
 
     cell = "body > div > div:nth-child(16)"
     result = collect_result(
@@ -3658,12 +3661,10 @@ def test_collector_boolean_noop_click_does_not_create_editor_transition() -> Non
         ]
     )
 
-    assert result.steps[0].editor is None
-    assert result.steps[0].value is None
-    assert result.steps[0].before_value is None
-    assert result.steps[1].editor is not None
-    assert result.steps[1].before_value == "false"
-    assert result.steps[1].value == "true"
+    assert len(result.steps) == 1
+    assert result.steps[0].editor is not None
+    assert result.steps[0].before_value == "false"
+    assert result.steps[0].value == "true"
 
     scenario = build_scenario(
         "/table",
@@ -3674,6 +3675,395 @@ def test_collector_boolean_noop_click_does_not_create_editor_transition() -> Non
     assert [
         (change.before, change.after) for change in scenario.editors[0].history
     ] == [("false", "true")]
+
+    # Отбрасываемый булев noop внутри ячейки не поглощает предшествующий
+    # быстрый родительский клик через _is_fast_nested_click.
+    kept_parent = collect_result(
+        [
+            _click_fact(
+                text="Флаг",
+                css="div.cell_editable",
+                css_path=cell,
+                t=100,
+            ),
+            _click_fact(
+                text="Флаг",
+                css="label.wrapper",
+                css_path=f"{cell} > label.wrapper",
+                editor_css_path=cell,
+                choice_value="false",
+                choice_before="false",
+                t=150,
+            ),
+        ]
+    )
+    assert len(kept_parent.steps) == 1
+    assert kept_parent.steps[0].targets[-1] == Target(TargetKind.CSS, cell)
+
+    # Вне редактируемой ячейки булев noop не привязывается к редактору, но
+    # остаётся обычным кликом.
+    outside = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="label.standalone",
+                choice_value="false",
+                choice_before="false",
+                t=100,
+            ),
+        ]
+    )
+    assert len(outside.steps) == 1
+    assert outside.steps[0].editor is None
+    assert outside.steps[0].value is None
+    assert outside.steps[0].before_value is None
+
+
+def test_collector_hover_on_active_field_or_same_cell_is_dropped_during_typing() -> None:
+    """Наведение на само поле ввода или обёртку внутри той же редактируемой
+    ячейки (например, label.wrapper вокруг textarea) при вводе и закрытии
+    периода (Enter, field_end, конец потока) не порождает лишний шаг hover,
+    даже если пауза ≥ _HOVER_STOP_MS; наведение на другую ячейку сохраняется."""
+
+    cell = "body > div > div:nth-child(12)"
+    other_cell = "body > div > div:nth-child(13)"
+    textarea_path = f"{cell} > label.wrapper > textarea.input"
+    wrapper_path = f"{cell} > label.wrapper"
+
+    # 1) Наведение на обёртку внутри той же ячейки до ввода и перед Enter.
+    steps = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=200,
+            ),
+            _field_input_fact(
+                "Привет",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200 + _HOVER_STOP_MS + 100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=200 + _HOVER_STOP_MS + 200,
+            ),
+            _key_fact("Enter", t=200 + 2 * _HOVER_STOP_MS + 300),
+        ]
+    )
+    assert [step.type for step in steps] == [StepType.TYPE, StepType.KEYPRESS]
+    assert steps[0].value == "Привет"
+    assert steps[1].key == "Enter"
+
+    # 2) Наведение на обёртку той же ячейки перед field_end или концом потока
+    # также не утекает в отдельный hover-шаг.
+    blurred = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _field_input_fact(
+                "Текст",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=300,
+            ),
+            _field_end_fact(t=300 + _HOVER_STOP_MS + 100),
+        ]
+    )
+    assert [step.type for step in blurred] == [StepType.TYPE]
+
+    # 3) Поле с placeholder без css_path: hover-факт placeholder не несёт, но
+    # совпадающие цели поля всё равно распознаются как наведение на то же поле.
+    placeholder_only = collect_steps(
+        [
+            _hover_fact(text=None, css="input.search", t=100),
+            _field_input_fact(
+                "запрос",
+                placeholder="Поиск",
+                css="input.search",
+                t=100 + _HOVER_STOP_MS + 100,
+            ),
+            _field_end_fact(t=100 + _HOVER_STOP_MS + 200),
+        ]
+    )
+    assert [step.type for step in placeholder_only] == [StepType.TYPE]
+
+    # 4) Наведение на другую ячейку таблицы при паузе ≥ порога сохраняется.
+    other_hover = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=f"{other_cell} > label.wrapper",
+                t=200,
+            ),
+            _field_input_fact(
+                "Привет",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200 + _HOVER_STOP_MS,
+            ),
+            _field_end_fact(t=200 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in other_hover] == [StepType.HOVER, StepType.TYPE]
+
+
+def test_collector_field_input_and_key_apply_hover_stop_threshold() -> None:
+    """Чужое наведение перед field_input и управляющей клавишей с меткой t
+    проверяется общим порогом _HOVER_STOP_MS; клавиша без t сохраняет прежнюю
+    материализацию."""
+
+    transit_input = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=1000),
+            _field_input_fact(
+                "а",
+                test_id="search",
+                t=1000 + _HOVER_STOP_MS - 1,
+            ),
+            _field_end_fact(t=1000 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in transit_input] == [StepType.TYPE]
+
+    paused_input = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=1000),
+            _field_input_fact(
+                "а",
+                test_id="search",
+                t=1000 + _HOVER_STOP_MS,
+            ),
+            _field_end_fact(t=1000 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in paused_input] == [StepType.HOVER, StepType.TYPE]
+
+    transit_key = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter", t=2000 + _HOVER_STOP_MS - 1),
+        ]
+    )
+    assert [step.type for step in transit_key] == [StepType.KEYPRESS]
+
+    paused_key = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter", t=2000 + _HOVER_STOP_MS),
+        ]
+    )
+    assert [step.type for step in paused_key] == [StepType.HOVER, StepType.KEYPRESS]
+
+    legacy_key_without_t = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter"),
+        ]
+    )
+    assert [step.type for step in legacy_key_without_t] == [
+        StepType.HOVER,
+        StepType.KEYPRESS,
+    ]
+
+
+def test_collector_same_css_path_drops_hover_and_absorbs_dblclick_despite_class_change() -> None:
+    """Динамический класс на том же узле DOM (например, .cell_freeze_left на
+    ячейке таблицы) не мешает отбрасывать предшествующий hover и поглощать
+    составляющий click в double_click; hover на родителя и медленный клик
+    (> _FAST_CLICK_WINDOW_MS) по-прежнему сохраняются."""
+
+    cell = "body > div > div:nth-child(12)"
+
+    # 1) hover без .cell_freeze_left перед dblclick того же узла с .cell_freeze_left.
+    hover_then_dbl = collect_steps(
+        [
+            _hover_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000 + _HOVER_STOP_MS + 200,
+            ),
+        ]
+    )
+    assert [step.type for step in hover_then_dbl] == [StepType.DOUBLE_CLICK]
+
+    # 2) Быстрый составляющий клик без .cell_freeze_left поглощается dblclick
+    # того же узла с .cell_freeze_left; медленный клик остаётся отдельным.
+    fast_pair = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1391,
+            ),
+        ]
+    )
+    assert [step.type for step in fast_pair] == [StepType.DOUBLE_CLICK]
+
+    slow_pair = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1700,
+            ),
+        ]
+    )
+    assert [step.type for step in slow_pair] == [StepType.CLICK, StepType.DOUBLE_CLICK]
+
+    # 3) Наведение на родительский контейнер перед кликом по потомку сохраняется.
+    parent_hover = collect_steps(
+        [
+            _hover_fact(
+                text=None,
+                css="div.menu",
+                css_path="body > nav > div.menu",
+                t=1000,
+            ),
+            _click_fact(
+                text="Пункт",
+                css="a.item",
+                css_path="body > nav > div.menu > a.item",
+                t=1000 + _HOVER_STOP_MS,
+            ),
+        ]
+    )
+    assert [step.type for step in parent_hover] == [StepType.HOVER, StepType.CLICK]
+
+
+def test_collector_double_click_on_inline_checkbox_drops_noop_pair_and_preserves_cell_dblclick() -> None:
+    """Двойной клик по инлайновому чекбоксу ячейки (.cell_editable) дважды
+    переключает input (false→true→false): составляющий клик и сам double_click
+    отбрасываются без следа в шагах и истории, а последующий одиночный клик
+    записывает честный переход. Двойной клик по самой текстовой ячейке
+    (не чекбоксу) сохраняется как прежде."""
+
+    checkbox_cell = "body > div > div:nth-child(16)"
+    checkbox_path = f"{checkbox_cell} > div > label > input"
+    result = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                choice_value="true",
+                choice_before="false",
+                t=100,
+            ),
+            _double_click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                editor_value="true",
+                t=220,
+            ),
+            _click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                choice_value="true",
+                choice_before="false",
+                t=900,
+            ),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert result.steps[0].type is StepType.CLICK
+    assert result.steps[0].before_value == "false"
+    assert result.steps[0].value == "true"
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("false", "true")]
+
+    # Двойной клик по текстовой ячейке по-прежнему даёт DOUBLE_CLICK.
+    text_cell = "body > div > div:nth-child(12)"
+    text_dbl = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_editable",
+                css_path=text_cell,
+                editor_css_path=text_cell,
+                t=100,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_editable",
+                css_path=text_cell,
+                editor_css_path=text_cell,
+                t=220,
+            ),
+        ]
+    )
+    assert [step.type for step in text_dbl] == [StepType.DOUBLE_CLICK]
 
 
 def test_collector_burst_sharing_one_ready_does_not_double_count_duration() -> None:

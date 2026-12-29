@@ -28,6 +28,8 @@ from fbg.core.replayer.replayer import (
     DEFAULT_MATERIALIZE_PROBE_MAX_MS,
     DEFAULT_STEP_TIMEOUT_MS,
     Replayer,
+    _boolean_cell_control_editor,
+    _boolean_editor_ids,
     _chip_editor_ids,
     _choice_popup_editor_ids,
     _editors_for_replay,
@@ -1191,6 +1193,120 @@ async def test_v8_boolean_checkbox_unapplied_toggle_aborts_iteration(
 
     with pytest.raises(RunAborted, match="состояние чекбокса не применилось"):
         await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+
+async def test_v8_boolean_checkbox_skips_unattached_label_click_and_input_dblclick(
+    tmp_path: Path,
+) -> None:
+    """Живой прогон 2026-12-29 (шаги 75–81, editor-f5e42c): на уже записанном
+    сценарии сырой click по label.wrapper внутри ячейки чекбокса переключал
+    input до первого шага цепочки и ломал чередование на всех итерациях, а
+    double_click по input.checkbox тратил время на двойное переключение.
+    Реплей пропускает непривязанные click/double_click по label/input внутри
+    ячейки булева редактора (не трогая double_click по самой ячейке div), и
+    цепочка из 3 переключений симметрично чередуется true→false→true→false."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    cell = "body > div > div:nth-child(16)"
+    label_path = f"{cell} > div > label"
+    input_path = f"{cell} > div > label > input"
+    steps = [
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "label.wrapper"},
+                {"kind": "css", "value": label_path},
+            ],
+        ),
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "input.checkbox.focus-element"},
+                {"kind": "css", "value": input_path},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": input_path}],
+            value="true",
+            before_value="false",
+            editor="editor-bool",
+        ),
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "input.checkbox.focus-element"},
+                {"kind": "css", "value": input_path},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": input_path}],
+            value="false",
+            before_value="true",
+            editor="editor-bool",
+        ),
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "input.checkbox.focus-element"},
+                {"kind": "css", "value": input_path},
+            ],
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": input_path}],
+            value="true",
+            before_value="false",
+            editor="editor-bool",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-bool": {
+            "targets": [{"kind": "css", "value": cell}],
+            "history": [
+                {"before": "false", "after": "true"},
+                {"before": "true", "after": "false"},
+                {"before": "false", "after": "true"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+    editors = _editors_for_replay(scenario)
+    bool_ids = _boolean_editor_ids(scenario, set())
+    assert bool_ids == {"editor-bool"}
+    bool_editors = {"editor-bool": editors["editor-bool"]}
+    assert _boolean_cell_control_editor(scenario.steps[0], bool_editors) == "editor-bool"
+    assert _boolean_cell_control_editor(scenario.steps[1], bool_editors) == "editor-bool"
+    assert _boolean_cell_control_editor(scenario.steps[2], bool_editors) is None
+    # double_click по самой ячейке div (а не по label/input) не пропускается.
+    cell_dbl = parse_scenario(
+        _raw(
+            [_step("double_click", targets=[{"kind": "css", "value": cell}])],
+            schema_version=8,
+        )
+    ).steps[0]
+    assert _boolean_cell_control_editor(cell_dbl, bool_editors) is None
+
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values[f"css:{input_path}"] = "true"
+    replayer = _replayer(gateway, tmp_path)
+
+    # Итерация 0 (обратная): true → false → true → false (итог false, 3 клика).
+    await replayer.run_iteration(scenario, iteration=0)
+    assert gateway.choice_values[f"css:{input_path}"] == "false"
+    assert len(gateway.actions) == 3
+
+    # Итерация 1 (прямая): false → true → false → true (итог true, +3 клика).
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert gateway.choice_values[f"css:{input_path}"] == "true"
+    assert len(gateway.actions) == 6
+
+    # Итерация 2 (обратная): true → false → true → false (итог false, +3 клика).
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=2)
+    assert gateway.choice_values[f"css:{input_path}"] == "false"
+    assert len(gateway.actions) == 9
 
 
 async def test_popup_gesture_ignores_page_ancestors_text_and_boolean_editors_and_expires_cache(

@@ -880,6 +880,10 @@ class BrowserSession:
                         if isinstance(history_selected, str)
                         else " ".join(history_selected)
                     )
+                    _resolve_debug_log(
+                        f"ввод: текущее={current!r}, выбрано={selected!r}, "
+                        f"прямо={forward}"
+                    )
                 elif current == value and before_value is not None:
                     selected = before_value
             await face.fill(selected, timeout=action_timeout)

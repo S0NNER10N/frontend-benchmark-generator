@@ -285,6 +285,12 @@ class Replayer:
             for editor_id, editor in self._editors.items()
             if editor_id in self._popup_editors
         }
+        boolean_editor_ids = _boolean_editor_ids(scenario, self._chip_editors)
+        boolean_editors = {
+            editor_id: editor
+            for editor_id, editor in self._editors.items()
+            if editor_id in boolean_editor_ids
+        }
         self._cached_current.clear()
         # Курсор цепочки — состояние одной итерации: следующая итерация начинается
         # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
@@ -315,6 +321,16 @@ class Replayer:
                 previous is None or previous.type is StepType.DIALOG
             ):
                 raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
+            boolean_control_editor = _boolean_cell_control_editor(
+                step, boolean_editors
+            )
+            if boolean_control_editor is not None:
+                _resolve_debug_log(
+                    f"шаг {number}: editor={boolean_control_editor} — непривязанный "
+                    f"{step.type.value} по контролу чекбокса ячейки, состояние "
+                    "задаёт цепочка, пропускаю"
+                )
+                continue
             gesture_editor = _popup_gesture_editor(step, popup_editors)
             if gesture_editor is not None and gesture_editor in self._chip_editors:
                 _resolve_debug_log(
@@ -1633,6 +1649,55 @@ def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
     for editor_id, editor in editors.items():
         path = editor.targets[0].value if editor.targets else None
         if path and (cell == path or cell.startswith(f"{path} ")):
+            return editor_id
+    return None
+
+
+def _boolean_editor_ids(
+    scenario: Scenario, chip_editors: set[str]
+) -> set[str]:
+    """Идентификаторы булевых редакторов-чекбоксов: все их шаги — CLICK с
+    парой ``before_value``/``value`` из ``{"true", "false"}``, вне чипов."""
+
+    candidates: set[str] = set()
+    non_boolean: set[str] = set(chip_editors)
+    for step in scenario.steps:
+        if step.editor is None:
+            continue
+        if (
+            step.type is StepType.CLICK
+            and step.before_value in {"true", "false"}
+            and step.value in {"true", "false"}
+        ):
+            candidates.add(step.editor)
+        else:
+            non_boolean.add(step.editor)
+    return candidates - non_boolean
+
+
+def _boolean_cell_control_editor(
+    step: Step, boolean_editors: dict[str, Editor]
+) -> str | None:
+    """Непривязанный click/double_click по контролу чекбокса (label/input)
+    внутри ячейки булева редактора (уже записанные сценарии): сырой клик по
+    label.wrapper переключает input до шага цепочки и сдвигает состояние
+    чекбокса на всех итерациях, а double_click по input.checkbox дважды
+    переключает уже смонтированный контрол без смены состояния. Двойной клик
+    по самой ячейке (``cell == path``) сюда не попадает."""
+
+    if step.editor is not None or step.value is not None:
+        return None
+    if step.type not in {StepType.CLICK, StepType.DOUBLE_CLICK}:
+        return None
+    cell = _chain_hint(step)
+    if cell is None or not cell.startswith("body >"):
+        return None
+    leaf = cell.rsplit(" > ", 1)[-1].split(":", 1)[0].split(".", 1)[0]
+    if leaf not in {"label", "input"}:
+        return None
+    for editor_id, editor in boolean_editors.items():
+        path = editor.targets[0].value if editor.targets else None
+        if path and cell.startswith(f"{path} "):
             return editor_id
     return None
 
