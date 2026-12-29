@@ -653,8 +653,10 @@ def _classify(
         if fact_type == _FACT_EDITOR_STATE:
             # Модель наборов (2.26): срез состояния чиповой ячейки после мутации.
             # Шага не даёт и открытые серии/шаги не закрывает — это состояние-
-            # наблюдение. Последний срез по редактору становится конечным after
-            # его истории (editor_final_states). Идентификатор редактора тот же,
+            # наблюдение. Срез обновляет и текущее известное состояние ячейки
+            # (editor_values — чтобы последующие клики по опциям поповера
+            # видели растущий набор чипов, а не одиночную строку), и конечное
+            # after истории (editor_final_states). Идентификатор редактора тот же,
             # что у кликов: assign_editor по editor_css_path ячейки.
             seen_fact = True
             editor_state_values = fact.get("editor_values")
@@ -662,13 +664,16 @@ def _classify(
                 state_editor = assign_editor((), fact)
                 if state_editor is not None:
                     editor_final_states[state_editor] = editor_state_values
+                    editor_values[state_editor] = editor_state_values
             elif (
                 isinstance(editor_state_values, list)
                 and all(isinstance(item, str) for item in editor_state_values)
             ):
                 state_editor = assign_editor((), fact)
                 if state_editor is not None:
-                    editor_final_states[state_editor] = tuple(editor_state_values)
+                    chip_tuple = tuple(editor_state_values)
+                    editor_final_states[state_editor] = chip_tuple
+                    editor_values[state_editor] = chip_tuple
             continue
         if fact_type == _FACT_SAVE_RESPONSE:
             # Слой сохранений v8: сопоставление мутирующего xhr/fetch-ответа с
@@ -804,6 +809,16 @@ def _classify(
                 step_value: str | None = choice_value
                 if step_value is None and clears_editor:
                     step_value = ""
+                # Булев клик, не изменивший состояние чекбокса (before == after,
+                # например клик по обёртке label без переключения input), — не
+                # переход редактора: иначе в историю ложится ложная пара
+                # false→false и реплей повторно переключает чекбокс.
+                if (
+                    boolean_choice
+                    and choice_before is not None
+                    and choice_before == choice_value
+                ):
+                    step_value = None
                 previous_state: str | tuple[str, ...] | None = None
                 removed_state: str | tuple[str, ...] | None = None
                 if (
@@ -831,11 +846,25 @@ def _classify(
                         before_value = chip_set
                     else:
                         before_value = editor_values.get(step_editor, step_value)
-                    editor_values[step_editor] = (
-                        removed_state
-                        if removed_state is not None
-                        else step_value if step_value is not None else ""
-                    )
+                    if removed_state is not None:
+                        editor_values[step_editor] = removed_state
+                    elif (
+                        not boolean_choice
+                        and step_value
+                        and isinstance(before_value, tuple)
+                    ):
+                        # Добавление опции в известную мульти-ячейку до прихода
+                        # очередного editor_state: удерживаем растущий набор, а
+                        # не затираем его одиночной строкой.
+                        editor_values[step_editor] = (
+                            before_value
+                            if step_value in before_value
+                            else (*before_value, step_value)
+                        )
+                    else:
+                        editor_values[step_editor] = (
+                            step_value if step_value is not None else ""
+                        )
                 pending = _PendingStep(
                     step_type=StepType.CLICK,
                     targets=targets,
@@ -871,8 +900,14 @@ def _classify(
                     else None
                 )
                 editor_value = fact.get("editor_value")
-                if active_editor is not None and isinstance(editor_value, str):
-                    editor_values[active_editor] = editor_value
+                editor_values_fact = fact.get("editor_values")
+                if active_editor is not None:
+                    if isinstance(editor_values_fact, list) and all(
+                        isinstance(item, str) for item in editor_values_fact
+                    ):
+                        editor_values[active_editor] = tuple(editor_values_fact)
+                    elif isinstance(editor_value, str):
+                        editor_values[active_editor] = editor_value
                 pending = _PendingStep(
                     step_type=StepType.DOUBLE_CLICK,
                     targets=targets,
@@ -1087,7 +1122,7 @@ def _classify(
         anchor: position for position, (anchor, *_rest) in enumerate(sorted_finished)
     }
     steps: list[Step] = []
-    for anchor, step, started_t, ended_t in sorted_finished:
+    for position, (anchor, step, started_t, ended_t) in enumerate(sorted_finished):
         if step.type is not StepType.NAVIGATE and step.transition is Transition.FULL:
             boundary_t = next(
                 (
@@ -1104,9 +1139,25 @@ def _classify(
             (value for value in ready_times if ended_t is not None and value >= ended_t),
             None,
         )
+        # Если несколько быстрых шагов делят одну общую метку FACT_READY,
+        # шаг заканчивается не позже начала следующего шага (и не раньше
+        # собственного ended_t): иначе перекрывающиеся интервалы считаются
+        # многократно и суммарный scenario.duration_ms завышается в разы.
+        effective_end_t = ready_t
+        if effective_end_t is not None and ended_t is not None:
+            next_started_t = next(
+                (
+                    cand_started_t
+                    for _a, _s, cand_started_t, _e in sorted_finished[position + 1 :]
+                    if cand_started_t is not None
+                ),
+                None,
+            )
+            if next_started_t is not None and next_started_t < effective_end_t:
+                effective_end_t = max(ended_t, next_started_t)
         duration_ms = (
-            float(max(0, ready_t - started_t))
-            if started_t is not None and ready_t is not None
+            float(max(0, effective_end_t - started_t))
+            if started_t is not None and effective_end_t is not None
             else None
         )
         steps.append(replace(step, duration_ms=duration_ms))

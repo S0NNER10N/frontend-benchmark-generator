@@ -421,6 +421,8 @@ def test_record_source_descriptor_carries_css_candidate_and_conditional_label() 
     # (контейнерные метки nav/диалогов не пишутся); closest сохранён.
     assert "const LABEL_CONTROL_SELECTOR" in normalized
     assert "const labelOwner = (element, labelled) =>" in normalized
+    assert "if (labelled.matches('.cell_editable')) return null;" in normalized
+    assert "if (labelled === element) return labelled;" not in normalized
     assert "labelled.matches(LABEL_CONTROL_SELECTOR)" in normalized
     assert (
         "text.length > 0 ? null : semanticLabel" in normalized

@@ -355,9 +355,8 @@ _RECORD_SOURCE: Final[str] = """(() => {
     '[role="searchbox"]', '[role="spinbutton"]', '[role="slider"]',
   ].join(', ');
   const labelOwner = (element, labelled) => {
-    if (!labelled) return null;
-    if (labelled === element) return labelled;
-    if (typeof labelled.matches !== 'function') return null;
+    if (!labelled || typeof labelled.matches !== 'function') return null;
+    if (labelled.matches('.cell_editable')) return null;
     return labelled.matches(LABEL_CONTROL_SELECTOR) ? labelled : null;
   };
   const isChoiceInput = (element) => element instanceof HTMLInputElement &&

@@ -29,7 +29,9 @@ from fbg.core.replayer.replayer import (
     DEFAULT_STEP_TIMEOUT_MS,
     Replayer,
     _chip_editor_ids,
+    _choice_popup_editor_ids,
     _editors_for_replay,
+    _popup_gesture_editor,
 )
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import (
@@ -1025,6 +1027,365 @@ async def test_v8_click_history_normalization_repairs_stale_final_multi_set(
     forward.chip_cells["css:#color"] = ["Белый", "Синий"]
     await _replayer(forward, tmp_path).run_iteration(scenario, iteration=1)
     assert forward.chip_cells["css:#color"] == ["Красный"]
+
+
+async def test_v8_click_final_after_preserves_four_chip_superset_across_iterations(
+    tmp_path: Path,
+) -> None:
+    """Пункт 1: для уже записанного v8-сценария, где промежуточный шаг нёс
+    одиночное before="Синий" и value="Белый", а финальный срез хранит все 4
+    чипа, _editors_for_replay сохраняет 4-чиповый набор (а не сбрасывает его
+    до 2 чипов), и все 3 итерации симметрично проходят цикл 4→0→4→0."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    four = ["Красный", "Зеленый", "Синий", "Белый"]
+    steps = [
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": value}, {"kind": "css", "value": "span.option-text"}],
+            value=value,
+            before_value=before,
+            editor="editor-color",
+        )
+        for before, value in (
+            ("", "Красный"),
+            ("Красный", "Зеленый"),
+            ("Зеленый", "Синий"),
+            ("Синий", "Белый"),
+        )
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [
+                {"before": "", "after": "Красный"},
+                {"before": "Красный", "after": "Зеленый"},
+                {"before": "Зеленый", "after": "Синий"},
+                {"before": "Синий", "after": four},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    normalized = _editors_for_replay(scenario)["editor-color"]
+    assert normalized.history[-1].after == tuple(four)
+
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#color"] = list(four)
+    replayer = _replayer(gateway, tmp_path)
+
+    await replayer.run_iteration(scenario, iteration=0)
+    assert gateway.chip_cells["css:#color"] == []
+
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert sorted(gateway.chip_cells["css:#color"]) == sorted(four)
+
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=2)
+    assert gateway.chip_cells["css:#color"] == []
+
+
+async def test_v8_boolean_checkbox_skips_click_when_already_in_target_state(
+    tmp_path: Path,
+) -> None:
+    """Пункт 2: на уже записанном сценарии с парой false→false и false→true
+    реплей не кликает по чекбоксу, если он уже в целевом состоянии, — чекбокс
+    не залипает в инвертированном состоянии и не тратит лишний wait_ready."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    steps = [
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": "#flag"}],
+            value="false",
+            before_value="false",
+            editor="editor-flag",
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": "#flag"}],
+            value="true",
+            before_value="false",
+            editor="editor-flag",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-flag": {
+            "targets": [{"kind": "css", "value": "#flag"}],
+            "history": [
+                {"before": "false", "after": "false"},
+                {"before": "false", "after": "true"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+    gateway = FakeGateway(tmp_path)
+    gateway.choice_values["css:#flag"] = "true"
+    replayer = _replayer(gateway, tmp_path)
+
+    # Итерация 0 (откат): шаг 1 ставит false (1 клик, 1 wait), шаг 2 видит
+    # current=='false'==selected и пропускает клик (0 кликов, 0 wait).
+    await replayer.run_iteration(scenario, iteration=0)
+    assert gateway.choice_values["css:#flag"] == "false"
+    assert len(gateway.actions) == 1
+    assert gateway.ready_waits == 1
+
+    # Итерация 1 (прямая): шаг 1 пропускает (уже false), шаг 2 ставит true.
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert gateway.choice_values["css:#flag"] == "true"
+    assert len(gateway.actions) == 2
+    assert gateway.ready_waits == 2
+
+    # Итерация 2 (откат): снова ровно false.
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=2)
+    assert gateway.choice_values["css:#flag"] == "false"
+    assert len(gateway.actions) == 3
+    assert gateway.ready_waits == 3
+
+
+async def test_v8_boolean_checkbox_unapplied_toggle_aborts_iteration(
+    tmp_path: Path,
+) -> None:
+    """Пункт 2: если клик по чекбоксу не изменил его состояние в DOM, реплей
+    срывает итерацию RunAborted вместо тихого продолжения в неверном состоянии."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+
+    class _StuckCheckboxGateway(FakeGateway):
+        async def click(
+            self,
+            target: Target,
+            timeout_ms: int,
+            *,
+            hint: str | None = None,
+            choice: bool = False,
+            expect_texts: Sequence[str] = (),
+        ) -> None:
+            # Имитация клика по обёртке, который не переключил чекбокс.
+            await self._target_action("click", target, "", timeout_ms, hint)
+
+    gateway = _StuckCheckboxGateway(tmp_path)
+    gateway.choice_values["css:#flag"] = "true"
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[{"kind": "css", "value": "#flag"}],
+                    value="true",
+                    before_value="false",
+                    editor="editor-flag",
+                )
+            ],
+            schema_version=8,
+        )
+    )
+    raw["editors"] = {
+        "editor-flag": {
+            "targets": [{"kind": "css", "value": "#flag"}],
+            "history": [{"before": "false", "after": "true"}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    with pytest.raises(RunAborted, match="состояние чекбокса не применилось"):
+        await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+
+async def test_popup_gesture_ignores_page_ancestors_text_and_boolean_editors_and_expires_cache(
+    tmp_path: Path,
+) -> None:
+    """Пункт 3: жест открытия списка не срабатывает на предках страницы
+    (div.space), на текстовых type-ячейках и на булевых чекбоксах; кэш
+    предчтения живёт ровно один шаг и сбрасывается, если не потреблён."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    text_cell = "body > div.space > div:nth-child(10)"
+    bool_cell = "body > div.space > div:nth-child(16)"
+    choice_cell = "body > div.space > div:nth-child(14)"
+    steps = [
+        # Клик по предку страницы (div.space) — НЕ жест списка!
+        _step("click", targets=[{"kind": "css", "value": "body > div.space"}]),
+        # Двойной клик по текстовой ячейке и ввод — НЕ жест списка!
+        _step("double_click", targets=[{"kind": "css", "value": text_cell}]),
+        _step(
+            "type",
+            targets=[{"kind": "css", "value": f"{text_cell} > textarea"}],
+            value="новое",
+            before_value="старое",
+            editor="editor-text",
+        ),
+        # Двойной клик по ячейке чекбокса и булев клик — НЕ жест списка!
+        _step("double_click", targets=[{"kind": "css", "value": bool_cell}]),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": f"{bool_cell} > input"}],
+            value="true",
+            before_value="false",
+            editor="editor-bool",
+        ),
+        # Открытие списка editor-ice, затем ПОСТОРОННИЙ шаг (#other), затем
+        # выбор опции — кэш предчтения обязан протухнуть за один шаг.
+        _step(
+            "double_click",
+            targets=[
+                {"kind": "css", "value": "div.select-content"},
+                {"kind": "css", "value": f"{choice_cell} > div"},
+            ],
+        ),
+        _step("click", targets=[{"kind": "css", "value": "#other"}]),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Шоколадное"}],
+            value="Шоколадное",
+            before_value="Ванильное",
+            editor="editor-ice",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-text": {
+            "targets": [{"kind": "css", "value": text_cell}],
+            "history": [{"before": "старое", "after": "новое"}],
+        },
+        "editor-bool": {
+            "targets": [{"kind": "css", "value": bool_cell}],
+            "history": [{"before": "false", "after": "true"}],
+        },
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": choice_cell}],
+            "history": [{"before": "Ванильное", "after": "Шоколадное"}],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+    editors = _editors_for_replay(scenario)
+
+    assert _choice_popup_editor_ids(scenario, set()) == {"editor-ice"}
+    assert _popup_gesture_editor(scenario.steps[0], editors) is None
+    assert _popup_gesture_editor(scenario.steps[5], {"editor-ice": editors["editor-ice"]}) == "editor-ice"
+
+    gateway = FakeGateway(tmp_path)
+    gateway.field_values[f"css:{text_cell} > textarea"] = "новое"
+    gateway.choice_values[f"css:{bool_cell} > input"] = "true"
+    gateway.choice_values[f"css:{choice_cell}"] = "Шоколадное"
+
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=0)
+
+    # Текстовая ячейка и ячейка чекбокса (родитель без > input) вообще не
+    # читались как жесты открытия списка; editor-ice прочитан дважды (на жесте
+    # и заново на шаге выбора, т.к. кэш истёк после постороннего шага #other).
+    read_markers = [marker for marker, _ in gateway.read_calls]
+    assert f"css:{text_cell}" not in read_markers
+    assert f"css:{bool_cell}" not in read_markers
+    assert read_markers.count(f"css:{choice_cell}") == 2
+
+
+async def test_chip_set_and_skipped_steps_avoid_redundant_readiness_waits(
+    tmp_path: Path,
+) -> None:
+    """Пункт 4: чип-шаг ждёт готовность ровно один раз (и относит время в
+    ready_wait_ms, а не action_dispatch_ms); no-op чип-шаг, пропущенная
+    очистка пустой ячейки и отсутствующий toast не вызывают wait_ready вовсе."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    # 1) Обычный чип-шаг с реальной мутацией: ровно 1 wait_ready в ready_wait_ms.
+    gateway = FakeGateway(tmp_path)
+    gateway.ready_delay_s = 0.02
+    gateway.chip_cells["css:#color"] = ["Красный"]
+    chip_raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "Зеленый"},
+                        {"kind": "css", "value": "span.option-text"},
+                    ],
+                    value="Зеленый",
+                    before_value="Красный",
+                    editor="editor-color",
+                )
+            ],
+            schema_version=8,
+        )
+    )
+    chip_raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [{"before": "Красный", "after": ["Красный", "Зеленый"]}],
+        },
+    }
+    timing = await _replayer(gateway, tmp_path).run_iteration(
+        parse_scenario(json.dumps(chip_raw)), iteration=1
+    )
+    assert gateway.ready_waits == 1
+    assert timing.steps[0].ready_wait_ms >= 15.0
+    assert timing.steps[0].action_dispatch_ms < timing.steps[0].ready_wait_ms
+
+    # 2) No-op чип-шаг (уже в целевом наборе), пропуск очистки пустой ячейки
+    # и отсутствующий ephemeral toast — суммарно 0 вызовов wait_ready.
+    skip_gateway = FakeGateway(tmp_path)
+    skip_gateway.chip_cells["css:#color"] = ["Красный", "Зеленый"]
+    skip_gateway.choice_values["css:#empty"] = ""
+    skip_gateway.missing_targets = frozenset(
+        {"text:×", "css:button.Vue-Toastification__close-button"}
+    )
+    skip_raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "Зеленый"},
+                        {"kind": "css", "value": "span.option-text"},
+                    ],
+                    value="Зеленый",
+                    before_value="Красный",
+                    editor="editor-color",
+                ),
+                _step(
+                    "click",
+                    targets=[{"kind": "css", "value": "i.mdi.mdi-close-circle"}],
+                    value="",
+                    before_value="Синий Белый",
+                    editor="editor-empty",
+                ),
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "×"},
+                        {
+                            "kind": "css",
+                            "value": "button.Vue-Toastification__close-button",
+                        },
+                    ],
+                ),
+            ],
+            schema_version=7,
+        )
+    )
+    skip_raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [
+                {
+                    "before": ["Красный", "Зеленый"],
+                    "after": ["Красный", "Зеленый"],
+                }
+            ],
+        },
+        "editor-empty": {
+            "targets": [{"kind": "css", "value": "#empty"}],
+            "history": [{"before": "Синий Белый", "after": ""}],
+        },
+    }
+    await _replayer(skip_gateway, tmp_path).run_iteration(
+        parse_scenario(json.dumps(skip_raw)), iteration=1
+    )
+    assert skip_gateway.actions == []
+    assert skip_gateway.chip_cross_calls == []
+    assert skip_gateway.ready_waits == 0
 
 
 async def test_v7_chip_set_unapplied_state_aborts_iteration(tmp_path: Path) -> None:

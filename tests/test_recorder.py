@@ -2431,7 +2431,7 @@ def test_slow_nested_click_pair_stays_two_steps() -> None:
         Target(TargetKind.TEXT, text),
         Target(TargetKind.CSS, td_path + " > a"),
     )
-    assert [step.duration_ms for step in steps] == [800.0, 200.0]
+    assert [step.duration_ms for step in steps] == [600.0, 200.0]
 
 
 def test_nested_click_pair_without_timestamps_stays_two_steps() -> None:
@@ -2518,7 +2518,7 @@ def test_outcome_between_nested_clicks_closes_pending_before_fold() -> None:
 
     assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
     assert [step.transition for step in steps] == [Transition.SPA, Transition.NONE]
-    assert [step.duration_ms for step in steps] == [300.0, 181.0]
+    assert [step.duration_ms for step in steps] == [119.0, 181.0]
 
 
 def test_folded_click_keeps_first_click_anchor_in_chronology() -> None:
@@ -2568,7 +2568,7 @@ def test_double_click_after_folded_pair_keeps_unrelated_earlier_click() -> None:
         Target(TargetKind.TEXT, text),
         Target(TargetKind.CSS, link_path),
     )
-    assert steps[0].duration_ms == 900.0  # посторонний клик t=500 сохранён
+    assert steps[0].duration_ms == 500.0  # посторонний клик t=500 сохранён (до t=1000)
     assert steps[1].duration_ms == 400.0  # начало жеста — первый клик пары t=1000
 
 
@@ -3551,3 +3551,146 @@ def test_collector_save_response_before_initial_doc_start_does_not_create_naviga
     )
 
     assert [step.type for step in result.steps] == [StepType.CLICK]
+
+
+def test_collector_editor_state_and_dblclick_preserve_growing_chip_set() -> None:
+    """Пункт 1: факты editor_state обновляют текущую память редактора, а не
+    только финальный срез; быстрые клики опций и dblclick по мульти-ячейке
+    сохраняют растущий набор чипов в before_value и истории сценария."""
+
+    cell = "body > div > div:nth-child(15)"
+    result = collect_result(
+        [
+            _double_click_fact(
+                text=None,
+                css="div.cell_editable",
+                editor_css_path=cell,
+                editor_value="",
+                t=50,
+            ),
+            _click_fact(text="Красный", choice_value="Красный", t=100),
+            _click_fact(text="Зеленый", choice_value="Зеленый", t=200),
+            _editor_state_fact(
+                editor_css_path=cell,
+                editor_values=["Красный", "Зеленый"],
+                t=220,
+            ),
+            _click_fact(text="Синий", choice_value="Синий", t=300),
+            # Следующий клик приходит до очередного editor_state — растущий
+            # кортеж всё равно удерживается, а не затирается строкой "Синий".
+            _click_fact(text="Белый", choice_value="Белый", t=400),
+            _editor_state_fact(
+                editor_css_path=cell,
+                editor_values=["Красный", "Зеленый", "Синий", "Белый"],
+                t=450,
+            ),
+        ]
+    )
+
+    clicks = [step for step in result.steps if step.type is StepType.CLICK]
+    assert [step.before_value for step in clicks] == [
+        "",
+        "Красный",
+        ("Красный", "Зеленый"),
+        ("Красный", "Зеленый", "Синий"),
+    ]
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+        editor_final_states=dict(result.editor_final_states),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        ("", "Красный"),
+        ("Красный", ("Красный", "Зеленый")),
+        (("Красный", "Зеленый"), ("Красный", "Зеленый", "Синий")),
+        (
+            ("Красный", "Зеленый", "Синий"),
+            ("Красный", "Зеленый", "Синий", "Белый"),
+        ),
+    ]
+
+    # dblclick по уже заполненной мульти-ячейке берёт editor_values-кортеж,
+    # а не склеенную строку editor_value.
+    reopen = collect_result(
+        [
+            _double_click_fact(
+                text="Красный Зеленый",
+                css="div.cell_editable",
+                editor_css_path=cell,
+                editor_value="Красный Зеленый",
+                editor_values=["Красный", "Зеленый"],
+                t=100,
+            ),
+            _click_fact(text="Синий", choice_value="Синий", t=200),
+        ]
+    )
+    assert reopen.steps[1].before_value == ("Красный", "Зеленый")
+
+
+def test_collector_boolean_noop_click_does_not_create_editor_transition() -> None:
+    """Пункт 2: булев клик без смены состояния (before == after, например
+    клик по обёртке label без переключения input) не привязывается к редактору
+    и не создаёт ложную запись false→false в истории."""
+
+    cell = "body > div > div:nth-child(16)"
+    result = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="label.wrapper",
+                editor_css_path=cell,
+                choice_value="false",
+                choice_before="false",
+                t=100,
+            ),
+            _click_fact(
+                text=None,
+                css="input.checkbox",
+                editor_css_path=cell,
+                choice_value="true",
+                choice_before="false",
+                t=200,
+            ),
+        ]
+    )
+
+    assert result.steps[0].editor is None
+    assert result.steps[0].value is None
+    assert result.steps[0].before_value is None
+    assert result.steps[1].editor is not None
+    assert result.steps[1].before_value == "false"
+    assert result.steps[1].value == "true"
+
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("false", "true")]
+
+
+def test_collector_burst_sharing_one_ready_does_not_double_count_duration() -> None:
+    """Пункт 5b: серия быстрых действий с одной общей меткой ready не считает
+    перекрывающиеся интервалы многократно — сумма duration_ms шагов равна
+    общей длительности серии, а не кратно завышена."""
+
+    steps = collect_steps(
+        [
+            _click_fact(test_id="c1", text=None, t=1000),
+            _click_fact(test_id="c2", text=None, t=1400),
+            _click_fact(test_id="c3", text=None, t=1800),
+            _click_fact(test_id="c4", text=None, t=2200),
+            {"type": "ready", "t": 4000},
+        ]
+    )
+
+    assert [step.duration_ms for step in steps] == [400.0, 400.0, 400.0, 1800.0]
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+    assert scenario.duration_ms == 3000.0

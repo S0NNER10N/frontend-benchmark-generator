@@ -49,7 +49,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Final
 
 # RunAborted объявлен в core.benchmark (AD-8); импорт «вбок» внутри core сознателен:
@@ -68,6 +68,7 @@ from fbg.models.scenario import (
     TargetKind,
     ValueChange,
     WheelCoords,
+    _states_match,
     resolve_url,
     select_history_value,
 )
@@ -88,6 +89,18 @@ from fbg.platform.session import (
 #: калибровка на реальном портале — позже (Design Notes).
 DEFAULT_STEP_TIMEOUT_MS: Final = 5000
 _EDITOR_READ_TIMEOUT_MS: Final = 250
+
+
+@dataclass(frozen=True)
+class _ChoicePlan:
+    """План исполнения CLICK-шага редактора, вычисленный ``_next_choice``."""
+
+    step: Step
+    selected: str | tuple[str, ...]
+    cursor: int
+    current: str | tuple[str, ...] | None
+    use_chip_set: bool = False
+    boolean: bool = False
 
 #: Кап длительности зонда материализации, мс (follow-up V-1, тикет 16): когда у
 #: целевого шага (click/hover/select_option) все не-позиционные text/css цели
@@ -183,6 +196,10 @@ class Replayer:
         #: их состояние цепочка просит набором чипов, строкой или пустотой, и
         #: любое состояние исполняется точечно. Ставится в начале run_iteration.
         self._chip_editors: set[str] = set()
+        #: идентификаторы редакторов со списком выбора (не-boolean CLICK и
+        #: чиповые): только для них распознаются жесты открытия/закрытия списка,
+        #: чтобы текстовые ячейки и булевы чекбоксы не делали лишних чтений DOM.
+        self._popup_editors: set[str] = set()
         #: направление обхода цепочки значений текущей итерации (2.26/AC4):
         #: False — чётная итерация откатывает к записанному «до», True — нечётная
         #: ставит записанное «после». Ставится в начале run_iteration.
@@ -262,6 +279,12 @@ class Replayer:
         self._text_aliases = _text_aliases(scenario.steps)
         self._editors = _editors_for_replay(scenario)
         self._chip_editors = _chip_editor_ids(scenario)
+        self._popup_editors = _choice_popup_editor_ids(scenario, self._chip_editors)
+        popup_editors = {
+            editor_id: editor
+            for editor_id, editor in self._editors.items()
+            if editor_id in self._popup_editors
+        }
         self._cached_current.clear()
         # Курсор цепочки — состояние одной итерации: следующая итерация начинается
         # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
@@ -292,7 +315,7 @@ class Replayer:
                 previous is None or previous.type is StepType.DIALOG
             ):
                 raise RunAborted(f"шаг {number} (dialog): нет действия-триггера")
-            gesture_editor = _popup_gesture_editor(step, self._editors)
+            gesture_editor = _popup_gesture_editor(step, popup_editors)
             if gesture_editor is not None and gesture_editor in self._chip_editors:
                 _resolve_debug_log(
                     f"шаг {number}: editor={gesture_editor} — жест списка чиповой "
@@ -319,12 +342,15 @@ class Replayer:
                     f"мульти-ячейки без редактора пропускаю"
                 )
                 continue
+            stale_cache_keys = set(self._cached_current)
+            fresh_cached: str | None = None
             if gesture_editor is not None and not _popup_close_click(step):
                 gesture_editor_obj = self._editors[gesture_editor]
                 gesture_current = await self._read_editor_value(
                     gesture_editor_obj, None
                 )
                 self._cached_current[gesture_editor] = gesture_current
+                fresh_cached = gesture_editor
                 _resolve_debug_log(
                     f"шаг {number}: жест открытия списка — состояние ячейки "
                     f"прочитано до открытия"
@@ -343,6 +369,9 @@ class Replayer:
                         f"шаг {number}: editor={gesture_editor} — цепочке нужен "
                         "закрытый список, жест открытия пропускаю"
                     )
+                    for key in stale_cache_keys:
+                        if key != fresh_cached:
+                            self._cached_current.pop(key, None)
                     continue
             dialog_response = (
                 _dialog_response(next_step, number + 1)
@@ -368,6 +397,12 @@ class Replayer:
                 dialog_response=dialog_response,
                 next_step=next_step,
             )
+            # Кэш предчтения живёт ровно один шаг: если следующий шаг после
+            # жеста открытия его не потребил, сбрасываем, чтобы более поздний
+            # шаг не получил устаревшее значение.
+            for key in stale_cache_keys:
+                if key != fresh_cached:
+                    self._cached_current.pop(key, None)
             self._completed_steps.append(timing)
             if self._observer is not None:
                 self._observer.on_step(timing)
@@ -428,10 +463,7 @@ class Replayer:
                 ready_s += await self._execute_navigate(step, number)
             elif step.type is StepType.CLICK:
                 editor = self._editors.get(step.editor) if step.editor is not None else None
-                choice: (
-                    tuple[Step, str | tuple[str, ...], int, str | tuple[str, ...] | None]
-                    | None
-                ) = None
+                choice: _ChoicePlan | None = None
                 settled = True
                 if editor is not None and step.value is not None:
                     choice_started = time.perf_counter()
@@ -440,36 +472,42 @@ class Replayer:
                     settled = choice is not None
                 if not settled:
                     _resolve_debug_log(f"шаг {number}: исполнение не требуется — пропуск")
-                elif choice is not None and editor is not None and (
-                    isinstance(choice[1], tuple) or editor.id in self._chip_editors
-                ):
+                    wait_after = False
+                elif choice is not None and editor is not None and choice.use_chip_set:
                     # Модель наборов (2.26): цепочка запросила состояние
-                    # мульти-ячейки — набор чипов, одиночное значение или
-                    # пустоту. Клик по одной опции состояние набора не задаёт
-                    # (опция лишь добавляет чип), поэтому шаг исполняется
+                    # мульти-ячейки (набор чипов, одиночное значение или
+                    # пустоту) либо точечное стирание. Клик по одной опции
+                    # состояние набора не задаёт, поэтому шаг исполняется
                     # точечно: снять лишние чипы, добавить недостающие.
+                    # Готовность страницы ждётся один раз внутри _execute_chip_set
+                    # (до перечитывания) и честно относится в ready_s.
                     chip_editor = editor
-                    target_set = choice[1]
+                    target_set = choice.selected
                     _resolve_debug_log(
                         f"шаг {number}: editor={chip_editor.id} запрошено состояние "
                         f"{target_set!r} — точечное движение по чипам"
                     )
-                    action_s += await _measure_s(
-                        lambda: self._execute_chip_set(
-                            chip_editor, target_set, number, current=choice[3]
-                        )
+                    chip_action_s, chip_ready_s = await self._execute_chip_set(
+                        chip_editor,
+                        target_set,
+                        number,
+                        current=choice.current,
+                        wait_after=wait_after,
                     )
-                    self._editor_cursors[chip_editor.id] = choice[2]
+                    action_s += chip_action_s
+                    ready_s += chip_ready_s
+                    wait_after = False
+                    self._editor_cursors[chip_editor.id] = choice.cursor
                 else:
-                    choice_step = choice[0] if choice is not None else step
-                    boolean = step.before_value in {"true", "false"} and step.value in {
-                        "true",
-                        "false",
-                    }
+                    choice_step = choice.step if choice is not None else step
+                    boolean = choice.boolean if choice is not None else (
+                        step.before_value in {"true", "false"}
+                        and step.value in {"true", "false"}
+                    )
                     if (
                         choice is not None
                         and editor is not None
-                        and choice[1]
+                        and choice.selected
                         and not boolean
                     ):
                         # Список закрыт перед чтением состояния (_read_editor_value),
@@ -491,8 +529,9 @@ class Replayer:
                         if target.kind is TargetKind.TEXT
                     )
                     click_started = time.perf_counter()
+                    toast_skipped = False
                     try:
-                        await self._execute_targeted(
+                        executed = await self._execute_targeted(
                             choice_step,
                             number,
                             lambda t, hint: _dispatch_choice(
@@ -505,16 +544,47 @@ class Replayer:
                             ),
                             hint_override=_chain_hint(step),
                         )
+                        if not executed:
+                            toast_skipped = True
+                            wait_after = False
                     except RunAborted:
                         if not _is_toast_click(step):
                             raise
                         _resolve_debug_log(
                             f"шаг {number}: ephemeral toast отсутствует — пропуск"
                         )
+                        toast_skipped = True
+                        wait_after = False
                     finally:
                         action_s += time.perf_counter() - click_started
-                    if choice is not None and choice_step.editor is not None:
-                        self._editor_cursors[choice_step.editor] = choice[2]
+                    if (
+                        not toast_skipped
+                        and choice is not None
+                        and choice_step.editor is not None
+                    ):
+                        if (
+                            boolean
+                            and editor is not None
+                            and dialog_response is None
+                        ):
+                            if wait_after:
+                                ready_s += await self._wait_after_action(number)
+                                wait_after = False
+                            verify_started = time.perf_counter()
+                            applied = await self._read_editor_value(
+                                replace(editor, targets=step.targets),
+                                _chain_hint(step),
+                            )
+                            action_s += time.perf_counter() - verify_started
+                            if applied is not None and not _states_match(
+                                applied, choice.selected
+                            ):
+                                raise RunAborted(
+                                    f"шаг {number}: editor={editor.id} состояние "
+                                    f"чекбокса не применилось: цель "
+                                    f"{choice.selected!r}, прочитано {applied!r}"
+                                )
+                        self._editor_cursors[choice_step.editor] = choice.cursor
             elif step.type is StepType.DOUBLE_CLICK:
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
@@ -740,7 +810,7 @@ class Replayer:
 
     async def _next_choice(
         self, step: Step, editor: Editor, number: int
-    ) -> tuple[Step, str | tuple[str, ...], int, str | tuple[str, ...] | None] | None:
+    ) -> _ChoicePlan | None:
         boolean = step.before_value in {"true", "false"} and step.value in {"true", "false"}
         state_targets = step.targets if boolean else editor.targets
         current = await self._read_editor_value(
@@ -761,7 +831,13 @@ class Replayer:
                 f"выбор editor={editor.id}: шаг {number}, текущее={current!r}, "
                 f"запрошен набор {selected!r}, прямо={self._chain_forward}"
             )
-            return step, selected, cursor, current
+            return _ChoicePlan(
+                step=step,
+                selected=selected,
+                cursor=cursor,
+                current=current,
+                use_chip_set=True,
+            )
         # 2.26/AC3: у редактора, все записи истории которого есть стирания,
         # именованная опция не записана вовсе — цепочке нечем назвать
         # состояние, кроме пустого. Без этого ограничения она возвращает
@@ -784,13 +860,37 @@ class Replayer:
             f"выбор editor={editor.id}: шаг {number}, текущее={current!r}, "
             f"выбрано={selected!r}, прямо={self._chain_forward}"
         )
+        if boolean:
+            # Чекбокс — переключатель (toggle): если он уже в целевом
+            # состоянии (например, из-за записанной пары false→false), клик
+            # инвертирует его в неверное состояние. Пропускаем без клика.
+            if current is not None and _states_match(current, selected):
+                _resolve_debug_log(
+                    f"шаг {number}: editor={editor.id} уже в состоянии "
+                    f"{current!r} — переключение пропускаю"
+                )
+                self._editor_cursors[editor.id] = cursor
+                return None
+            return _ChoicePlan(
+                step=replace(step, value=selected),
+                selected=selected,
+                cursor=cursor,
+                current=current,
+                boolean=True,
+            )
         legacy_single = (
             step.before_value is None
             and len(editor.history) == 1
             and editor.history[0].before == editor.history[0].after
         )
-        if boolean or legacy_single:
-            return replace(step, value=selected), selected, cursor, current
+        if legacy_single:
+            return _ChoicePlan(
+                step=replace(step, value=selected),
+                selected=selected,
+                cursor=cursor,
+                current=current,
+                use_chip_set=editor.id in self._chip_editors,
+            )
         # 2.26/AC5: пустое состояние исполняется стиранием поля, а не кликом по
         # пустому тексту. Именованное значение всегда достижимо выбором опции,
         # пустота — только стиранием, поэтому ветки расходятся именно по
@@ -804,11 +904,18 @@ class Replayer:
                     f"шаг {number}: editor={editor.id} уже пуст — стирать нечего, "
                     "действие пропускаю"
                 )
+                self._editor_cursors[editor.id] = cursor
                 return None
             # Шаг, записанный стиранием, уже несёт крестики, которые нажал
             # пользователь, — они точнее любого синтезированного пути.
             if not step.value:
-                return step, selected, cursor, current
+                return _ChoicePlan(
+                    step=step,
+                    selected=selected,
+                    cursor=cursor,
+                    current=current,
+                    use_chip_set=editor.id in self._chip_editors,
+                )
             clear_target = _editor_clear_target(editor)
             if clear_target is None:
                 _resolve_debug_log(
@@ -816,19 +923,27 @@ class Replayer:
                     f"ячейки editor={editor.id} не css-путь — стирание "
                     f"синтезировать нечем, исполняю записанное действие шага"
                 )
-                return step, selected, cursor, current
+                return _ChoicePlan(
+                    step=step,
+                    selected=selected,
+                    cursor=cursor,
+                    current=current,
+                    use_chip_set=editor.id in self._chip_editors,
+                )
             _resolve_debug_log(
                 f"шаг {number}: цепочка просит пустое состояние — "
                 f"стираю editor={editor.id} снятием чипов"
             )
-            # Стирание — снятие чипов, а не клик по опции: записанный жест уже
-            # открыл список ячейки, опция в открытом списке переключает чип
-            # произвольно (прогон 10), а крестик чипа под открытым списком
-            # скрыт. Снятие точечное (JS-первым), записанные цели шага в
-            # переборе стирания не участвуют.
-            await self._execute_chip_set(editor, "", number, current=current)
-            self._editor_cursors[editor.id] = cursor
-            return None
+            # Стирание — снятие чипов через единую ветку _execute_chip_set:
+            # записанные цели шага в переборе не участвуют, ожидание готовности
+            # выполняется один раз и относится в ready_s.
+            return _ChoicePlan(
+                step=step,
+                selected="",
+                cursor=cursor,
+                current=current,
+                use_chip_set=True,
+            )
         preferred = [
             Target(TargetKind.TEXT, selected),
             Target(TargetKind.LABEL, selected),
@@ -844,7 +959,13 @@ class Replayer:
             else ()
         )
         targets = tuple(preferred + [target for target in original if target not in preferred])
-        return replace(step, targets=targets, value=selected), selected, cursor, current
+        return _ChoicePlan(
+            step=replace(step, targets=targets, value=selected),
+            selected=selected,
+            cursor=cursor,
+            current=current,
+            use_chip_set=editor.id in self._chip_editors,
+        )
 
     async def _execute_chip_set(
         self,
@@ -853,7 +974,8 @@ class Replayer:
         number: int,
         *,
         current: str | tuple[str, ...] | None = None,
-    ) -> None:
+        wait_after: bool = True,
+    ) -> tuple[float, float]:
         """Точечное движение мульти-ячейки к целевому состоянию (2.26).
 
         Цепочка (``select_history_value``) возвращает состояние ячейки как
@@ -865,10 +987,16 @@ class Replayer:
 
         ``current`` — состояние, уже прочитанное цепочкой: при открытом списке
         живое чтение отдаёт '' и повторное чтение здесь соврало бы о наборе.
+        Возвращает ``(action_s, ready_s)`` — время действий и единственного
+        ожидания готовности после них.
         """
 
+        action_s = 0.0
+        ready_s = 0.0
         if current is None:
+            read_started = time.perf_counter()
             current = await self._read_editor_value(editor, None)
+            action_s += time.perf_counter() - read_started
         current_set = _chip_set(current)
         target_set = _chip_set(target)
         if current_set == target_set:
@@ -876,7 +1004,7 @@ class Replayer:
                 f"шаг {number}: editor={editor.id} уже в наборе "
                 f"{sorted(target_set)!r} — пропускаю"
             )
-            return
+            return action_s, ready_s
         to_remove = sorted(current_set - target_set)
         to_add = sorted(target_set - current_set)
         _resolve_debug_log(
@@ -886,22 +1014,29 @@ class Replayer:
         # Сначала снимаем лишние чипы (крестики), затем добавляем недостающие
         # (опции): снятие первым гарантирует, что добавления не упрутся в
         # предел ёмкости набора в ячейке.
+        mutate_started = time.perf_counter()
         for chip in to_remove:
             await self._click_chip_cross(editor, chip, number)
         for chip in to_add:
             await self._click_chip_option(editor, chip, number)
+        action_s += time.perf_counter() - mutate_started
         # Перечитывание набора после точечного движения (правка 2.26): клик по
         # ячейке и промах по опции проходят как «ИСПОЛНЕН», а состояние ячейки
         # не меняется — цепочка замирает и итерация молча повторяет одно и то
         # же состояние. Расхождение прочитанного набора с целевым — явный срыв
-        # итерации, а не тихий no-op.
-        await self._wait_after_action(number)
+        # итерации, а не тихий no-op. Ожидание готовности одно — оно возвращается
+        # в ready_s вызывающего, повторного барьера после шага нет.
+        if wait_after:
+            ready_s += await self._wait_after_action(number)
+        verify_started = time.perf_counter()
         applied = _chip_set(await self._read_editor_value(editor, None))
+        action_s += time.perf_counter() - verify_started
         if applied != target_set:
             raise RunAborted(
                 f"шаг {number}: editor={editor.id} состояние не применилось: "
                 f"цель {sorted(target_set)!r}, прочитано {sorted(applied)!r}"
             )
+        return action_s, ready_s
 
     async def _click_chip_cross(self, editor: Editor, chip: str, number: int) -> None:
         """Снять чип: клик по крестику очистки внутри ячейки (2.26).
@@ -1081,7 +1216,7 @@ class Replayer:
         perform: Callable[[Target, str | None], Awaitable[None]],
         *,
         hint_override: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Перебор целей строго в порядке массива (порядок записи = приоритет).
 
         Перед циклом — зонд материализации (follow-up V-1): когда у целевого
@@ -1154,7 +1289,7 @@ class Replayer:
                 targets = (exact, *(target for target in targets if target != exact))
         if _is_toast_click(step) and not await self._navigation.targets_present(targets):
             _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск без зонда")
-            return
+            return False
         await self._materialize_probe(step, number, targets)
         hint = _chain_hint(step) if hint_override is None else hint_override
         document = _document_note(self._navigation)
@@ -1198,7 +1333,7 @@ class Replayer:
                 _resolve_debug_log(
                     f"шаг {number}: кандидат {target.kind.value}={target.value!r} ИСПОЛНЕН"
                 )
-                return
+                return True
             except (TargetNotFound, StrictAmbiguity) as exc:
                 if isinstance(exc, TargetNotFound) and target.kind is not TargetKind.CSS:
                     semantic_missed = True
@@ -1478,9 +1613,10 @@ _OPTION_TARGET_MARKERS = ("option-text", "options-item")
 
 def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
     """Записанный жест списка ячейки без редактора и без значения: клик или
-    двойной клик, чья цель — css-путь ячейки редактора (открытие бьёт по телу
-    или иконке ячейки, закрытие — по контейнеру списка с ячейкой второй целью).
-    Возвращает идентификатор редактора-владельца ячейки жеста или None."""
+    двойной клик, чья цель — сама ячейка редактора или её потомок (открытие
+    бьёт по телу или иконке ячейки, закрытие — по контейнеру списка внутри
+    ячейки). Предки ячейки (например, фон страницы ``div.space``) жестом не
+    считаются."""
 
     if step.editor is not None or step.value is not None:
         return None
@@ -1496,9 +1632,31 @@ def _popup_gesture_editor(step: Step, editors: dict[str, Editor]) -> str | None:
     cell = cells[0]
     for editor_id, editor in editors.items():
         path = editor.targets[0].value if editor.targets else None
-        if path and (cell.startswith(path) or path.startswith(cell)):
+        if path and (cell == path or cell.startswith(f"{path} ")):
             return editor_id
     return None
+
+
+def _choice_popup_editor_ids(
+    scenario: Scenario, chip_editors: set[str]
+) -> set[str]:
+    """Редакторы, у которых есть выпадающий список выбора: не-булевы CLICK-
+    редакторы и все чиповые редакторы. Текстовые ``type``-ячейки, булевы
+    чекбоксы и нативные ``select`` сюда не входят."""
+
+    ids = set(chip_editors)
+    for step in scenario.steps:
+        if (
+            step.type is StepType.CLICK
+            and step.editor is not None
+            and step.value is not None
+            and not (
+                step.before_value in {"true", "false"}
+                and step.value in {"true", "false"}
+            )
+        ):
+            ids.add(step.editor)
+    return ids
 
 
 def _chain_needs_closed_popup(
@@ -1624,7 +1782,12 @@ def _click_final_after(
     if before_set and value_set < before_set:
         return value
     combined = before_set | value_set
-    if _chip_set(stored) == combined:
+    stored_set = _chip_set(stored)
+    # Записанный финальный срез (MutationObserver) сохраняем, если он содержит
+    # и предыдущее состояние, и только что добавленную опцию (например, 4 чипа
+    # при промежуточном before="Синий" и value="Белый"): отбрасываем только
+    # действительно устаревший срез, в котором нет кликнутой опции.
+    if stored_set and value_set <= stored_set and before_set <= stored_set:
         return stored
     if len(combined) == 1:
         return next(iter(combined))
