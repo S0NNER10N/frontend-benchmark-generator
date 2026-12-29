@@ -336,23 +336,27 @@ def select_history_value(
     *,
     forward: bool = False,
 ) -> tuple[str | tuple[str, ...], int]:
-    """Выбирает переход истории, двигаясь от последней записи к первой.
+    """Выбирает переход истории в направлении текущей итерации прогона.
 
     Направление задаётся чётностью итерации прогона (2.26/AC4): чётная итерация
-    идёт вспять и откатывает значение к ``before``, нечётная — вперёд и ставит
-    ``after``. Приоритет ветвей, а не их наличие: если состояние не совпадает ни
-    с одной записью в выгодную сторону, берётся первая совпадающая в другую —
-    откатывать уже откатанное смысла нет, повтор не должен превращаться в no-op.
-    Сопоставление — по каноническому ключу состояния (_states_match): набор чипов
-    мульти-ячейки совпадает с записанным набором независимо от порядка, одиночное
-    значение — с записанным одиночным (модель наборов, 2.26). Возвращает выбранное
-    значение (строка или набор чипов) и курсор предыдущей записи по кругу.
+    идёт вспять (от последней записи к первой, шаг -1) и откатывает значение к
+    ``before``, нечётная — вперёд (от первой записи к последней, шаг +1) и
+    ставит ``after``. Приоритет ветвей, а не их наличие: если состояние не
+    совпадает ни с одной записью в выгодную сторону, берётся первая совпадающая
+    в другую — откатывать уже откатанное смысла нет, повтор не должен
+    превращаться в no-op. Сопоставление — по каноническому ключу состояния
+    (_states_match): набор чипов мульти-ячейки совпадает с записанным набором
+    независимо от порядка, одиночное значение — с записанным одиночным (модель
+    наборов, 2.26). Возвращает выбранное значение (строка или набор чипов) и
+    курсор следующей записи по кругу в направлении обхода.
     """
 
     if not history:
         raise ValueError("история редактора пуста")
-    start = (len(history) - 1 if cursor is None else cursor) % len(history)
-    indices = [(start - offset) % len(history) for offset in range(len(history))]
+    step = 1 if forward else -1
+    default_start = 0 if forward else len(history) - 1
+    start = (default_start if cursor is None else cursor) % len(history)
+    indices = [(start + step * offset) % len(history) for offset in range(len(history))]
     if current is not None:
         undo = [
             (index, history[index].before)
@@ -365,11 +369,12 @@ def select_history_value(
             if _states_match(history[index].before, current)
         ]
         for index, value in (redo if forward else undo):
-            return value, (index - 1) % len(history)
+            return value, (index + step) % len(history)
         for index, value in (undo if forward else redo):
-            return value, (index - 1) % len(history)
+            return value, (index + step) % len(history)
     change = history[start]
-    return change.before, (start - 1) % len(history)
+    fallback = change.after if forward else change.before
+    return fallback, (start + step) % len(history)
 
 
 @dataclass(frozen=True)
@@ -488,6 +493,12 @@ def serialize_scenario(scenario: Scenario) -> str:
     if scenario.saves:
         if scenario.schema_version < 8:
             raise ValueError("saves требует schema_version=8 или новее")
+        for position, save in enumerate(scenario.saves):
+            if not 0 <= save.step < len(scenario.steps):
+                raise ValueError(
+                    f"saves[{position}].step={save.step} вне диапазона шагов "
+                    f"0..{len(scenario.steps) - 1}"
+                )
         payload["saves"] = [
             {
                 "step": save.step,
@@ -860,12 +871,24 @@ def _parse_value_change(
     editor_id: str, position: int, raw: object, schema_version: int
 ) -> ValueChange:
     where = f"editors.{editor_id}.history[{position}]"
-    allowed = {"before", "after", "saved"} if schema_version >= 8 else {"before", "after"}
-    if not isinstance(raw, dict) or frozenset(raw) - allowed:
+    required = frozenset({"before", "after"})
+    allowed = (
+        frozenset({"before", "after", "saved"}) if schema_version >= 8 else required
+    )
+    if not isinstance(raw, dict):
         raise ScenarioValidationError(
             f"{where} допускает поля before, after"
             + (", saved в schema_version=8+" if schema_version >= 8 else "")
         )
+    keys = frozenset(raw)
+    if keys - allowed:
+        raise ScenarioValidationError(
+            f"{where} допускает поля before, after"
+            + (", saved в schema_version=8+" if schema_version >= 8 else "")
+        )
+    if not required <= keys:
+        missing = ", ".join(sorted(required - keys))
+        raise ScenarioValidationError(f"{where} требует обязательные поля: {missing}")
     change = cast(dict[str, object], raw)
     before = _parse_state(editor_id, position, "before", change["before"])
     after = _parse_state(editor_id, position, "after", change["after"])

@@ -843,6 +843,30 @@ def test_nonempty_segment_does_not_probe_document(
     assert session.diagnostics_calls == 0
 
 
+def test_segment_with_only_save_responses_still_prints_document_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Тикет 2.25 + слой сохранений v8: фоновые сетевые save_response приходят
+    из Playwright, а не из инжектированного скрипта документа. Если в сегменте
+    нет ни одного факта из документа, зонд диагностики всё равно вызывается."""
+
+    background = (
+        {"type": "save_response", "status": 200, "method": "POST", "t": 100},
+    )
+    captured = _install_fakes(monkeypatch, [(), background])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "quit"])
+    code = _run_record(monkeypatch, tmp_path, "recorded.json")
+    out = capsys.readouterr().out
+    session: FakeRecordSession = captured["session"]
+    assert code == 0
+    assert "save_response 1" in out
+    assert (
+        "Диагностика записываемого документа: "
+        "адрес https://portal.example/index.html"
+    ) in out
+    assert session.diagnostics_calls == 1
+
+
 def test_document_diagnostics_failure_keeps_record_loop(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

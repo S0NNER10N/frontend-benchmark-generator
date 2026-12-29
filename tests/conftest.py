@@ -15,7 +15,13 @@ from pathlib import Path
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from fbg.models.scenario import Target, TargetKind, ValueChange, WheelEvent
+from fbg.models.scenario import (
+    Target,
+    TargetKind,
+    ValueChange,
+    WheelEvent,
+    select_history_value,
+)
 from fbg.platform.injection import RECORD_BINDING_NAME, SPA_BINDING_NAME
 from fbg.platform.session import ActionFailed, NavigationFailed, TargetNotFound
 
@@ -636,19 +642,11 @@ class FakeGateway:
         current = self.field_values.get(key)
         next_cursor: int | None = None
         if editor_history is not None:
-            history = tuple(editor_history)
-            if not history:
+            if not editor_history:
                 raise ActionFailed("история редактора пуста")
-            start = (len(history) - 1 if editor_cursor is None else editor_cursor) % len(history)
-            indices = [(start - offset) % len(history) for offset in range(len(history))]
-            undo = [i for i in indices if history[i].after == current]
-            redo = [i for i in indices if history[i].before == current]
-            preferred = redo if forward else undo
-            fallback = undo if forward else redo
-            index = next(iter(preferred), next(iter(fallback), start))
-            change = history[index]
-            raw_selected = change.before if change.after == current else change.after
-            next_cursor = (index - 1) % len(history)
+            raw_selected, next_cursor = select_history_value(
+                editor_history, current, editor_cursor, forward=forward
+            )
         else:
             raw_selected = (
                 before_value if current == value and before_value is not None else value

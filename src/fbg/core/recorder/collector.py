@@ -43,6 +43,7 @@ from .facts import (
     _FACT_WHEEL,
     _drag_coords_of,
     _epoch_of,
+    _fact_int_field,
     _fact_str,
     _fact_time_of,
     _utf8_clean,
@@ -82,6 +83,50 @@ _FAST_CLICK_WINDOW_MS: Final[int] = 500
 _SAVE_TRIGGER_TARGETS: Final[frozenset[tuple[TargetKind, str]]] = frozenset(
     {(TargetKind.LABEL, "Сохранить"), (TargetKind.TEXT, "Сохранить")},
 )
+#: HTTP-методы мутирующих запросов сохранения: чтения (GET/HEAD/OPTIONS) не
+#: сопоставляются с триггером сохранения.
+_SAVE_HTTP_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+#: Допуск расхождения часов/округления между меткой клика и сетевого запроса, мс.
+_SAVE_CLOCK_SKEW_MS: Final[int] = 50
+#: Окно сопоставления клика сохранения с началом сетевого запроса (или ответом,
+#: когда request_t не передан), мс: просроченный немой клик не перехватывает
+#: более поздний запрос.
+_SAVE_RESPONSE_WINDOW_MS: Final[int] = 30_000
+
+
+def _match_save_response(
+    pending_saves: list[tuple[int, int | None, tuple[Target, ...]]],
+    request_t: int | None,
+    response_t: int | None,
+) -> int | None:
+    """Индекс подходящего ожидания клика-триггера для сетевого ответа (v8).
+
+    Отбрасывает ответы запросов, начавшихся до клика, и просроченные ожидания
+    старше ``_SAVE_RESPONSE_WINDOW_MS``. При известном ``request_t`` выбирает
+    позднейшее допустимое ожидание (чтобы немой ранний клик не перехватывал
+    ответ следующего нажатия); без ``request_t`` — старейшее допустимое (FIFO).
+    """
+
+    eligible: list[int] = []
+    for pos, (_anchor, trigger_t, _targets) in enumerate(pending_saves):
+        if trigger_t is not None:
+            if request_t is not None:
+                if request_t + _SAVE_CLOCK_SKEW_MS < trigger_t:
+                    continue
+                if request_t - trigger_t > _SAVE_RESPONSE_WINDOW_MS:
+                    continue
+            if response_t is not None:
+                if response_t + _SAVE_CLOCK_SKEW_MS < trigger_t:
+                    continue
+                if (
+                    request_t is None
+                    and response_t - trigger_t > _SAVE_RESPONSE_WINDOW_MS
+                ):
+                    continue
+        eligible.append(pos)
+    if not eligible:
+        return None
+    return eligible[-1] if request_t is not None else eligible[0]
 
 #: Булево choice_value — контрол-чекбокс отдаёт собственное checked-состояние
 #: (choiceValue инъекции: String(before !== 'true')). Это состояние самого
@@ -419,8 +464,54 @@ def _classify(
         scroll_coords = None
         scroll_targets = ()
 
+    def register_save_trigger(
+        anchor: int, trigger_t: int | None, targets: tuple[Target, ...]
+    ) -> None:
+        """Регистрирует ожидание ответа на клик-триггер сохранения.
+
+        При сворачивании быстрого двойного клика на один якорь обновляет уже
+        открытое ожидание того же шага вместо создания дубля (иначе один ответ
+        оставит второе ожидание со статусом unknown поверх resolved-исхода).
+        """
+
+        for pos, (existing_anchor, _existing_t, _existing_targets) in enumerate(
+            pending_saves
+        ):
+            if existing_anchor == anchor:
+                pending_saves[pos] = (anchor, trigger_t, targets)
+                return
+        pending_saves.append((anchor, trigger_t, targets))
+
+    def rebind_save_anchor(old_anchor: int, new_anchor: int) -> None:
+        """Переносит привязку событий сохранения при поглощении клика в dblclick."""
+
+        if old_anchor == new_anchor:
+            return
+        rebound_pending: list[tuple[int, int | None, tuple[Target, ...]]] = []
+        seen_new = False
+        for anchor, trigger_t, targets in pending_saves:
+            mapped = new_anchor if anchor == old_anchor else anchor
+            if mapped == new_anchor:
+                if seen_new:
+                    continue
+                seen_new = True
+            rebound_pending.append((mapped, trigger_t, targets))
+        pending_saves[:] = rebound_pending
+        for pos, (anchor, trigger_t, response_t, outcome, targets) in enumerate(
+            resolved_saves
+        ):
+            if anchor == old_anchor:
+                resolved_saves[pos] = (
+                    new_anchor,
+                    trigger_t,
+                    response_t,
+                    outcome,
+                    targets,
+                )
+
     def discard_constituent_clicks(
         targets: tuple[Target, ...],
+        dblclick_anchor: int,
     ) -> tuple[int | None, Transition]:
         """Сворачивает составляющие и возвращает начало жеста и его исход."""
 
@@ -428,9 +519,11 @@ def _classify(
         started_t: int | None = None
         transition = Transition.NONE
         remove_previous = False
+        absorbed_anchors: list[int] = []
         if pending is not None:
             if pending.step_type is StepType.CLICK and pending.targets == targets:
                 started_t = pending.started_t
+                absorbed_anchors.append(pending.anchor)
                 if finished and last_click_index is not None:
                     previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
                     # Составляющая, соседняя с dblclick, — ПОСЛЕДНИЙ клик-факт
@@ -455,6 +548,7 @@ def _classify(
                             and 0 <= constituent_t - previous_t <= _FAST_CLICK_WINDOW_MS
                         )
                         if remove_previous:
+                            absorbed_anchors.append(previous_anchor)
                             if previous_started_t is not None and (
                                 started_t is None or previous_started_t < started_t
                             ):
@@ -464,7 +558,7 @@ def _classify(
             else:
                 close_pending()
         elif finished:
-            _previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+            previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
             current_t = _fact_time_of(fact)
             if (
                 previous_step.type is StepType.CLICK
@@ -477,10 +571,13 @@ def _classify(
                 )
             ):
                 remove_previous = True
+                absorbed_anchors.append(previous_anchor)
                 started_t = previous_started_t
                 transition = Transition.SPA
         if remove_previous:
             finished.pop()
+        for absorbed in absorbed_anchors:
+            rebind_save_anchor(absorbed, dblclick_anchor)
         return started_t, transition
 
     def absorb_open_steps_full() -> bool:
@@ -574,17 +671,25 @@ def _classify(
                     editor_final_states[state_editor] = tuple(editor_state_values)
             continue
         if fact_type == _FACT_SAVE_RESPONSE:
-            # Слой сохранений v8: исход старейшего ожидания клика-триггера.
-            # Ответ без ожидания ни к чему не относим: xhr/fetch-запросы
-            # чтения (фильтры, подгрузки справочников) приходят тем же потоком.
-            seen_fact = True
+            # Слой сохранений v8: сопоставление мутирующего xhr/fetch-ответа с
+            # открытым ожиданием клика-триггера с учётом HTTP-метода и окна
+            # времени. Транспортный факт не меняет seen_fact (чтобы сетевой
+            # шум до doc_start не синтезировал ложный navigate).
             status = fact.get("status")
-            if pending_saves and isinstance(status, int):
-                anchor, trigger_t, targets = pending_saves.pop(0)
-                outcome = "success" if 200 <= status < 400 else "failure"
-                resolved_saves.append(
-                    (anchor, trigger_t, _fact_time_of(fact), outcome, targets)
-                )
+            if "method" in fact:
+                method = fact.get("method")
+                if not isinstance(method, str) or method.upper() not in _SAVE_HTTP_METHODS:
+                    continue
+            if pending_saves and type(status) is int:
+                response_t = _fact_time_of(fact)
+                request_t = _fact_int_field(fact, "request_t")
+                match_pos = _match_save_response(pending_saves, request_t, response_t)
+                if match_pos is not None:
+                    anchor, trigger_t, targets = pending_saves.pop(match_pos)
+                    outcome = "success" if 200 <= status < 400 else "failure"
+                    resolved_saves.append(
+                        (anchor, trigger_t, response_t, outcome, targets)
+                    )
             continue
         if fact_type == _FACT_SPA:
             if pending is None:
@@ -597,11 +702,6 @@ def _classify(
         elif fact_type == _FACT_CLICK:
             targets = _interaction_targets(fact)
             if targets:
-                if any(
-                    (target.kind, target.value) in _SAVE_TRIGGER_TARGETS
-                    for target in targets
-                ):
-                    pending_saves.append((index, _fact_time_of(fact), tuple(targets)))
                 # Правило значимости наведения перед кликом (решение
                 # CHECKPOINT-опроса 2026-11-20, вариант «в»): серия к тем же
                 # целям отбрасывается — клик сам достигает hover-состояния при
@@ -641,6 +741,13 @@ def _classify(
                     click_started_t = pending.started_t
                     pending = None
                 close_pending()  # исходов не наблюдалось — остаётся none
+                if any(
+                    (target.kind, target.value) in _SAVE_TRIGGER_TARGETS
+                    for target in targets
+                ):
+                    register_save_trigger(
+                        click_anchor, _fact_time_of(fact), tuple(targets)
+                    )
                 choice_value = _fact_str(fact, "choice_value")
                 choice_before = _fact_str(fact, "choice_before")
                 own_editor = (
@@ -755,7 +862,9 @@ def _classify(
                 else:
                     close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
                 close_scroll_series(Transition.NONE)
-                constituent_t, constituent_transition = discard_constituent_clicks(targets)
+                constituent_t, constituent_transition = discard_constituent_clicks(
+                    targets, index
+                )
                 active_editor = (
                     assign_editor(targets, fact)
                     if isinstance(fact.get("editor_css_path"), str)
@@ -1003,20 +1112,23 @@ def _classify(
         steps.append(replace(step, duration_ms=duration_ms))
     #: События сохранения по якорю триггера: разрешённые ответом и оставшиеся
     #: ожидания с неизвестным исходом; порядок — хронологический по якорю.
+    #: Якоря без материализованного шага не попадают в saves — шаг обязан быть
+    #: валидным индексом 0..len(steps)-1 (инвариант _parse_saves).
     save_rows: dict[int, tuple[int | None, int | None, str, tuple[Target, ...]]] = {
         anchor: (trigger_t, response_t, outcome, targets)
         for anchor, trigger_t, response_t, outcome, targets in resolved_saves
     }
     for anchor, trigger_t, targets in pending_saves:
-        save_rows[anchor] = (trigger_t, None, "unknown", targets)
+        save_rows.setdefault(anchor, (trigger_t, None, "unknown", targets))
     saves = tuple(
         SaveEvent(
-            step=anchor_positions.get(anchor, len(steps)),
+            step=anchor_positions[anchor],
             targets=targets,
             timestamp=float(response_t if response_t is not None else (trigger_t or 0.0)),
             outcome=outcome,
         )
         for anchor, (trigger_t, response_t, outcome, targets) in sorted(save_rows.items())
+        if anchor in anchor_positions
     )
     return CollectionResult(
         tuple(steps),

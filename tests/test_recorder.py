@@ -3438,3 +3438,116 @@ def test_build_scenario_without_saves_keeps_whole_history() -> None:
         for change in scenario.editors[0].history
     ] == [("20", "30", None), ("30", "8", None), ("8", "85", None)]
     assert scenario.saves == ()
+
+
+def test_collector_folded_fast_save_click_keeps_valid_step_index_and_roundtrips() -> None:
+    """Быстрый двойной вложенный клик по «Сохранить» сворачивается в один шаг:
+    событие сохранения ссылается на индекс этого шага (< len(steps)), не
+    перезаписывается статусом unknown и переживает serialize → parse."""
+
+    result = collect_result(
+        [
+            _click_fact(
+                t=100,
+                label="Сохранить",
+                text="Сохранить",
+                css="button.save",
+                css_path="body > div > button.save",
+            ),
+            _click_fact(
+                t=180,
+                label="Сохранить",
+                text="Сохранить",
+                css="span.save-label",
+                css_path="body > div > button.save > span.save-label",
+            ),
+            _save_response_fact(200, 240),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert [(save.step, save.outcome) for save in result.saves] == [(0, "success")]
+    scenario = build_scenario(
+        "/index.html",
+        Viewport(width=1280, height=800),
+        result.steps,
+        saves=result.saves,
+    )
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_collector_double_clicked_save_rebinds_anchor_to_double_click_step() -> None:
+    """Двойной клик по «Сохранить» поглощает составляющий клик в шаг
+    double_click: событие сохранения переносится на якорь double_click, а не
+    указывает за границы массива шагов."""
+
+    result = collect_result(
+        [
+            _click_fact(t=100, label="Сохранить", text="Сохранить", css="button.save"),
+            _double_click_fact(
+                t=160, label="Сохранить", text="Сохранить", css="button.save"
+            ),
+            _save_response_fact(200, 240),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert result.steps[0].type is StepType.DOUBLE_CLICK
+    assert [(save.step, save.outcome) for save in result.saves] == [(0, "success")]
+    scenario = build_scenario(
+        "/index.html",
+        Viewport(width=1280, height=800),
+        result.steps,
+        saves=result.saves,
+    )
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_collector_save_response_filters_method_and_timing() -> None:
+    """Сопоставление save_response учитывает HTTP-метод, время инициации
+    запроса и окно ожидания: GET/OPTIONS и pre-click in-flight POST не
+    перехватывают клик, просроченный немой клик не крадёт чужой POST, а
+    конкурентные ответы ложатся на свои клики по request_t."""
+
+    result = collect_result(
+        [
+            _save_click_fact(t=1_000),
+            # Чтение и preflight после клика игнорируются.
+            {"type": "save_response", "status": 200, "method": "GET", "t": 1_020, "request_t": 1_010},
+            {"type": "save_response", "status": 204, "method": "OPTIONS", "t": 1_025, "request_t": 1_015},
+            # In-flight POST, начавшийся до клика, не должен закрыть ожидание.
+            {"type": "save_response", "status": 500, "method": "POST", "t": 1_030, "request_t": 800},
+            # Реальный ответ на первый клик.
+            {"type": "save_response", "status": 200, "method": "POST", "t": 1_200, "request_t": 1_040},
+            # Немой клик (кнопка не послала запрос) + через 40 с посторонний POST.
+            _save_click_fact(t=2_000),
+            {"type": "save_response", "status": 200, "method": "POST", "t": 42_500, "request_t": 42_000},
+            # Два клика подряд: первый немой (50_000), второй шлёт POST (52_020).
+            _save_click_fact(t=50_000),
+            _save_click_fact(t=52_000),
+            {"type": "save_response", "status": 201, "method": "PUT", "t": 52_150, "request_t": 52_020},
+        ]
+    )
+
+    assert [(save.step, save.outcome) for save in result.saves] == [
+        (0, "success"),
+        (1, "unknown"),
+        (2, "unknown"),
+        (3, "success"),
+    ]
+
+
+def test_collector_save_response_before_initial_doc_start_does_not_create_navigate() -> None:
+    """Фоновый save_response до стартового doc_start в stream_from_open=True не
+    считается фактом документа и не порождает ложный шаг navigate."""
+
+    result = collect_result(
+        [
+            {"type": "save_response", "status": 200, "method": "POST", "t": 50},
+            {"type": "doc_start", "epoch": 1, "path": "/table", "t": 100},
+            _click_fact(t=200),
+        ],
+        stream_from_open=True,
+    )
+
+    assert [step.type for step in result.steps] == [StepType.CLICK]

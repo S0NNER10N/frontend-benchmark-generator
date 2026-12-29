@@ -21,6 +21,7 @@ import pytest
 import pytest_asyncio
 
 from fbg import diaglog
+from fbg.core.benchmark.anatomy import StepTiming
 from fbg.core.benchmark.errors import RunAborted
 from fbg.core.benchmark.runner import BenchmarkRunner
 from fbg.core.replayer.replayer import (
@@ -840,6 +841,116 @@ async def test_v8_type_steps_replay_recorded_ticks_in_both_directions(
         "FE",
         " FE DC",
         " FE DC BA",
+    ]
+
+
+async def test_v7_repeated_states_replay_exact_reverse_then_forward_order(
+    tmp_path: Path,
+) -> None:
+    """2.26/AC4 (регрессия B2): при повторяющихся состояниях в цепочке
+    редактора ("" → Красный → Зеленый → "" → [Красный, Зеленый] → "")
+    чётная итерация проходит ровно обратный порядок, а нечётная — ровно прямой
+    порядок записи, не перепрыгивая сразу в поздний переход из того же состояния."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#color"] = []
+    steps = [
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Красный"}, {"kind": "css", "value": "#color"}],
+            value="Красный",
+            before_value="",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Зеленый"}, {"kind": "css", "value": "#color"}],
+            value="Зеленый",
+            before_value="Красный",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "#color i.mdi-close-circle"},
+                {"kind": "css", "value": "#color"},
+            ],
+            value="",
+            before_value="Зеленый",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "text", "value": "Зеленый"}, {"kind": "css", "value": "#color"}],
+            value="Зеленый",
+            before_value="",
+            editor="editor-color",
+        ),
+        _step(
+            "click",
+            targets=[
+                {"kind": "css", "value": "#color i.mdi-close-circle"},
+                {"kind": "css", "value": "#color"},
+            ],
+            value="",
+            before_value=["Красный", "Зеленый"],
+            editor="editor-color",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=7))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [
+                {"before": "", "after": "Красный"},
+                {"before": "Красный", "after": "Зеленый"},
+                {"before": "Зеленый", "after": ""},
+                {"before": "", "after": ["Красный", "Зеленый"]},
+                {"before": ["Красный", "Зеленый"], "after": ""},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+    observed: list[list[str]] = []
+
+    class _Recorder:
+        def on_iteration_start(self, index: int, warmup: bool) -> None:
+            pass
+
+        def on_step(self, timing: StepTiming) -> None:
+            observed.append(sorted(gateway.chip_cells["css:#color"]))
+
+        def on_iteration_end(self, index: int, wall_ms: float, warmup: bool) -> None:
+            pass
+
+        def on_abort(self, reason: str) -> None:
+            pass
+
+    replayer = Replayer(
+        gateway,
+        origin=f"file://{tmp_path}",
+        step_delay_ms=0,
+        step_timeout_ms=DEFAULT_STEP_TIMEOUT_MS,
+        observer=_Recorder(),
+    )
+    await replayer.run_iteration(scenario, iteration=0)
+    assert observed == [
+        ["Зеленый", "Красный"],
+        [],
+        ["Зеленый"],
+        ["Красный"],
+        [],
+    ]
+
+    observed.clear()
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+    assert observed == [
+        ["Красный"],
+        ["Зеленый"],
+        [],
+        ["Зеленый", "Красный"],
+        [],
     ]
 
 

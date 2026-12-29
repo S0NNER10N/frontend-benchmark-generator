@@ -732,6 +732,67 @@ async def test_context_page_event_records_fact_and_closes_tab() -> None:
     assert await session.consume_record_facts() == ({"type": "tab"},)
 
 
+async def test_record_response_listener_emits_only_mutating_xhr_fetch_with_timing() -> None:
+    """Слой сохранений v8: слушатель response отсекает чтения/preflight
+    (GET/HEAD/OPTIONS) и не-API ресурсы, пропуская только мутирующие
+    xhr/fetch (POST/PUT/PATCH/DELETE) с метками времени из request.timing."""
+
+    class FakeRequest:
+        def __init__(
+            self,
+            resource_type: str,
+            method: str,
+            timing: dict[str, float] | None = None,
+        ) -> None:
+            self.resource_type = resource_type
+            self.method = method
+            self.timing = timing
+
+    class FakeResponse:
+        def __init__(self, status: object, request: FakeRequest) -> None:
+            self.status = status
+            self.request = request
+
+    page = FakePortalPage()
+    session = await _confirmed_record_session(page)
+    handler = page.event_handlers["response"][0]
+
+    # Игнорируются: GET, HEAD, OPTIONS, document, bool-status.
+    handler(FakeResponse(200, FakeRequest("fetch", "GET")))
+    handler(FakeResponse(200, FakeRequest("xhr", "HEAD")))
+    handler(FakeResponse(204, FakeRequest("fetch", "OPTIONS")))
+    handler(FakeResponse(200, FakeRequest("document", "POST")))
+    handler(FakeResponse(True, FakeRequest("fetch", "POST")))
+
+    # Принимаются: мутирующие xhr/fetch с timing браузера и с fallback без timing.
+    handler(
+        FakeResponse(
+            200,
+            FakeRequest(
+                "fetch",
+                "post",
+                timing={"startTime": 1_700_000_000_000.4, "responseStart": 45.2},
+            ),
+        )
+    )
+    handler(FakeResponse(500, FakeRequest("xhr", "PATCH", timing=None)))
+
+    facts = await session.consume_record_facts()
+    assert len(facts) == 2
+    assert facts[0] == {
+        "type": "save_response",
+        "status": 200,
+        "method": "POST",
+        "t": 1_700_000_000_046,
+        "request_t": 1_700_000_000_000,
+    }
+    assert facts[1]["type"] == "save_response"
+    assert facts[1]["status"] == 500
+    assert facts[1]["method"] == "PATCH"
+    assert type(facts[1]["t"]) is int
+    assert "request_t" not in facts[1]
+
+
 async def test_diag_events_keep_stream_order_with_batches() -> None:
     """Диагностические факты append'ятся в общий поток фактов — порядок прибытия
     среди пачек биндинга и SPA-маркеров сохранён."""

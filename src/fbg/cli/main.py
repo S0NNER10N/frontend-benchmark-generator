@@ -53,6 +53,7 @@ from fbg.core.recorder import (
     FACT_DIAGNOSTIC_DOWNLOAD,
     FACT_DIAGNOSTIC_TAB,
     FACT_READY,
+    FACT_SAVE_RESPONSE,
     build_scenario,
     collect_result,
 )
@@ -89,6 +90,14 @@ PORTAL_PROBE_TIMEOUT_S: Final[float] = 5.0
 #: Список команд цикла записи для подсказок консоли.
 _RECORD_COMMANDS: Final[str] = "start | stop | save | quit"
 _RECORD_POLL_INTERVAL_S: Final[float] = 0.02
+#: Типы фактов, приходящие из транспорта вне записываемого документа:
+#: ready-барьер CLI и сетевые ответы save_response. Сегмент, где пришли
+#: только такие факты (без единого события из документа), считается пустым
+#: для зонда диагностики (тикет 2.25) — иначе фоновый POST скрывает обрыв
+#: потока записи.
+_NON_DOCUMENT_FACTS: Final[frozenset[str]] = frozenset(
+    {FACT_READY, FACT_SAVE_RESPONSE}
+)
 _READY_TRIGGER_FACTS: Final[frozenset[str]] = frozenset(
     {
         "click",
@@ -662,7 +671,9 @@ async def _record_loop(session: BrowserSession, output: Path, viewport: Viewport
                     f"{sum(fact.get('type') != FACT_READY for fact in facts)}: "
                     f"{histogram or 'нет'}."
                 )
-                if not facts:
+                if not any(
+                    fact.get("type") not in _NON_DOCUMENT_FACTS for fact in facts
+                ):
                     _echo(await _empty_segment_diagnostics(session))
                 segment_started = None
             elif command == "save":

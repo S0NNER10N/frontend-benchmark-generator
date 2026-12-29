@@ -16,6 +16,8 @@ from fbg.models.scenario import (
     Coords,
     DragCoords,
     SaveEvent,
+    Scenario,
+    Step,
     StepType,
     Target,
     TargetKind,
@@ -710,14 +712,15 @@ def test_select_history_value_walks_chip_sets_backward() -> None:
 
 
 def test_select_history_value_walks_chip_sets_forward() -> None:
-    """Прямой ход (нечётная итерация) двигает набор к after записи before
-    которой совпал с текущим состоянием: из {Синий} — к {Синий, Белый}."""
+    """Прямой ход (нечётная итерация) двигает набор к after записи, before
+    которой совпал с текущим состоянием: из {Синий} — к {Синий, Белый},
+    курсор шагает вперёд по кругу."""
 
     selected, cursor = select_history_value(
         _CHIP_HISTORY, ("Синий",), None, forward=True
     )
     assert selected == ("Синий", "Белый")
-    assert cursor == (2 - 1) % 3
+    assert cursor == (2 + 1) % 3
 
 
 def test_select_history_value_set_match_ignores_order() -> None:
@@ -732,15 +735,77 @@ def test_select_history_value_set_match_ignores_order() -> None:
 def test_select_history_value_concatenation_falls_back_to_chain() -> None:
     """Склейка чипов «Синий Белый» не совпадает ни с одним набором истории
     (корень бага v6): цепочка не находит совпадения и падает в канонический
-    откат — before последней записи, а не в набор {Синий, Белый}."""
+    шаг по направлению (before последней записи на откате, after первой — на
+    прямом ходе), а не в набор {Синий, Белый}."""
 
-    selected, cursor = select_history_value(
+    backward, back_cursor = select_history_value(
+        _CHIP_HISTORY, "Синий Белый", None, forward=False
+    )
+    assert backward == ("Синий",)
+    assert back_cursor == (2 - 1) % 3
+
+    forward, fwd_cursor = select_history_value(
         _CHIP_HISTORY, "Синий Белый", None, forward=True
     )
-    # Откат: history[start].before при start = len-1 — это ("Синий",), а не
-    # набор after последней записи; склейка никогда не «проигрывает» набор.
-    assert selected == ("Синий",)
-    assert cursor == (2 - 1) % 3
+    assert forward == ()
+    assert fwd_cursor == 1
+
+
+def test_select_history_value_repeated_states_walk_exact_reverse_and_forward() -> None:
+    """2.26/AC4: при повторяющихся состояниях в цепочке обратная итерация идёт
+    строго с конца к началу, а прямая — строго с начала к концу (курсор шагает
+    +1 от 0), не перескакивая на последнюю запись с тем же состоянием."""
+
+    def walk(
+        history: tuple[ValueChange, ...],
+        state: str | tuple[str, ...] | None,
+        *,
+        forward: bool,
+    ) -> list[str | tuple[str, ...]]:
+        cursor: int | None = None
+        visited: list[str | tuple[str, ...]] = []
+        for _ in history:
+            value, cursor = select_history_value(
+                history, state, cursor, forward=forward
+            )
+            visited.append(value)
+            if state is not None:
+                state = value
+        return visited
+
+    non_cyclic = (
+        ValueChange("", "Красный"),
+        ValueChange("Красный", "Зеленый"),
+        ValueChange("Зеленый", ""),
+        ValueChange("", "Зеленый"),
+    )
+    assert walk(non_cyclic, "Зеленый", forward=False) == ["", "Зеленый", "Красный", ""]
+    assert walk(non_cyclic, "", forward=True) == ["Красный", "Зеленый", "", "Зеленый"]
+
+    owner_chain = (
+        ValueChange("", "Красный"),
+        ValueChange("Красный", "Зеленый"),
+        ValueChange("Зеленый", ""),
+        ValueChange("", ("Красный", "Зеленый")),
+        ValueChange(("Красный", "Зеленый"), ""),
+    )
+    assert walk(owner_chain, "", forward=False) == [
+        ("Красный", "Зеленый"),
+        "",
+        "Зеленый",
+        "Красный",
+        "",
+    ]
+    assert walk(owner_chain, "", forward=True) == [
+        "Красный",
+        "Зеленый",
+        "",
+        ("Красный", "Зеленый"),
+        "",
+    ]
+    # Без прочитанного состояния (current=None) направление также соблюдается.
+    assert walk(non_cyclic, None, forward=False) == ["", "Зеленый", "Красный", ""]
+    assert walk(non_cyclic, None, forward=True) == ["Красный", "Зеленый", "", "Зеленый"]
 
 
 def test_chip_set_state_roundtrips_through_serialization() -> None:
@@ -967,3 +1032,64 @@ def test_v7_rejects_saved_mark_in_history() -> None:
 
     with pytest.raises(ScenarioValidationError, match="допускает поля"):
         parse_scenario(json.dumps(raw))
+
+
+@pytest.mark.parametrize("schema_version", [6, 8])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {},
+        {"before": "30"},
+        {"after": "8"},
+    ],
+)
+def test_parse_value_change_rejects_missing_before_or_after(
+    schema_version: int, entry: dict[str, object]
+) -> None:
+    """Отсутствие обязательного before или after даёт ScenarioValidationError,
+    а не сырой KeyError."""
+
+    raw = _raw(
+        [
+            _typed_step_raw(
+                "type",
+                targets=[{"kind": "css", "value": "#a"}],
+                value="8",
+                before_value="30",
+                editor="editor-age",
+            )
+        ],
+        schema_version=schema_version,
+    )
+    raw["editors"] = {
+        "editor-age": {
+            "targets": [{"kind": "css", "value": "#a"}],
+            "history": [entry],
+        },
+    }
+
+    with pytest.raises(ScenarioValidationError, match="обязательные поля"):
+        parse_scenario(json.dumps(raw))
+
+
+def test_serialize_scenario_rejects_out_of_range_save_step() -> None:
+    """Сериализация отказывается писать сценарий с saves[].step за границами
+    steps, который не сможет прочитать parse_scenario."""
+
+    scenario = Scenario(
+        start_path="/index.html",
+        viewport=Viewport(width=1280, height=800),
+        steps=(Step(id=str(uuid.uuid4()), type=StepType.CLICK, targets=(Target(TargetKind.CSS, "#ok"),)),),
+        schema_version=8,
+        saves=(
+            SaveEvent(
+                step=1,
+                targets=(Target(TargetKind.LABEL, "Сохранить"),),
+                timestamp=100.0,
+                outcome="success",
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="вне диапазона шагов"):
+        serialize_scenario(scenario)

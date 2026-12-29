@@ -29,11 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
 from typing import Final, Protocol, cast
 
@@ -87,6 +88,42 @@ _NO_RETRY_RESULT: Final[object] = object()
 _DATA_CONTEXT_TAGS: Final[frozenset[str]] = frozenset(
     {"table", "thead", "tbody", "tfoot", "tr", "td", "th", "ul", "ol", "li"}
 )
+
+
+#: HTTP-методы мутирующих запросов сохранения (слой сохранений v8): чтения и
+#: CORS preflight (GET/HEAD/OPTIONS) не порождают save_response, чтобы фоновые
+#: опросы портала не перехватывали исход клика «Сохранить» и не засоряли поток.
+_SAVE_HTTP_METHODS: Final[frozenset[str]] = frozenset(
+    {"POST", "PUT", "PATCH", "DELETE"}
+)
+
+
+def _response_timings_ms(request: object) -> tuple[int | None, int]:
+    """Метки (request_t, response_t) в миллисекундах эпохи браузера (или fallback
+    по системным часам Python, если request.timing недоступен)."""
+
+    fallback = round(time.time() * 1000)
+    timing = getattr(request, "timing", None)
+    if not isinstance(timing, Mapping):
+        return None, fallback
+    start_time = timing.get("startTime")
+    if (
+        not isinstance(start_time, (int, float))
+        or isinstance(start_time, bool)
+        or not math.isfinite(start_time)
+        or start_time <= 0
+    ):
+        return None, fallback
+    request_t = round(start_time)
+    response_start = timing.get("responseStart")
+    if (
+        isinstance(response_start, (int, float))
+        and not isinstance(response_start, bool)
+        and math.isfinite(response_start)
+        and response_start >= 0
+    ):
+        return request_t, round(start_time + response_start)
+    return request_t, fallback
 
 
 def chain_passes_data_context(chain: str) -> bool:
@@ -1362,11 +1399,14 @@ class BrowserSession:
     def _on_record_response(self, *payload: object) -> None:
         """Слушатель сетевых ответов при записи (page.on('response'), v8).
 
-        Слой сохранений: для каждого xhr/fetch-ответа в поток записи идёт
-        факт {type: 'save_response', status, t}; collector сопоставляет его с
-        кликом-триггером сохранения (реестр триггеров в collector) и выводит
-        исход запроса: 2xx/3xx — успех, иначе неуспех. Ответы ресурсов
-        (document, image, …) к сохранению не относятся и факт не дают.
+        Слой сохранений: только для мутирующих xhr/fetch-запросов
+        (POST/PUT/PATCH/DELETE) в поток записи идёт факт
+        ``{type: 'save_response', status, method, t, [request_t]}``; collector
+        сопоставляет его с кликом-триггером сохранения по методу и временному
+        окну (2xx/3xx — успех, иначе неуспех). Чтения/preflight (GET/HEAD/
+        OPTIONS) и ответы ресурсов (document, image, …) факт не дают.
+        Временные метки берутся из ``request.timing`` браузера (единые часы с
+        метками кликов страницы), при отсутствии — fallback на ``time.time()``.
         Payload (объект Response) читается только через getattr: слушатель
         вызывается из транспорта, падение колбэка не должно рвать запись.
         """
@@ -1380,16 +1420,22 @@ class BrowserSession:
         resource_type = getattr(request, "resource_type", None)
         if resource_type not in {"xhr", "fetch"}:
             return
-        status = getattr(response, "status", None)
-        if not isinstance(status, int):
+        method = getattr(request, "method", None)
+        if not isinstance(method, str) or method.upper() not in _SAVE_HTTP_METHODS:
             return
-        self._record_facts.append(
-            {
-                "type": "save_response",
-                "status": status,
-                "t": round(time.time() * 1000),
-            }
-        )
+        status = getattr(response, "status", None)
+        if type(status) is not int:
+            return
+        request_t, response_t = _response_timings_ms(request)
+        fact: dict[str, object] = {
+            "type": "save_response",
+            "status": status,
+            "method": method.upper(),
+            "t": response_t,
+        }
+        if request_t is not None:
+            fact["request_t"] = request_t
+        self._record_facts.append(fact)
 
     async def _on_record_page(self, *payload: object) -> None:
         """Слушатель новых страниц контекста при записи (context.on('page'),
