@@ -1222,6 +1222,94 @@ async def test_choice_popup_window_is_depth_independent_of_recorded_target() -> 
     assert page.actions == [("click", "text:ванильное[1]", "", 5000.0)]
 
 
+async def test_popup_scope_restricts_option_to_opened_layer() -> None:
+    """popup_scope чип-добавления (слой, открытый этой ячейкой): оба клона
+    видимы и вне main, но опция кликается только в захваченном слое —
+    «первый клон вне main» чужого попапа больше не исполняется."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            ("span", "label:nth-child(2)", "div", "div:nth-child(12)"),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(12)",
+    )
+
+    assert page.actions == [("click", "text:Красный[1]", "", 5000.0)]
+
+
+async def test_popup_scope_without_match_falls_back_to_overlay_first() -> None:
+    """В захваченном слое совпадений нет → прежние пути разрешения:
+    первый видимый клон вне main (клон чужого слоя), поведение дословно
+    прежнее — привязка не ужесточается молча в отказ."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            ("span", "main"),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(12)",
+    )
+
+    assert page.actions == [("click", "text:Красный[0]", "", 5000.0)]
+
+
+async def test_popup_scope_matches_menu_child_of_shared_overlay_layer() -> None:
+    """Scope уровня экземпляра меню («… > div:nth-child(9)» внутри постоянного
+    оверлея): портал монтирует все меню детьми одного слоя, новый попап не
+    прямой ребёнок body — совпадение ищется по хвосту родословной клона,
+    а не только по её вершине (2026-12-30: «новых слоёв попапа 0» на каждый
+    клик опции)."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            (
+                "span",
+                "label:nth-child(2)",
+                "div",
+                "div",
+                "div",
+                "div:nth-child(9)",
+                "div:nth-child(4)",
+            ),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(4) > div:nth-child(9)",
+    )
+
+    assert page.actions == [("click", "text:Красный[1]", "", 5000.0)]
+
+
 async def test_absent_candidate_uses_available_exact_fallback_without_action() -> None:
     page = FakePortalPage()
     page.absent_descriptions = frozenset({"text:старый текст"})

@@ -578,6 +578,7 @@ class FakeGateway:
         hint: str | None = None,
         choice: bool = False,
         expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
     ) -> None:
         await self._target_action("click", target, "", timeout_ms, hint)
         self.click_expectations.append((self._marker(target), tuple(expect_texts)))
@@ -695,6 +696,12 @@ class FakeGateway:
         await self._pause(self.action_delay_s)
         self.popup_dismiss_calls += 1
         self.open_chip_cell = None
+
+    async def overlay_layer_paths(self) -> tuple[str, ...]:
+        """Слои-оверлеи страницы: в подмене DOM нет — пусто; привязка опции
+        к попапу недоступна, реплей идёт прежними путями разрешения."""
+
+        return ()
 
     async def select_option(
         self, target: Target, value: str, timeout_ms: int, *, hint: str | None = None

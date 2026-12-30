@@ -38,8 +38,10 @@ from fbg.core.replayer.replayer import (
 from fbg.models.report import EnvProfile, Outcome
 from fbg.models.scenario import (
     MASKED_VALUE,
+    Scenario,
     Target,
     TargetKind,
+    ValueChange,
     Viewport,
     WheelEvent,
     parse_scenario,
@@ -99,9 +101,15 @@ class _SwitcherGateway(FakeGateway):
         hint: str | None = None,
         choice: bool = False,
         expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
     ) -> None:
         await super().click(
-            target, timeout_ms, hint=hint, choice=choice, expect_texts=expect_texts
+            target,
+            timeout_ms,
+            hint=hint,
+            choice=choice,
+            expect_texts=expect_texts,
+            popup_scope=popup_scope,
         )
         if target == Target(TargetKind.CSS, "button.arch-switcher__trigger"):
             self.missing_targets = frozenset()
@@ -787,6 +795,170 @@ async def test_v7_type_step_walks_chain_in_iteration_direction(
         "8",
         "85",
     ]
+
+
+class _ReopeningFieldGateway(FakeGateway):
+    """Гейт с переоткрытием текст-ячейки: двойной клик между вводами
+    отбрасывает незакоммиченный ввод, поле показывает закоммиченное значение
+    (дефект колонки «Имя», прогон 2026-12-30). enter_text запоминает, была ли
+    передана история редактора (False — живое чтение, True — ввод по модели)."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.reopen_value = "AB CD"
+        self.history_flags: list[bool] = []
+
+    async def double_click(
+        self, target: Target, timeout_ms: int, *, hint: str | None = None
+    ) -> None:
+        for key in list(self.field_values):
+            if key.startswith("css:textarea."):
+                self.field_values[key] = self.reopen_value
+                break
+        await super().double_click(target, timeout_ms, hint=hint)
+
+    async def enter_text(
+        self,
+        target: Target,
+        value: str,
+        timeout_ms: int,
+        *,
+        before_value: str | None = None,
+        editor_history: Sequence[ValueChange] | None = None,
+        editor_cursor: int | None = None,
+        forward: bool = False,
+        hint: str | None = None,
+    ) -> int | None:
+        self.history_flags.append(editor_history is None)
+        return await super().enter_text(
+            target,
+            value,
+            timeout_ms,
+            before_value=before_value,
+            editor_history=editor_history,
+            editor_cursor=editor_cursor,
+            forward=forward,
+            hint=hint,
+        )
+
+
+async def test_stale_field_between_types_walks_chain_positionally(
+    tmp_path: Path,
+) -> None:
+    """Колонка «Имя» (прогон 2026-12-30): записанный жест между вводами —
+    двойной клик по телу ячейки — переоткрывает редактор с закоммиченным
+    значением и отбрасывает незакоммиченный ввод. Чтение поля перед вторым
+    вводом врут, цепочка применяла одну пару дважды и теряла последнюю
+    («e» вместо «EF GH»). Первый ввод идёт через живое чтение гейта, следующие
+    вводы того же редактора шагают по цепочке позиционно от курсора — без
+    чтения поля; отставшее значение на выбор пары не влияет."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _ReopeningFieldGateway(tmp_path)
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "textarea.name"}],
+                    value="",
+                    before_value="AB CD",
+                    editor="editor-name",
+                ),
+                _step(
+                    "double_click",
+                    targets=[{"kind": "css", "value": "div.cell-body"}],
+                ),
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "textarea.name"}],
+                    value="e",
+                    before_value="",
+                    editor="editor-name",
+                ),
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "textarea.name"}],
+                    value="EF GH",
+                    before_value="e",
+                    editor="editor-name",
+                ),
+            ],
+            schema_version=7,
+        )
+    )
+    raw["editors"] = {
+        "editor-name": {
+            "targets": [{"kind": "css", "value": "textarea.name"}],
+            "history": [
+                {"before": "AB CD", "after": ""},
+                {"before": "", "after": "e"},
+                {"before": "e", "after": "EF GH"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    gateway.field_values["css:textarea.name"] = "AB CD"
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=1)
+
+    assert [action[2] for action in gateway.actions if action[0] == "type"] == [
+        "",
+        "e",
+        "EF GH",
+    ]
+    assert gateway.field_values["css:textarea.name"] == "EF GH"
+    # Первый ввод доверяет живому чтению (история передана), последующие
+    # исполняются по модели реплеера — без истории редактора.
+    assert gateway.history_flags == [False, True, True]
+
+
+async def test_text_chain_model_resets_between_iterations(tmp_path: Path) -> None:
+    """Модель цепочки текст-поля — состояние одной итерации: первый ввод
+    следующей итерации снова читает поле через гейт (история редактора
+    передана), иначе накопленная позиция уводила бы цепочку от живого
+    документа после возврата на start_path."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _ReopeningFieldGateway(tmp_path)
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "textarea.name"}],
+                    value="",
+                    before_value="AB CD",
+                    editor="editor-name",
+                ),
+                _step(
+                    "type",
+                    targets=[{"kind": "css", "value": "textarea.name"}],
+                    value="e",
+                    before_value="",
+                    editor="editor-name",
+                ),
+            ],
+            schema_version=7,
+        )
+    )
+    raw["editors"] = {
+        "editor-name": {
+            "targets": [{"kind": "css", "value": "textarea.name"}],
+            "history": [
+                {"before": "AB CD", "after": ""},
+                {"before": "", "after": "e"},
+            ],
+        },
+    }
+    scenario = parse_scenario(json.dumps(raw))
+
+    replayer = _replayer(gateway, tmp_path)
+    gateway.field_values["css:textarea.name"] = "AB CD"
+    await replayer.run_iteration(scenario, iteration=1)
+    await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+
+    assert gateway.history_flags == [False, True, False, True]
 
 
 async def test_v8_type_steps_replay_recorded_ticks_in_both_directions(
@@ -2154,6 +2326,326 @@ async def test_v12_single_value_chip_editors_move_pointwise_both_directions(
         (f"css:{cell_ice}", "шоколадное"),
     ]
     assert gateway.popup_dismiss_calls == 4
+
+
+class _PopupLayerGateway(FakeGateway):
+    """Гейт со слоями-оверлеями: каждый снимок съедает элемент очереди;
+    choice-клики запоминают переданный popup_scope."""
+
+    def __init__(self, root: Path, layers_per_op: list[tuple[str, ...]]) -> None:
+        super().__init__(root)
+        self._layers = list(layers_per_op)
+        self.choice_scopes: list[tuple[str, str | None]] = []
+
+    async def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+        expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
+    ) -> None:
+        if choice:
+            self.choice_scopes.append((self._marker(target), popup_scope))
+        await super().click(
+            target, timeout_ms, hint=hint, choice=choice, expect_texts=expect_texts
+        )
+
+    async def overlay_layer_paths(self) -> tuple[str, ...]:
+        return self._layers.pop(0) if self._layers else ()
+
+
+def _chip_add_scenario() -> Scenario:
+    steps = [
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "Зеленый"},
+                {"kind": "css", "value": "span.option-text"},
+            ],
+            value="Зеленый",
+            before_value="Красный",
+            editor="editor-color",
+        )
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-color": {
+            "targets": [{"kind": "css", "value": "#color"}],
+            "history": [{"before": "Красный", "after": ["Красный", "Зеленый"]}],
+        },
+    }
+    return parse_scenario(json.dumps(raw))
+
+
+async def test_chip_option_click_is_scoped_to_fresh_popup_layer(tmp_path: Path) -> None:
+    """Добавление чипа: слои снимаются до и после клика по иконке списка,
+    ровно один новый слой становится областью поиска опции — чужой открытый
+    попап с тем же текстом опции больше не перехватывает клик (прогон
+    2026-12-30)."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _PopupLayerGateway(
+        tmp_path, [(), ("body > div:nth-child(12)",)]
+    )
+    gateway.chip_cells["css:#color"] = ["Красный"]
+    scenario = _chip_add_scenario()
+
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=1)
+
+    assert gateway.choice_scopes == [("text:Зеленый", "body > div:nth-child(12)")]
+    assert gateway.chip_cells["css:#color"] == ["Красный", "Зеленый"]
+
+
+async def test_chip_option_click_without_fresh_layer_keeps_old_resolution(
+    tmp_path: Path,
+) -> None:
+    """Ни одного нового слоя (гейт не читает оверлеи или меню не открылось) —
+    прежний путь разрешения, popup_scope не передаётся вовсе: старые подмены
+    гейта без параметра не затронуты."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _PopupLayerGateway(tmp_path, [(), ()])
+    gateway.chip_cells["css:#color"] = ["Красный"]
+    scenario = _chip_add_scenario()
+
+    await _replayer(gateway, tmp_path).run_iteration(scenario, iteration=1)
+
+    assert gateway.choice_scopes == [("text:Зеленый", None)]
+    assert gateway.chip_cells["css:#color"] == ["Красный", "Зеленый"]
+
+
+def _single_chip_scenario() -> Scenario:
+    steps = [
+        _step(
+            "click",
+            targets=[
+                {"kind": "text", "value": "шоколадное"},
+                {"kind": "css", "value": "span.option-text"},
+            ],
+            value="шоколадное",
+            before_value="",
+            editor="editor-ice",
+        ),
+        _step(
+            "click",
+            targets=[{"kind": "css", "value": "#ice i.mdi-close-circle"}],
+            value="",
+            before_value="шоколадное",
+            editor="editor-ice",
+        ),
+    ]
+    raw = json.loads(_raw(steps, schema_version=8))
+    raw["editors"] = {
+        "editor-ice": {
+            "targets": [{"kind": "css", "value": "#ice"}],
+            "history": [
+                {"before": "", "after": "шоколадное"},
+                {"before": "шоколадное", "after": ""},
+            ],
+        },
+    }
+    return parse_scenario(json.dumps(raw))
+
+
+class _SilentOptionMissGateway(FakeGateway):
+    """Опционный клик исполняется, но ячейку не меняет: имитация подмены
+    «первого клона вне main», при которой действие проходит, а состояние
+    не применяется — перечитывание _execute_chip_set обязано это поймать."""
+
+    async def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+        expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
+    ) -> None:
+        if target.kind is TargetKind.TEXT and choice:
+            await self._target_action("click", target, "", timeout_ms, hint)
+            return
+        await super().click(
+            target,
+            timeout_ms,
+            hint=hint,
+            choice=choice,
+            expect_texts=expect_texts,
+            popup_scope=popup_scope,
+        )
+
+
+async def test_single_chip_value_misfire_aborts_on_readback(tmp_path: Path) -> None:
+    """Одиночное значение чиповой ячейки исполняется точечным движением по
+    чипам с перечитыванием: клик опции прошёл мимо ячейки (действие есть,
+    состояния нет) — явный срыв шага вместо тихой порчи документа (2026-12-30).
+    Пин readback-гейта _execute_chip_set на истории из одиночных значений."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = _SilentOptionMissGateway(tmp_path)
+    gateway.chip_cells["css:#ice"] = []
+
+    with pytest.raises(RunAborted, match="состояние не применилось"):
+        await _replayer(gateway, tmp_path).run_iteration(
+            _single_chip_scenario(), iteration=1
+        )
+
+    assert gateway.chip_cells["css:#ice"] == []
+
+
+async def test_single_chip_value_applies_and_completes(tmp_path: Path) -> None:
+    """Клик опции добавил значение в свою ячейку — перечитывание подтверждает
+    целевое состояние, шаг завершается штатно; второй записанный шаг стирает
+    его крестиком (JS-снятие), итерация доходит до конца без срыва."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#ice"] = []
+
+    await _replayer(gateway, tmp_path).run_iteration(_single_chip_scenario(), iteration=1)
+
+    assert ("css:#ice", "шоколадное") in gateway.chip_cross_calls
+    assert gateway.chip_cells["css:#ice"] == []
+
+
+async def test_cross_cell_duplicate_state_warns_in_diaglog(tmp_path: Path) -> None:
+    """Две мульти-ячейки за итерацию прочитаны в одном наборе чипов —
+    вероятно, обе цепочки читают одну физическую ячейку (позиционный дрейф);
+    diaglog получает предупреждение, прогон не срывается."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#a"] = ["Белый", "Красный"]
+    gateway.chip_cells["css:#b"] = ["Белый", "Красный"]
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "Красный"},
+                        {"kind": "css", "value": "span.option-text"},
+                    ],
+                    value="Красный",
+                    before_value="",
+                    editor="editor-a",
+                ),
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "css", "value": "#b i.mdi-close-circle"},
+                    ],
+                    value="",
+                    before_value="Белый Красный",
+                    editor="editor-b",
+                ),
+            ],
+            schema_version=8,
+        )
+    )
+    raw["editors"] = {
+        "editor-a": {
+            "targets": [{"kind": "css", "value": "#a"}],
+            "history": [{"before": "", "after": ["Белый", "Красный"]}],
+        },
+        "editor-b": {
+            "targets": [{"kind": "css", "value": "#b"}],
+            "history": [{"before": ["Белый", "Красный"], "after": ""}],
+        },
+    }
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        await _replayer(gateway, tmp_path).run_iteration(
+            parse_scenario(json.dumps(raw)), iteration=1
+        )
+    finally:
+        diaglog.close_diag_log()
+
+    log_text = journal.read_text(encoding="utf-8")
+    assert "уже читался как editor=editor-a" in log_text
+
+
+async def test_foreign_chip_in_state_warns_in_diaglog(tmp_path: Path) -> None:
+    """В ячейке прочитан чип, которого нет ни в одном состоянии её истории:
+    мусор от чужого клика либо чтение чужой ячейки; diaglog предупреждает,
+    исполнение продолжается штатным точечным движением к целевому набору."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.chip_cells["css:#a"] = ["Белый", "Желтый"]
+    raw = json.loads(
+        _raw(
+            [
+                _step(
+                    "click",
+                    targets=[
+                        {"kind": "text", "value": "Красный"},
+                        {"kind": "css", "value": "span.option-text"},
+                    ],
+                    value="Красный",
+                    before_value="",
+                    editor="editor-a",
+                ),
+            ],
+            schema_version=8,
+        )
+    )
+    raw["editors"] = {
+        "editor-a": {
+            "targets": [{"kind": "css", "value": "#a"}],
+            "history": [{"before": "", "after": ["Белый", "Красный"]}],
+        },
+    }
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        await _replayer(gateway, tmp_path).run_iteration(
+            parse_scenario(json.dumps(raw)), iteration=1
+        )
+    finally:
+        diaglog.close_diag_log()
+
+    log_text = journal.read_text(encoding="utf-8")
+    assert "которых нет в записанной истории" in log_text
+    assert "Желтый" in log_text
+    assert gateway.chip_cells["css:#a"] == ["Белый", "Красный"]
+
+
+async def test_missing_toast_step_warns_in_iteration_summary(tmp_path: Path) -> None:
+    """Отсутствующий ephemeral toast фиксируется и на шаге, и сводкой
+    итерации: если пропущенный тост — сохранение, изменения могли не уйти
+    на сервер (прогон 2026-12-30)."""
+
+    (tmp_path / "index.html").write_text("<html><body>start</body></html>", encoding="utf-8")
+    gateway = FakeGateway(tmp_path)
+    gateway.missing_targets = frozenset(
+        {"text:×", "css:button.Vue-Toastification__close-button"}
+    )
+    raw = _raw(
+        [
+            _step(
+                "click",
+                targets=[
+                    {"kind": "text", "value": "×"},
+                    {"kind": "css", "value": "button.Vue-Toastification__close-button"},
+                ],
+            )
+        ]
+    )
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        await _replayer(gateway, tmp_path).run_iteration(parse_scenario(raw))
+    finally:
+        diaglog.close_diag_log()
+
+    log_text = journal.read_text(encoding="utf-8")
+    assert "тостов Vue-Toastification не появилось: 1 (шаги [1])" in log_text
+    assert "изменения могли не примениться" in log_text
 
 
 async def test_v6_clear_only_editor_clears_instead_of_chasing_the_cell_text(

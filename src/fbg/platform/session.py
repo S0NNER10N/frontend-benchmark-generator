@@ -484,6 +484,7 @@ class NavigationGateway(Protocol):
         hint: str | None = None,
         choice: bool = False,
         expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
     ) -> None:
         """Клик по первому доступному кандидату; до подтверждения входа отклоняется гейтом.
 
@@ -494,6 +495,9 @@ class NavigationGateway(Protocol):
         css-кандидата сверяется с ними, конфликтный по тексту элемент
         отбрасывается в пользу перебора остальных кандидатов (страховка от
         тихого клика мимо — регрессия меню ДЗО 2026-12-03).
+        popup_scope — путь слоя попапа, открытого этой же ячейкой («body >
+        div:nth-child(k)», дифф детей body): text-вариант ищется только внутри
+        него; None — прежние пути разрешения (choice).
         """
         ...
 
@@ -544,6 +548,20 @@ class NavigationGateway(Protocol):
         ячейки по css-пути ``cell``, крестик очистки — любой вложенности внутри
         чипа; разметка чипа не предполагается. True — клик отправлен; False —
         чип или его крестик в DOM не найдены."""
+        ...
+
+    async def overlay_layer_paths(self) -> tuple[str, ...]:
+        """Пути видимых слоёв-оверлеев страницы и их детей-попапов.
+
+        Слои — прямые дети body («body > div:nth-child(k)»), чьё поддерево не
+        содержит main и несёт видимый контент; рядом с каждым слоем идут пути
+        его видимых детей («… > div:nth-child(m)») — уровень экземпляров
+        попапов: портал монтирует все меню детьми одного постоянного оверлея,
+        поэтому новый попап может не появиться среди прямых детей body.
+
+        Диагностический снимок для привязки опции к попапу своей ячейки:
+        реплеер снимает до и после клика по иконке списка и ищет новый путь.
+        Best-effort: отказ чтения — пустой кортеж, прежние пути разрешения."""
         ...
 
     async def dismiss_choice_popup(self) -> None:
@@ -795,12 +813,16 @@ class BrowserSession:
         hint: str | None = None,
         choice: bool = False,
         expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
     ) -> None:
         """Клик по цели; choice ограничивает вариант записанным popup-контейнером.
 
         expect_texts — text-значения того же шага: у css-кандидата структурный
         победитель сверяется с ними, противоречащий текстом элемент отбрасывается
         (страховка от тихого клика мимо — регрессия меню ДЗО 2026-12-03).
+        popup_scope — слой попапа, открытый этой же ячейкой; text-вариант
+        ищется только внутри него (прогон 2026-12-30: «первый клон вне main»
+        попадал в чужой открытый попап и добавлял чип не в ту ячейку).
         """
 
         await self._element_action(
@@ -810,6 +832,7 @@ class BrowserSession:
             hint=hint,
             choice_option=choice,
             expect_texts=expect_texts,
+            popup_scope=popup_scope,
         )
 
     async def double_click(
@@ -928,6 +951,26 @@ class BrowserSession:
                 raise ActionFailed(self._dialog_error) from exc
             raise ActionFailed(f"JS-снятие чипа {chip!r} не удалось: {exc}") from exc
         return bool(result)
+
+    async def overlay_layer_paths(self) -> tuple[str, ...]:
+        """Снимок видимых слоёв-оверлеев и их детей-попапов; best-effort —
+        отказ чтения даёт ()."""
+
+        page = self._require_run_state()
+        try:
+            result: object = await page.evaluate(_OVERLAY_LAYERS_JS)
+            self._raise_dialog_error()
+        except Exception as exc:
+            if self._dialog_error is not None:
+                raise ActionFailed(self._dialog_error) from exc
+            _resolve_debug_log(
+                f"слои оверлеев не прочитаны ({type(exc).__name__}) — "
+                "привязка опции к попапу недоступна"
+            )
+            return ()
+        if not isinstance(result, list):
+            return ()
+        return tuple(str(item) for item in result if isinstance(item, str))
 
     async def dismiss_choice_popup(self) -> None:
         """Закрывает открытое меню выбора синтетическим внешним pointerdown."""
@@ -1557,6 +1600,7 @@ class BrowserSession:
         choice_option: bool = False,
         expect_texts: Sequence[str] = (),
         covered_hover_skip: bool = False,
+        popup_scope: str | None = None,
     ) -> object:
         """Действие над целью с автоожиданием готовности Playwright (R7).
 
@@ -1641,13 +1685,28 @@ class BrowserSession:
                 "(таблица/список) → немедленный fallback не применяется, "
                 "полное ожидание цели"
             )
-        scoped_choice = (
-            await _choice_in_recorded_popup(candidate, anchor)
-            if choice_option
-            and anchor is not None
-            and target.kind in {TargetKind.TEXT, TargetKind.LABEL}
-            else None
-        )
+        scoped_choice: ElementFace | None = None
+        if choice_option and popup_scope is not None and target.kind is TargetKind.TEXT:
+            scoped_choice = await _candidate_in_popup_layer(candidate, popup_scope)
+            if scoped_choice is not None:
+                _resolve_debug_log(
+                    f"цель text={target.value!r}: слой попапа {popup_scope} → choice в нём"
+                )
+            else:
+                _resolve_debug_log(
+                    f"цель text={target.value!r}: в слое попапа {popup_scope} "
+                    "видимых совпадений нет → прежние пути"
+                )
+        if scoped_choice is None:
+            recorded = (
+                await _choice_in_recorded_popup(candidate, anchor)
+                if choice_option
+                and anchor is not None
+                and target.kind in {TargetKind.TEXT, TargetKind.LABEL}
+                else None
+            )
+            if recorded is not None:
+                scoped_choice = recorded
         if scoped_choice is None and choice_option and target.kind is TargetKind.TEXT:
             scoped_choice = await _overlay_visible_match(candidate)
             if scoped_choice is not None:
@@ -2199,6 +2258,47 @@ _DISMISS_POPUP_JS: Final[str] = """() => {
 }"""
 
 
+_OVERLAY_LAYERS_JS: Final[str] = """() => {
+    // fbg-overlay-layers
+    const body = document.body;
+    if (!body) return [];
+    const layers = [];
+    const subtreeVisible = (node) => {
+        const probes = [node].concat(Array.from(node.querySelectorAll('*')));
+        for (let j = 0; j < probes.length; j++) {
+            const rect = probes[j].getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return true;
+        }
+        return false;
+    };
+    const children = Array.from(body.children);
+    for (let i = 0; i < children.length; i++) {
+        const node = children[i];
+        if (node.nodeType !== 1) continue;
+        if (node.matches('main') || node.querySelector('main')) continue;
+        if (!subtreeVisible(node)) continue;
+        const layerPath =
+            'body > ' + node.tagName.toLowerCase() + ':nth-child(' + (i + 1) + ')';
+        layers.push(layerPath);
+        // Дети слоя — уровень экземпляров попапов: портал монтирует все меню
+        // детьми одного постоянного оверлея, новое меню не видно на уровне
+        // прямых детей body.
+        const inner = Array.from(node.children);
+        for (let k = 0; k < inner.length; k++) {
+            const child = inner[k];
+            if (child.nodeType !== 1) continue;
+            const rect = child.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            layers.push(
+                layerPath + ' > ' + child.tagName.toLowerCase() +
+                ':nth-child(' + (k + 1) + ')'
+            );
+        }
+    }
+    return layers;
+}"""
+
+
 _CHOICE_VALUE_JS: Final[str] = """(element) => {
     // fbg-choice-value
     const clean = value => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim();
@@ -2528,6 +2628,53 @@ async def _choice_in_recorded_popup(
         return None
     _resolve_debug_log(f"choice в записанном popup → nth({matches[0]})")
     return face.nth(matches[0])
+
+
+async def _candidate_in_popup_layer(
+    face: ElementFace, popup_scope: str
+) -> ElementFace | None:
+    """Опция кликается только внутри попапа, открытого этой же ячейкой.
+
+    Scope захвачен реплеером диффом видимых слоёв-оверлеев и их детей до и
+    после клика по иконке списка (прогон 2026-12-30: добавление чипа уходило
+    в чужой открытый попап по правилу «первый клон вне main»; портал монтирует
+    все меню детьми одного постоянного оверлея, поэтому scope может указывать
+    на ребёнка слоя, а не только на прямого ребёнка body). Принадлежность —
+    по родословной клона: хвост цепи кандидата совпадает со scope без звеньев
+    body/html, потому что цепь поднимается ровно до прямого ребёнка body.
+    Отказ механики чтения или пусто в попапе — None (прежние пути разрешения).
+    """
+
+    anchor = _parse_anchor_chain(popup_scope)
+    if anchor is None or not anchor or anchor[0][0] in {"body", "html"}:
+        return None
+    scope_segments = tuple(
+        segment for segment in anchor if segment[0] not in {"body", "html"}
+    )
+    try:
+        total = await face.count()
+        visible = [
+            index for index in range(total) if await face.nth(index).is_visible()
+        ]
+    except Exception:
+        return None
+    for index in visible:
+        chain = await _read_element_chain(face.nth(index))
+        if not chain:
+            continue
+        segments = [_parse_chain_segment(part) for part in chain]
+        if len(segments) < len(scope_segments):
+            continue
+        tail: list[_ChainSegment] = []
+        for raw in segments[len(segments) - len(scope_segments) :]:
+            if raw is None:
+                tail.clear()
+                break
+            tail.append(raw)
+        if len(tail) == len(scope_segments) and tuple(tail) == scope_segments:
+            _resolve_debug_log(f"choice в слое попапа {popup_scope} → nth({index})")
+            return face.nth(index)
+    return None
 
 
 async def _overlay_visible_match(face: ElementFace) -> ElementFace | None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -252,11 +253,27 @@ class FlakyClickGateway(FakeGateway):
         self._ok_clicks = ok_clicks
         self._click_calls = 0
 
-    async def click(self, target: Target, timeout_ms: int) -> None:
+    async def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+        expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
+    ) -> None:
         self._click_calls += 1
         if self._click_calls > self._ok_clicks:
             raise TargetNotFound(f"цель {target.kind.value}={target.value!r} не найдена")
-        await super().click(target, timeout_ms)
+        await super().click(
+            target,
+            timeout_ms,
+            hint=hint,
+            choice=choice,
+            expect_texts=expect_texts,
+            popup_scope=popup_scope,
+        )
 
 
 async def test_abort_in_measured_iteration_keeps_partial_steps_and_overhead(tmp_path: Path) -> None:
@@ -379,10 +396,26 @@ class SwitchableClickGateway(FakeGateway):
         super().__init__(root)
         self.fail = True
 
-    async def click(self, target: Target, timeout_ms: int) -> None:
+    async def click(
+        self,
+        target: Target,
+        timeout_ms: int,
+        *,
+        hint: str | None = None,
+        choice: bool = False,
+        expect_texts: Sequence[str] = (),
+        popup_scope: str | None = None,
+    ) -> None:
         if self.fail:
             raise TargetNotFound(f"цель {target.kind.value}={target.value!r} не найдена")
-        await super().click(target, timeout_ms)
+        await super().click(
+            target,
+            timeout_ms,
+            hint=hint,
+            choice=choice,
+            expect_texts=expect_texts,
+            popup_scope=popup_scope,
+        )
 
 
 async def test_new_run_overwrites_previous_abort_reason(tmp_path: Path) -> None:

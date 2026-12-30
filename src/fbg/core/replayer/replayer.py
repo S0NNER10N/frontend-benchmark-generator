@@ -204,11 +204,32 @@ class Replayer:
         #: False — чётная итерация откатывает к записанному «до», True — нечётная
         #: ставит записанное «после». Ставится в начале run_iteration.
         self._chain_forward: bool = False
+        #: модель цепочки текст-поля по реплееру (колонка «Имя»): записанный
+        #: жест между вводами (двойной клик по телу ячейки) переоткрывает
+        #: редактор с закоммиченным значением и отбрасывает незакоммиченный
+        #: ввод — промежуточные чтения поля врут. Редактор в словаре — его
+        #: первый ввод этой итерации прошёл через живое чтение и вернул
+        #: курсор, следующие вводы шагают позиционно от курсора без чтения;
+        #: значение — последнее модельное, для строки диагностики. Сбрасывается
+        #: в начале run_iteration; CLICK-шаг редактора модель инвалидирует.
+        self._text_chain_state: dict[str, str] = {}
         #: состояние ячейки, прочитанное до записанного жеста открытия списка
         #: (прогон #9): при открытом списке дисплей ячейки скрыт и чтение
         #: отдаёт '', поэтому первое чтение редактора в итерации берётся из
         #: кэша, а не из живого чтения при открытом списке.
         self._cached_current: dict[str, str | tuple[str, ...] | None] = {}
+        #: Словарь чипов чиповых редакторов (все before/after их истории):
+        #: чип чтения вне словаря своего редактора — мусор от чужого клика или
+        #: подмена ячейки. Ставится в начале run_iteration.
+        self._chip_vocabulary: dict[str, frozenset[str]] = {}
+        #: Владельцы наборов чипов (≥2), прочитанных за итерацию: один набор у
+        #: двух редакторов — обе цепочки, вероятно, читают одну физическую
+        #: ячейку (позиционный дрейф). Сбрасывается в начале run_iteration.
+        self._multi_state_owner: dict[frozenset[str], str] = {}
+        #: Номера шагов с пропущенным тостом Vue-Toastification; копится между
+        #: итерациями до сводного предупреждения в конце успешной итерации —
+        #: номера шагов сами указывают итерацию.
+        self._skipped_toast_steps: list[int] = []
 
     @property
     def completed_steps(self) -> tuple[StepTiming, ...]:
@@ -295,6 +316,20 @@ class Replayer:
         # Курсор цепочки — состояние одной итерации: следующая итерация начинается
         # с края истории, иначе откат и разрешения ничьих читают курсор предыдущей.
         self._editor_cursors.clear()
+        # Модель текст-поля — тоже состояние одной итерации: первый ввод
+        # следующей итерации снова доверяет чтению поля (2026-12-30).
+        self._text_chain_state.clear()
+        self._multi_state_owner.clear()
+        self._chip_vocabulary = {
+            editor.id: frozenset().union(
+                *(
+                    _chip_set(state)
+                    for change in editor.history
+                    for state in (change.before, change.after)
+                )
+            )
+            for editor in self._editors.values()
+        }
         start_url = resolve_url(scenario.start_path, self._origin)
         started = time.perf_counter()
         current_url = _document_note(self._navigation) if reuse_current_start else ""
@@ -422,6 +457,14 @@ class Replayer:
             self._completed_steps.append(timing)
             if self._observer is not None:
                 self._observer.on_step(timing)
+        if self._skipped_toast_steps:
+            _resolve_debug_log(
+                f"ВНИМАНИЕ: итерация {iteration}: тостов Vue-Toastification "
+                f"не появилось: {len(self._skipped_toast_steps)} "
+                f"(шаги {self._skipped_toast_steps}) — если среди них "
+                "сохранение, изменения могли не примениться на сервере"
+            )
+            self._skipped_toast_steps = []
         result = IterationTiming(
             return_start_ms=return_start_ms,
             steps=tuple(self._completed_steps),
@@ -569,6 +612,7 @@ class Replayer:
                         _resolve_debug_log(
                             f"шаг {number}: ephemeral toast отсутствует — пропуск"
                         )
+                        self._skipped_toast_steps.append(number)
                         toast_skipped = True
                         wait_after = False
                     finally:
@@ -601,6 +645,9 @@ class Replayer:
                                     f"{choice.selected!r}, прочитано {applied!r}"
                                 )
                         self._editor_cursors[choice_step.editor] = choice.cursor
+                        # CLICK-выбор — фактическое состояние из живого выбора:
+                        # модель текст-поля для редактора больше недостоверна.
+                        self._text_chain_state.pop(choice_step.editor, None)
             elif step.type is StepType.DOUBLE_CLICK:
                 action_s += await _measure_s(
                     lambda: self._execute_targeted(
@@ -807,6 +854,46 @@ class Replayer:
             return tuple(raw)
         return None
 
+    def _check_cross_cell_state(
+        self,
+        current: str | tuple[str, ...] | None,
+        editor: Editor,
+        number: int,
+    ) -> None:
+        """Диагностика подмены ячейки при чтении состояния цепочкой.
+
+        Состояние читается записанным css-якорем ячейки; позиционный дрейф
+        строк таблицы или чужой открытый попап дают чтение чужой ячейки, и
+        цепочка молча правит не ту строку. Два сигнала: чипы вне словаря
+        истории своего редактора и один набор из двух и более чипов,
+        прочитанный за итерацию двумя разными редакторами. Только diaglog:
+        срыв прогона по этим признакам — решение владельца.
+        """
+
+        if current is None or editor.id not in self._chip_editors:
+            return
+        current_set = _chip_set(current)
+        vocabulary = self._chip_vocabulary.get(editor.id, frozenset())
+        foreign = sorted(chip for chip in current_set if chip not in vocabulary)
+        if foreign:
+            _resolve_debug_log(
+                f"ВНИМАНИЕ: шаг {number}: editor={editor.id} прочитаны чипы "
+                f"{foreign!r}, которых нет в записанной истории редактора, — "
+                "вероятный мусор от чужого клика либо подмена ячейки"
+            )
+        if len(current_set) < 2:
+            return
+        owner = self._multi_state_owner.get(current_set)
+        if owner is not None and owner != editor.id:
+            _resolve_debug_log(
+                f"ВНИМАНИЕ: шаг {number}: editor={editor.id} прочитан набор "
+                f"{sorted(current_set)!r} — тот же набор в этой итерации уже "
+                f"читался как editor={owner}; возможна подмена ячейки "
+                "(позиционный дрейф)"
+            )
+        elif owner is None:
+            self._multi_state_owner[current_set] = editor.id
+
     async def _next_select_value(
         self, step: Step, editor: Editor
     ) -> tuple[str | tuple[str, ...], int]:
@@ -832,6 +919,7 @@ class Replayer:
         current = await self._read_editor_value(
             replace(editor, targets=state_targets), _chain_hint(step)
         )
+        self._check_cross_cell_state(current, editor, number)
         selected, cursor = select_history_value(
             editor.history,
             current,
@@ -1125,10 +1213,15 @@ class Replayer:
             if editor.targets and editor.targets[0].kind is TargetKind.CSS
             else None
         )
+        popup_scope: str | None = None
         if cell is not None:
+            layers_before = await self._navigation.overlay_layer_paths()
             await self._navigation.click(
                 Target(TargetKind.CSS, f"{cell} i.mdi-chevron-down"),
                 self._step_timeout_ms,
+            )
+            popup_scope = await self._fresh_popup_layer(
+                layers_before, editor.id, number
             )
         option_target = Target(TargetKind.TEXT, chip)
         candidates = (option_target, *editor.targets)
@@ -1139,6 +1232,7 @@ class Replayer:
             value=chip,
             editor=editor.id,
         )
+        scope = popup_scope
         await self._execute_targeted(
             step,
             number,
@@ -1149,10 +1243,49 @@ class Replayer:
                 choice=True,
                 hint=hint,
                 expect_texts=(chip,),
+                popup_scope=scope,
             ),
             hint_override=None,
         )
         await self._navigation.dismiss_choice_popup()
+
+    async def _fresh_popup_layer(
+        self, before: Sequence[str], editor_id: str, number: int
+    ) -> str | None:
+        """Попап, открытый этим же кликом: ровно один новый путь среди видимых
+        слоёв-оверлеев и их детей (уровень экземпляров меню).
+
+        Оверлей монтируется асинхронно после клика по иконке списка, поэтому
+        при непустой странице снимок повторяется в коротком окне (до 0.4 с);
+        пустой снимок — гейта нет или он не читает пути, ожидать нечего.
+        Портал держит все меню детьми одного постоянного оверлея, поэтому
+        новый попап ищется и на уровне детей слоёв, а не только детей body.
+        Ноль или несколько новых путей — точная привязка недоступна, опция
+        ищется прежними путями разрешения."""
+
+        deadline = time.monotonic() + 0.4
+        fresh: list[str] = []
+        after: tuple[str, ...] = ()
+        while True:
+            after = await self._navigation.overlay_layer_paths()
+            if not after:
+                break
+            fresh = [path for path in after if path not in frozenset(before)]
+            if fresh or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.04)
+        if len(fresh) == 1:
+            _resolve_debug_log(
+                f"шаг {number}: editor={editor_id} слой попапа {fresh[0]} "
+                "открыт — опция ищется в нём"
+            )
+            return fresh[0]
+        _resolve_debug_log(
+            f"шаг {number}: editor={editor_id} новых слоёв попапа {len(fresh)} "
+            f"(слоёв до {len(before)}, после {len(after)}) — прежний путь "
+            "разрешения опции"
+        )
+        return None
 
     async def _ensure_choice_list_open(self, editor: Editor, number: int) -> None:
         """Открыть список ячейки перед кликом по именованной опции (прогон #8).
@@ -1211,19 +1344,57 @@ class Replayer:
                 hint,
             )
             return
-        cursor = await _dispatch_type(
-            self._navigation.enter_text,
-            target,
-            value,
-            timeout_ms,
-            None,
+        if editor.id not in self._text_chain_state:
+            # Первый ввод редактора в итерации: состояние поля читает гейт из
+            # самого документа (истина на старте). Вернулся курсор — цепочка
+            # дальше идёт позиционно, без чтения поля; курсор не вернулся —
+            # вводы остаются на чтении живого поля (прежнее поведение).
+            cursor = await _dispatch_type(
+                self._navigation.enter_text,
+                target,
+                value,
+                timeout_ms,
+                None,
+                editor.history,
+                self._editor_cursors.get(editor.id),
+                hint,
+                forward=self._chain_forward,
+            )
+            if cursor is not None:
+                self._editor_cursors[editor.id] = cursor
+                self._text_chain_state[editor.id] = ""
+            return
+        # Жест между вводами переоткрывает редактор с закоммиченным значением
+        # и отбрасывает незакоммиченный ввод — промежуточные чтения поля врут
+        # (колонка «Имя», прогон 2026-12-30): следующие вводы шагают по
+        # цепочке позиционно от курсора. current=None даёт хвостовую ветку
+        # select_history_value — ровно тот переход, что вернул бы гейт при
+        # живом чтении поля; fill заменяет содержимое целиком, отставшее
+        # значение поля на выбор пары не влияет.
+        selected, next_cursor = select_history_value(
             editor.history,
+            None,
             self._editor_cursors.get(editor.id),
-            hint,
             forward=self._chain_forward,
         )
-        if cursor is not None:
-            self._editor_cursors[editor.id] = cursor
+        if not isinstance(selected, str):
+            selected = " ".join(selected)
+        _resolve_debug_log(
+            f"ввод по модели: editor={editor.id}, выбрано={selected!r}, "
+            f"прямо={self._chain_forward} — чтение поля могло отстать от ввода"
+        )
+        await _dispatch_type(
+            self._navigation.enter_text,
+            target,
+            selected,
+            timeout_ms,
+            None,
+            None,
+            None,
+            hint,
+        )
+        self._text_chain_state[editor.id] = selected
+        self._editor_cursors[editor.id] = next_cursor
 
     async def _execute_targeted(
         self,
@@ -1305,6 +1476,7 @@ class Replayer:
                 targets = (exact, *(target for target in targets if target != exact))
         if _is_toast_click(step) and not await self._navigation.targets_present(targets):
             _resolve_debug_log(f"шаг {number}: ephemeral toast отсутствует — пропуск без зонда")
+            self._skipped_toast_steps.append(number)
             return False
         await self._materialize_probe(step, number, targets)
         hint = _chain_hint(step) if hint_override is None else hint_override
@@ -1479,7 +1651,21 @@ async def _dispatch_choice(
     choice: bool,
     hint: str | None,
     expect_texts: Sequence[str] | None = None,
+    popup_scope: str | None = None,
 ) -> None:
+    if popup_scope is not None and choice:
+        # Слой попапа открыт этой же ячейкой (дифф детей body): вариант ищется
+        # только в нём; вызов с popup_scope — новый гейт, старые подмены его
+        # не получают (None — прежние формы вызова дословно).
+        kwargs: dict[str, object] = {
+            "hint": hint,
+            "choice": True,
+            "popup_scope": popup_scope,
+        }
+        if expect_texts:
+            kwargs["expect_texts"] = expect_texts
+        await call(target, timeout_ms, **kwargs)
+        return
     if not choice:
         # Обычный клик с записанным текстом шага (шаг 9 сценария — не choice):
         # гейт получает те же ожидания, что и на choice-пути. Форма вызова
