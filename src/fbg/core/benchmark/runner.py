@@ -189,7 +189,9 @@ class BenchmarkRunner:
 
         self._notify_iteration_start(index, warmup=True)
         started = time.perf_counter()
-        await self._replayer.run_iteration(scenario, reuse_current_start=index == 0)
+        await self._replayer.run_iteration(
+            scenario, reuse_current_start=index == 0, iteration=index
+        )
         wall_ms = (time.perf_counter() - started) * 1000.0
         self._notify_iteration_end(index, wall_ms, warmup=True)
 
@@ -205,7 +207,7 @@ class BenchmarkRunner:
         started = time.perf_counter()
         try:
             timing = await self._replayer.run_iteration(
-                scenario, reuse_current_start=index == 0
+                scenario, reuse_current_start=index == 0, iteration=index
             )
         except (RunAborted, KeyboardInterrupt):
             self._partial_wall_ms = (time.perf_counter() - started) * 1000.0

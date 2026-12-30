@@ -143,6 +143,22 @@ _LOADING_PAGE: Final[str] = """<!doctype html>
 """
 
 
+_TRIPLE_CLICK_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0; font-family: sans-serif;">
+  <button id="switcher" class="switcher-trigger"
+          style="width:160px;height:32px;">СПб 21</button>
+  <script>
+    window.switcherClicks = 0;
+    document.getElementById('switcher').addEventListener('click', () => {
+      window.switcherClicks += 1;
+    });
+  </script>
+</body>
+</html>
+"""
+
 _SECOND_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
@@ -270,6 +286,21 @@ _CHECKBOX_PAGE: Final[str] = """<!doctype html>
 """
 
 
+_INLINE_CHECKBOX_PAGE: Final[str] = """<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;">
+  <div id="cell" class="cell_editable" style="width:160px;height:60px;">
+    <label class="wrapper" style="display:inline-block;width:160px;height:60px;">
+      <input id="smile" class="checkbox focus-element" type="checkbox"
+             style="margin:20px 0 0 20px;">
+    </label>
+  </div>
+</body>
+</html>
+"""
+
+
 _MULTI_MENU_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
@@ -369,11 +400,11 @@ _CHECKBOX_EDITOR_PAGE: Final[str] = """<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8"></head>
 <body>
-  <div id="cell" class="cell_editable" data-testid="color-cell">false</div>
+  <div id="cell" class="cell_editable" data-testid="color-cell">Зеленый</div>
   <div id="menu" hidden>
     <input id="red" type="checkbox" hidden>
     <label for="red"><span class="option-text">Красный</span></label>
-    <input id="green" type="checkbox" hidden>
+    <input id="green" type="checkbox" hidden checked>
     <label for="green"><span class="option-text">Зеленый</span></label>
   </div>
   <script>
@@ -381,10 +412,12 @@ _CHECKBOX_EDITOR_PAGE: Final[str] = """<!doctype html>
     const menu = document.getElementById('menu');
     const red = document.getElementById('red');
     const green = document.getElementById('green');
+    const names = { red: 'Красный', green: 'Зеленый' };
     cell.addEventListener('dblclick', () => { menu.hidden = !menu.hidden; });
     for (const input of [red, green]) {
       input.addEventListener('change', () => {
-        cell.textContent = String(input.checked);
+        (input === red ? green : red).checked = false;
+        cell.textContent = input.checked ? names[input.id] : '';
         menu.hidden = true;
       });
     }
@@ -724,8 +757,10 @@ def record_site(
     (root / "done.html").write_text(_DONE_PAGE, encoding="utf-8")
     (root / "alert.html").write_text(_ALERT_PAGE, encoding="utf-8")
     (root / "editing.html").write_text(_EDITING_PAGE, encoding="utf-8")
+    (root / "triple-click.html").write_text(_TRIPLE_CLICK_PAGE, encoding="utf-8")
     (root / "value-cycle.html").write_text(_VALUE_CYCLE_PAGE, encoding="utf-8")
     (root / "checkbox.html").write_text(_CHECKBOX_PAGE, encoding="utf-8")
+    (root / "checkbox-inline.html").write_text(_INLINE_CHECKBOX_PAGE, encoding="utf-8")
     (root / "multi-menu.html").write_text(_MULTI_MENU_PAGE, encoding="utf-8")
     (root / "text-retry.html").write_text(_TEXT_RETRY_PAGE, encoding="utf-8")
     (root / "covered-editor.html").write_text(_COVERED_EDITOR_PAGE, encoding="utf-8")
@@ -1506,7 +1541,7 @@ async def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
                 build_scenario("/editing.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
     finally:
         await session.close()
 
@@ -1518,6 +1553,51 @@ async def test_chrome_cell_double_click_and_contenteditable_record_and_replay(
         assert await page.evaluate("() => window.cellClicks") == 2
         assert await page.evaluate("() => document.getElementById('cell').textContent") == ""
         assert await page.evaluate("() => document.getElementById('note').innerText") == "plain text"
+    finally:
+        await session.close()
+
+
+async def test_chrome_triple_click_records_extra_click_and_replays_three_clicks(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = await _open_record_session(f"{origin}/triple-click.html")
+    try:
+        page = cast("Any", session._page)
+        await page.click("#switcher", click_count=3)
+        facts = await _drain_until(
+            session,
+            lambda c: any(
+                fact.get("type") == "click" and fact.get("detail") == 3
+                for fact in c
+            )
+            and _has_fact_of_type(c, "dblclick"),
+        )
+
+        click_facts = [fact for fact in facts if fact.get("type") == "click"]
+        assert [fact.get("detail") for fact in click_facts] == [1, 3]
+        steps = collect_steps(facts)
+        assert [step.type for step in steps] == [
+            StepType.DOUBLE_CLICK,
+            StepType.CLICK,
+        ]
+        scenario = parse_scenario(
+            serialize_scenario(
+                build_scenario(
+                    "/triple-click.html",
+                    Viewport(width=1280, height=800),
+                    steps,
+                )
+            )
+        )
+    finally:
+        await session.close()
+
+    session = await _open_replay_session(f"{origin}/triple-click.html")
+    try:
+        await Replayer(session, origin, step_delay_ms=0).run_iteration(scenario)
+        page = cast("Any", session._page)
+        assert await page.evaluate("() => window.switcherClicks") == 3
     finally:
         await session.close()
 
@@ -1622,7 +1702,7 @@ async def test_chrome_before_after_value_and_text_alias_cycle(
                 )
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
     finally:
         await session.close()
 
@@ -1669,6 +1749,95 @@ async def test_chrome_nested_checkbox_uses_semantic_label_after_layout_change(
             scenario, reuse_current_start=True
         )
         assert await page.evaluate("() => document.getElementById('red').checked") is True
+    finally:
+        await session.close()
+
+
+async def test_chrome_inline_checkbox_records_factual_states(
+    record_site: tuple[str, Path],
+) -> None:
+    origin, _root = record_site
+    session = await _open_record_session(f"{origin}/checkbox-inline.html")
+    try:
+        page = cast("Any", session._page)
+        all_facts: list[dict[str, object]] = []
+
+        async def click_and_click_facts(action: Any) -> list[dict[str, object]]:
+            await action()
+            facts = await _drain_until(
+                session,
+                lambda collected: any(
+                    fact.get("type") == "click"
+                    and fact.get("editor_css_path") is not None
+                    for fact in collected
+                ),
+            )
+            all_facts.extend(facts)
+            return [
+                fact
+                for fact in facts
+                if fact.get("type") == "click"
+                and fact.get("editor_css_path") is not None
+            ]
+
+        first = await click_and_click_facts(lambda: page.click("#smile"))
+        assert len(first) == 1
+        assert (
+            first[0].get("css"),
+            first[0].get("choice_before"),
+            first[0].get("choice_value"),
+        ) == ("input.checkbox.focus-element", "false", "true")
+        assert await page.locator("#smile").is_checked() is True
+
+        second = await click_and_click_facts(lambda: page.click("#smile"))
+        assert len(second) == 1
+        assert (
+            second[0].get("css"),
+            second[0].get("choice_before"),
+            second[0].get("choice_value"),
+        ) == ("input.checkbox.focus-element", "true", "false")
+        assert await page.locator("#smile").is_checked() is False
+
+        third = await click_and_click_facts(
+            lambda: page.locator("#cell label.wrapper").click()
+        )
+        assert len(third) == 1
+        assert (
+            third[0].get("css"),
+            third[0].get("choice_before"),
+            third[0].get("choice_value"),
+        ) == ("label.wrapper", "false", "true")
+        assert await page.locator("#smile").is_checked() is True
+
+        steps = collect_steps(all_facts)
+        click_steps = [step for step in steps if step.type is StepType.CLICK]
+        assert [(step.before_value, step.value) for step in click_steps] == [
+            ("false", "true"),
+            ("true", "false"),
+            ("false", "true"),
+        ]
+        scenario = build_scenario(
+            "/checkbox-inline.html", Viewport(width=1280, height=800), steps
+        )
+        editor = next(ed for ed in scenario.editors if ed.id == click_steps[0].editor)
+        assert [(change.before, change.after) for change in editor.history] == [
+            ("false", "true"),
+            ("true", "false"),
+            ("false", "true"),
+        ]
+    finally:
+        await session.close()
+
+    session = await _open_replay_session(f"{origin}/checkbox-inline.html")
+    try:
+        page = cast("Any", session._page)
+        await page.evaluate("() => { document.getElementById('smile').checked = true; }")
+        replayer = Replayer(session, origin, step_delay_ms=0)
+        for iteration, expected in ((0, False), (1, True), (2, False)):
+            await replayer.run_iteration(
+                scenario, reuse_current_start=True, iteration=iteration
+            )
+            assert await page.locator("#smile").is_checked() is expected
     finally:
         await session.close()
 
@@ -1818,7 +1987,7 @@ async def test_chrome_choice_editor_records_once_and_cycles_on_replay(
                 build_scenario("/choice-editor.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
         assert [
             (change.before, change.after) for change in scenario.editors[0].history
         ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
@@ -1843,9 +2012,13 @@ async def test_chrome_choice_editor_records_once_and_cycles_on_replay(
         await session.close()
 
 
-async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
+async def test_chrome_checkbox_editor_records_option_identity_chain(
     record_site: tuple[str, Path],
 ) -> None:
+    """2.26/AC1: контрол-чекбокс в поповере — это опция списка, а не булев
+    переключатель ячейки. В историю попадает имя выбранного значения, повтор
+    ходит по цепочке имён и разрешает шаг по text-идентичности опции."""
+
     origin, _root = record_site
     session = await _open_record_session(f"{origin}/checkbox-editor.html")
     try:
@@ -1857,7 +2030,8 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         facts = await _drain_until(
             session,
             lambda collected: sum(
-                fact.get("type") == "click" and fact.get("choice_value") == "true"
+                fact.get("type") == "click"
+                and fact.get("choice_value") in {"Красный", "Зеленый"}
                 for fact in collected
             )
             >= 2,
@@ -1866,8 +2040,8 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         choices = [step for step in steps if step.type is StepType.CLICK]
         assert len(choices) == 2
         assert [(step.before_value, step.value) for step in choices] == [
-            ("false", "true"),
-            ("false", "true"),
+            ("Зеленый", "Красный"),
+            ("Красный", "Зеленый"),
         ]
         scenario = parse_scenario(
             serialize_scenario(
@@ -1876,15 +2050,76 @@ async def test_chrome_checkbox_editor_reverses_actual_boolean_state(
         )
         assert [
             (change.before, change.after) for change in scenario.editors[0].history
-        ] == [("false", "true"), ("false", "true")]
+        ] == [("Зеленый", "Красный"), ("Красный", "Зеленый")]
         replayer = Replayer(session, origin, step_delay_ms=0, step_timeout_ms=500)
 
-        await replayer.run_iteration(scenario, reuse_current_start=True)
-        assert await page.locator("#red").is_checked() is False
-        assert await page.locator("#green").is_checked() is False
-        await replayer.run_iteration(scenario, reuse_current_start=True)
-        assert await page.locator("#red").is_checked() is True
+        await replayer.run_iteration(scenario, reuse_current_start=True, iteration=0)
+        assert await page.locator("#cell").text_content() == "Зеленый"
         assert await page.locator("#green").is_checked() is True
+        assert await page.locator("#red").is_checked() is False
+        await replayer.run_iteration(scenario, reuse_current_start=True, iteration=1)
+        assert await page.locator("#cell").text_content() == "Зеленый"
+        assert await page.locator("#green").is_checked() is True
+        assert await page.locator("#red").is_checked() is False
+    finally:
+        await session.close()
+
+
+async def test_chrome_chip_observer_tracks_multi_single_and_empty_state(
+    record_site: tuple[str, Path],
+) -> None:
+    """Наблюдатель чипов эмитит editor_state не только для набора из двух и
+    более чипов, но и при переходе к одиночному чипу и пустоте — конечное
+    состояние ячейки не остаётся устаревшим мульти-набором."""
+
+    origin, _root = record_site
+    session = await _open_record_session(f"{origin}/index.html")
+    try:
+        page = cast("Any", session._page)
+        await page.evaluate(
+            """() => {
+              const cell = document.createElement('div');
+              cell.id = 'color';
+              cell.className = 'cell_editable';
+              for (const text of ['Белый', 'Синий']) {
+                const chip = document.createElement('span');
+                chip.className = 'selected-item';
+                chip.textContent = text;
+                const cross = document.createElement('i');
+                cross.className = 'mdi-close-circle';
+                chip.appendChild(cross);
+                cell.appendChild(chip);
+              }
+              document.body.appendChild(cell);
+            }"""
+        )
+        facts = await _drain_until(
+            session, lambda c: any(f.get("type") == "editor_state" for f in c)
+        )
+        states = [f for f in facts if f.get("type") == "editor_state"]
+        assert states[-1]["editor_values"] == ["Белый", "Синий"]
+
+        await page.evaluate(
+            """() => {
+              document.querySelector('#color .selected-item').remove();
+            }"""
+        )
+        facts = await _drain_until(
+            session, lambda c: any(f.get("type") == "editor_state" for f in c)
+        )
+        states = [f for f in facts if f.get("type") == "editor_state"]
+        assert states[-1]["editor_values"] == "Синий"
+
+        await page.evaluate(
+            """() => {
+              document.getElementById('color').replaceChildren();
+            }"""
+        )
+        facts = await _drain_until(
+            session, lambda c: any(f.get("type") == "editor_state" for f in c)
+        )
+        states = [f for f in facts if f.get("type") == "editor_state"]
+        assert states[-1]["editor_values"] == ""
     finally:
         await session.close()
 
@@ -1960,7 +2195,7 @@ async def test_chrome_native_confirm_prompt_and_dismiss_record_and_replay(
                 build_scenario("/native.html", Viewport(width=1280, height=800), steps)
             )
         )
-        assert scenario.schema_version == 6
+        assert scenario.schema_version == 8
         assert "secret message" not in serialize_scenario(scenario)
     finally:
         await session.close()

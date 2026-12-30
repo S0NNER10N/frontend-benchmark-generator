@@ -4,30 +4,37 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from playwright.async_api import Browser
 
+from fbg import diaglog
 from fbg.models.scenario import Target, TargetKind, Viewport, WheelEvent
 from fbg.platform.injection import (
     RECORD_BINDING_NAME,
+    RECORD_INSTALLED_FLAG,
     SPA_BINDING_NAME,
     ActionInjection,
     InjectionMode,
+    record_diagnostics_script,
     source_for,
 )
 from fbg.platform.readiness import PAGE_READY_TIMEOUT_MS, ReadinessFailed
 from fbg.platform.session import (
+    _CHAIN_EVAL_TIMEOUT_MS,
     ActionFailed,
     BrowserSession,
+    ElementFace,
     NavigationFailed,
     SessionError,
     SessionState,
     StrictAmbiguity,
     TargetNotFound,
     _new_context,
+    _scroll_if_covered,
 )
 
 from .conftest import FakeDialog, FakeKeyboard, FakeLocator, FakeMouse, FakePortalPage
@@ -671,12 +678,13 @@ async def test_new_context_passes_https_verification_policy(ignore_https_errors:
 
 async def test_record_mode_subscribes_diag_event_listeners() -> None:
     """Монтаж record подписывает сессию на события страницы: нативные диалоги и
-    скачивания (уровень страницы), новые страницы (уровень контекста — вкладку
-    может открыть и пользователь headed-окна); вне record слушателей нет."""
+    скачивания (уровень страницы), ответы xhr/fetch (слой сохранений v8) и
+    новые страницы (уровень контекста — вкладку может открыть и пользователь
+    headed-окна); вне record слушателей ответов нет."""
 
     record_page = FakePortalPage()
     await BrowserSession(PORTAL_URL, page=record_page).open(injection_mode=InjectionMode.RECORD)
-    assert list(record_page.event_handlers) == ["dialog", "download"]
+    assert list(record_page.event_handlers) == ["dialog", "download", "response"]
     assert list(record_page.context.event_handlers) == ["page"]
     plain_page = FakePortalPage()
     await BrowserSession(PORTAL_URL, page=plain_page).open()
@@ -722,6 +730,67 @@ async def test_context_page_event_records_fact_and_closes_tab() -> None:
     new_page = await page.simulate_context_page()
     assert new_page.closed is True
     assert await session.consume_record_facts() == ({"type": "tab"},)
+
+
+async def test_record_response_listener_emits_only_mutating_xhr_fetch_with_timing() -> None:
+    """Слой сохранений v8: слушатель response отсекает чтения/preflight
+    (GET/HEAD/OPTIONS) и не-API ресурсы, пропуская только мутирующие
+    xhr/fetch (POST/PUT/PATCH/DELETE) с метками времени из request.timing."""
+
+    class FakeRequest:
+        def __init__(
+            self,
+            resource_type: str,
+            method: str,
+            timing: dict[str, float] | None = None,
+        ) -> None:
+            self.resource_type = resource_type
+            self.method = method
+            self.timing = timing
+
+    class FakeResponse:
+        def __init__(self, status: object, request: FakeRequest) -> None:
+            self.status = status
+            self.request = request
+
+    page = FakePortalPage()
+    session = await _confirmed_record_session(page)
+    handler = page.event_handlers["response"][0]
+
+    # Игнорируются: GET, HEAD, OPTIONS, document, bool-status.
+    handler(FakeResponse(200, FakeRequest("fetch", "GET")))
+    handler(FakeResponse(200, FakeRequest("xhr", "HEAD")))
+    handler(FakeResponse(204, FakeRequest("fetch", "OPTIONS")))
+    handler(FakeResponse(200, FakeRequest("document", "POST")))
+    handler(FakeResponse(True, FakeRequest("fetch", "POST")))
+
+    # Принимаются: мутирующие xhr/fetch с timing браузера и с fallback без timing.
+    handler(
+        FakeResponse(
+            200,
+            FakeRequest(
+                "fetch",
+                "post",
+                timing={"startTime": 1_700_000_000_000.4, "responseStart": 45.2},
+            ),
+        )
+    )
+    handler(FakeResponse(500, FakeRequest("xhr", "PATCH", timing=None)))
+
+    facts = await session.consume_record_facts()
+    assert len(facts) == 2
+    assert facts[0] == {
+        "type": "save_response",
+        "status": 200,
+        "method": "POST",
+        "t": 1_700_000_000_046,
+        "request_t": 1_700_000_000_000,
+    }
+    assert facts[1]["type"] == "save_response"
+    assert facts[1]["status"] == 500
+    assert facts[1]["method"] == "PATCH"
+    assert type(facts[1]["t"]) is int
+    assert "request_t" not in facts[1]
 
 
 async def test_diag_events_keep_stream_order_with_batches() -> None:
@@ -1106,6 +1175,141 @@ async def test_choice_popup_matches_nested_span_for_label_recorded_target() -> N
     assert page.actions == [("click", "text:ванильное[1]", "", 5000.0)]
 
 
+async def test_choice_popup_window_is_depth_independent_of_recorded_target() -> None:
+    """Запись берёт `label.options-item`, `get_by_text` — вложенный в него
+    `span.option-text`: клон лежит на звено глубже записанной цели. Окно
+    контейнера сопоставляется с внешним концом родословной, поэтому глубина
+    клона на выбор не влияет; со сдвигом от внутреннего конца окно съезжает
+    на звено и опция не находится вовсе."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:ванильное": 2}
+    page.match_visibility = {"text:ванильное": (True, True)}
+    page.match_chains = {
+        "text:ванильное": (
+            # Чип другой ячейки: расходятся на втором звене.
+            (
+                "span",
+                "div:nth-child(2)",
+                "div",
+                "div",
+                "div:nth-child(32)",
+                "div",
+                "div",
+                "main",
+            ),
+            # Опция записанного popup: span внутри label:nth-child(2).
+            (
+                "span",
+                "label:nth-child(2)",
+                "div",
+                "div",
+                "div",
+                "div:nth-child(9)",
+                "div:nth-child(4)",
+            ),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "ванильное"),
+        5000,
+        hint="body > div:nth-child(4) > div:nth-child(9) > div > div > div > label:nth-child(2)",
+        choice=True,
+    )
+
+    assert page.actions == [("click", "text:ванильное[1]", "", 5000.0)]
+
+
+async def test_popup_scope_restricts_option_to_opened_layer() -> None:
+    """popup_scope чип-добавления (слой, открытый этой ячейкой): оба клона
+    видимы и вне main, но опция кликается только в захваченном слое —
+    «первый клон вне main» чужого попапа больше не исполняется."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            ("span", "label:nth-child(2)", "div", "div:nth-child(12)"),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(12)",
+    )
+
+    assert page.actions == [("click", "text:Красный[1]", "", 5000.0)]
+
+
+async def test_popup_scope_without_match_falls_back_to_overlay_first() -> None:
+    """В захваченном слое совпадений нет → прежние пути разрешения:
+    первый видимый клон вне main (клон чужого слоя), поведение дословно
+    прежнее — привязка не ужесточается молча в отказ."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            ("span", "main"),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(12)",
+    )
+
+    assert page.actions == [("click", "text:Красный[0]", "", 5000.0)]
+
+
+async def test_popup_scope_matches_menu_child_of_shared_overlay_layer() -> None:
+    """Scope уровня экземпляра меню («… > div:nth-child(9)» внутри постоянного
+    оверлея): портал монтирует все меню детьми одного слоя, новый попап не
+    прямой ребёнок body — совпадение ищется по хвосту родословной клона,
+    а не только по её вершине (2026-12-30: «новых слоёв попапа 0» на каждый
+    клик опции)."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Красный": 2}
+    page.match_visibility = {"text:Красный": (True, True)}
+    page.match_chains = {
+        "text:Красный": (
+            ("span", "div:nth-child(32)"),
+            (
+                "span",
+                "label:nth-child(2)",
+                "div",
+                "div",
+                "div",
+                "div:nth-child(9)",
+                "div:nth-child(4)",
+            ),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Красный"),
+        5000,
+        choice=True,
+        popup_scope="body > div:nth-child(4) > div:nth-child(9)",
+    )
+
+    assert page.actions == [("click", "text:Красный[1]", "", 5000.0)]
+
+
 async def test_absent_candidate_uses_available_exact_fallback_without_action() -> None:
     page = FakePortalPage()
     page.absent_descriptions = frozenset({"text:старый текст"})
@@ -1150,6 +1354,60 @@ async def test_absent_candidate_with_data_context_anchor_waits_full_timeout(hint
     # операция была испробована с полным таймаутом — не немедленный fallback
     assert page.actions == []
     assert page.action_attempts == [("click", "text:старый текст", "", 15000.0)]
+
+
+async def test_data_context_anchor_skipping_fallback_is_journaled(
+    tmp_path: Path,
+) -> None:
+    """Правка 2026-12-11: отказ правила немедленного fallback для якоря в
+    data-контексте оставляют след в диагножурнале (AC1) — строка отличает этот
+    класс от немедленного fallback; для не-data якоря строки нет вовсе."""
+
+    page = FakePortalPage()
+    page.absent_descriptions = frozenset({"text:старый текст"})
+    page.timeout_descriptions = frozenset({"text:старый текст"})
+    session = await _confirmed_session(page)
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        with pytest.raises(TargetNotFound, match="не найдена за"):
+            await session.click(
+                Target(TargetKind.TEXT, "старый текст"),
+                15000,
+                hint="body > div:nth-child(2) > table > tbody > tr:nth-child(6) > td:nth-child(1) > a",
+            )
+    finally:
+        diaglog.close_diag_log()
+
+    log_text = journal.read_text(encoding="utf-8")
+    assert "якорь в data-контексте" in log_text
+    assert "немедленный fallback не применяется" in log_text
+    assert "точный css-path доступен → немедленный fallback" not in log_text
+
+
+async def test_non_data_context_anchor_fallback_is_journaled(tmp_path: Path) -> None:
+    """Правка 2026-12-11, граница AC1: не-data якорь (формы, навигация)
+    сохраняет правило немедленного fallback дословно — журнал пишет именно
+    эту строку, и строки data-контекста в нём нет."""
+
+    page = FakePortalPage()
+    page.absent_descriptions = frozenset({"text:старый текст"})
+    session = await _confirmed_session(page)
+    journal = tmp_path / "resolve.log"
+    diaglog.open_diag_log(journal)
+    try:
+        with pytest.raises(TargetNotFound, match="точный css-path"):
+            await session.click(
+                Target(TargetKind.TEXT, "старый текст"),
+                15000,
+                hint="body > div > label:nth-child(2)",
+            )
+    finally:
+        diaglog.close_diag_log()
+
+    log_text = journal.read_text(encoding="utf-8")
+    assert "точный css-path доступен → немедленный fallback" in log_text
+    assert "якорь в data-контексте" not in log_text
 
 
 async def test_all_visible_tie_falls_back_to_first_visible() -> None:
@@ -1872,3 +2130,190 @@ async def test_double_click_retargets_textarea_covered_by_editable_cell() -> Non
             5000.0,
         )
     ]
+
+
+async def test_hover_scrolls_target_covered_by_sticky_panel_before_operation() -> None:
+    """Липкая панель портала накрывает центр цели (прогон #5, тикет 2.26):
+    зонд fbg-scroll-if-covered центрирует цель в вьюпорте до операции, после
+    чего операция исполняется прежним путём — hit-target больше не встречает
+    чужой cover."""
+
+    page = FakePortalPage()
+    page.scroll_covers = {"css:textarea.text-area"}
+    session = await _confirmed_session(page)
+
+    await session.hover(Target(TargetKind.CSS, "textarea.text-area"), 5000)
+
+    assert page.scroll_probes == [("css:textarea.text-area", _CHAIN_EVAL_TIMEOUT_MS)]
+    assert [action[0] for action in page.actions] == ["hover"]
+
+
+async def test_hover_covered_center_skips_without_waiting() -> None:
+    """Центр цели закрыт чужим элементом и прокрутка его не освободила:
+    наведение не ждёт таймаут hit-target, а сразу отдаёт TargetNotFound —
+    перебор кандидатов и best-effort пропуск hover идут без ожидания."""
+
+    page = FakePortalPage()
+    page.center_covers = {"css:label.wrapper"}
+    session = await _confirmed_session(page)
+
+    with pytest.raises(TargetNotFound):
+        await session.hover(Target(TargetKind.CSS, "label.wrapper"), 5000)
+
+    assert page.actions == []
+    assert page.scroll_probes == [("css:label.wrapper", _CHAIN_EVAL_TIMEOUT_MS)]
+
+
+async def test_scroll_cover_probe_mechanics_failure_is_tolerated() -> None:
+    """Отказ механики зонда (evaluate падает) и грань без evaluate — False, не
+    SessionError: операция идёт прежним путём, реальную непоправимость закрытия
+    вскроет перебор кандидатов; True — только явный ответ «прокручено»."""
+
+    class BrokenFace:
+        async def evaluate(
+            self, script: str, arg: object = None, *, timeout: float | None = None
+        ) -> object:
+            raise RuntimeError("имитация отказа браузера при зонде прокрутки")
+
+    class CoveredFace:
+        async def evaluate(
+            self, script: str, arg: object = None, *, timeout: float | None = None
+        ) -> object:
+            return True
+
+    class BareFace:
+        """Грань без evaluate (подмены тестов прежней сигнатуры)."""
+
+    assert await _scroll_if_covered(cast("ElementFace", BrokenFace())) is False
+    assert await _scroll_if_covered(cast("ElementFace", CoveredFace())) is True
+    assert await _scroll_if_covered(cast("ElementFace", BareFace())) is False
+
+
+async def test_choice_text_prefers_clone_outside_main() -> None:
+    """Прогон #6 (тикет 2.26): среди видимых совпадений choice-текста приоритет
+    у клона вне main (popup-слой): чипы чужих ячеек таблицы стоят в DOM раньше
+    оверлея, и «первое видимое» попадало в них даже при открытом списке
+    целевой ячейки — клик тихо исполнялся над другой строкой."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Зеленый": 2}
+    page.match_chains = {
+        "text:Зеленый": (
+            ("button", "div:nth-child(1)", "main", "div:nth-child(3)"),
+            ("label", "div:nth-child(9)", "div:nth-child(4)"),
+        )
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(Target(TargetKind.TEXT, "Зеленый"), 5000, choice=True)
+
+    assert page.actions == [("click", "text:Зеленый[1]", "", 5000.0)]
+
+
+async def test_choice_scoping_skips_anchor_through_main() -> None:
+    """Прогон #7: hint клика по опции мог наследовать якорь ячейки (цепь
+    сквозь main) — дизамбигуация «записанного popup» по такому якорю выбирала
+    клон таблицы (чип чужой строки) вместо опции popup; якорь сквозь main
+    уступает место приоритету клона вне main."""
+
+    page = FakePortalPage()
+    page.multi_counts = {"text:Зеленый": 2}
+    page.match_chains = {
+        "text:Зеленый": (("label", "div", "main"), ("label",))
+    }
+    session = await _confirmed_session(page)
+
+    await session.click(
+        Target(TargetKind.TEXT, "Зеленый"), 5000, choice=True, hint="main > div"
+    )
+
+    assert page.actions == [("click", "text:Зеленый[1]", "", 5000.0)]
+
+
+# ------- зонд записываемого документа для журнала пустого сегмента записи
+
+
+async def test_record_diagnostics_reads_document_snapshot() -> None:
+    """Зонд пустого сегмента читает снимок документа одним evaluate и отдаёт
+    строку журнала: адрес, готовность, биндинг доставки, установившийся
+    record-скрипт, верхний фрейм, iframe и объём отрисованного тела. По этой
+    строке причина «фактов 0» устанавливается без повторного живого прогона
+    (журнал записи 2026-12-21: 339 с, ноль фактов, причина не установлена)."""
+
+    page = FakePortalPage()
+    page.record_diagnostics_value = {
+        "href": "https://portal.example/registry?domain=Euroday",
+        "ready": "complete",
+        "title": "Реестр",
+        "binding": "function",
+        "installed": True,
+        "top": True,
+        "iframes": 0,
+        "body_chars": 48210,
+    }
+    session = await _confirmed_session(page)
+
+    line = await session.record_diagnostics()
+
+    assert line == (
+        "адрес https://portal.example/registry?domain=Euroday; готовность complete; "
+        "заголовок Реестр; биндинг доставки function; record-скрипт установлен да; "
+        "верхний фрейм да; iframe 0; символов в теле 48210"
+    )
+
+
+async def test_record_diagnostics_tolerates_partial_snapshot() -> None:
+    """Частичный снимок не роняет строку журнала: отсутствующие поля — «нет
+    данных», прочитанное отдаётся как есть (страница могла ответить не всем)."""
+
+    page = FakePortalPage()
+    page.record_diagnostics_value = {
+        "href": "https://portal.example/x",
+        "binding": "undefined",
+    }
+    session = await _confirmed_session(page)
+
+    line = await session.record_diagnostics()
+
+    assert "адрес https://portal.example/x" in line
+    assert "биндинг доставки undefined" in line
+    assert line.count("нет данных") == 6
+
+
+async def test_record_diagnostics_reports_read_failure() -> None:
+    """Отказ чтения зонда — SessionError с текстом страницы: аксессор отказ не
+    глушит (права рвать сессию записи у него нет), глушит потребитель — cli."""
+
+    page = FakePortalPage()
+    page.record_diagnostics_error = "execution context was destroyed"
+    session = await _confirmed_session(page)
+
+    with pytest.raises(
+        SessionError, match="диагностика записываемого документа не прочитана"
+    ):
+        await session.record_diagnostics()
+
+
+async def test_record_diagnostics_rejects_non_object() -> None:
+    """Страница вернула не объект (снимка нет вовсе) — отказ чтения, а не
+    строка журнала из пустых полей: молчаливая пустота диагностики не годится."""
+
+    session = await _confirmed_session(FakePortalPage())
+
+    with pytest.raises(SessionError, match="вернула не объект"):
+        await session.record_diagnostics()
+
+
+def test_diagnostics_probe_names_match_record_source() -> None:
+    """Зонд читает те же имена, что ставит record-скрипт: имя биндинга доставки
+    и флаг установившегося скрипта берутся из констант platform.injection.
+    Расхождение имён было бы тихим — зонд всегда отвечал бы «биндинга нет» и
+    водил бы проверку по ложному следу."""
+
+    source = source_for(InjectionMode.RECORD)
+    probe = record_diagnostics_script()
+
+    assert "__FBG_INSTALLED_FLAG__" not in source  # маркер подставлен
+    assert f"window.{RECORD_INSTALLED_FLAG}" in source
+    assert f"window.{RECORD_INSTALLED_FLAG}" in probe
+    assert f"window.{RECORD_BINDING_NAME}" in probe

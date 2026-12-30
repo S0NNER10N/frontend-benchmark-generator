@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from fbg.models.scenario import (
     Coords,
     DragCoords,
+    SaveEvent,
     Step,
     StepType,
     Target,
@@ -23,7 +24,7 @@ def _fresh_step(
     value: str | None = None,
     key: str | None = None,
     coords: Coords | WheelCoords | DragCoords | None = None,
-    before_value: str | None = None,
+    before_value: str | tuple[str, ...] | None = None,
     editor: str | None = None,
     transition: Transition = Transition.NONE,
 ) -> Step:
@@ -59,7 +60,7 @@ class _PendingStep:
     key: str | None
     value: str | None = None
     coords: Coords | WheelCoords | DragCoords | None = None
-    before_value: str | None = None
+    before_value: str | tuple[str, ...] | None = None
     editor: str | None = None
     transition: Transition = Transition.NONE
     anchor: int = 0
@@ -97,7 +98,7 @@ class _FocusPeriod:
     anchor: int = 0
     started_t: int | None = None
     ended_t: int | None = None
-    before_value: str | None = None
+    before_value: str | tuple[str, ...] | None = None
     editor: str | None = None
 
 
@@ -108,8 +109,17 @@ class CollectionResult:
     orphan_spa — счётчик SPA-фактов без открытого шага-владельца: схема v1 не
     выражает их шагом (navigate — только смена документа), журнал записи cli
     печатает их число при stop (Матрица «SPA без владельца»).
+    editor_final_states — конечные состояния чиповых ячеек (модель наборов
+    2.26): последний срез после мутации (факт editor_state) по идентификатору
+    редактора — набор чипов, одиночный чип или пустота; сборщик сценария ставит
+    его after последнего действия истории редактора.
+    saves — события сохранения сегмента (слой сохранений v8): клик-триггер
+    и исход его запроса; ``step`` — индекс шага-триггера внутри сегмента,
+    cli пересчитывает его в глобальный индекс шагов при сливе сегментов.
     """
 
     steps: tuple[Step, ...]
     orphan_spa: int = 0
     editor_targets: tuple[tuple[str, tuple[Target, ...]], ...] = ()
+    editor_final_states: tuple[tuple[str, str | tuple[str, ...]], ...] = ()
+    saves: tuple[SaveEvent, ...] = ()

@@ -6,7 +6,7 @@ parent: epic-recorder
 covers: []
 after: [23]
 assignee: ""
-refined: false
+refined: true
 hitl: true
 risk: medium
 severity: P3
@@ -66,3 +66,6 @@ severity: P3
 - Decision: 2026-12-17 — backlog-пункт тикета 2.23 зарегистрирован отдельным тикетом 2.24 по решению владельца (выбор «завести тикетом» вместо «оставить отложенным» в сессии планирования развития проекта). Исполнение — по старту владельца; статус planned.
 - Note: 2026-12-17 — правка 2.23 shipped: ветка `fix/testing-different-scenarios` смержена в master PR #12 (коммит 087348e); код F1–F3 в `src/fbg/platform/session.py` и `src/fbg/core/replayer/replayer.py` (проверено git grep `_DATA_CONTEXT_TAGS` по master).
 - hitl-шаг: живая верификация — действие владельца (браузерные операции — owner-only).
+- Note: 2026-12-18 — правка реализована: `session.py` — публичная `chain_passes_data_context(chain)` рядом с `_DATA_CONTEXT_TAGS` (единая точка чтения списка тегов для core, AD-2); `replayer.py` — ветка отказа в цикле перебора `_execute_targeted` перед `perform`: при `semantic_missed` css-кандидат с data-контекстной цепочкой не исполняется, шаг срывается `RunAborted` с причиной класса AC1 и перечнем проверенных кандидатов. Хвост-аудит (2.17) на ветке отказа не вызывается. +2 пина (`test_positional_data_context_candidate_is_rejected`, `test_non_data_context_chain_still_executes_after_semantic_miss`), пин F3 тикета 2.23 (`test_probe_gate_ignores_positional_chain_candidate`) переехал осознанно: гейт-assertions дословны, исход перебора — новый (единственная точка конфликта; grep по `tests/` нашёл data-контекстные цепочки только в нём).
+- Note: 2026-12-18 — тройка зелёная: 774 passed (4:08) / mypy src tests 0 (49 файлов) / ruff 0. Сила новых пинов проверена мутацией: без ветки отказа оба новых пина падают, граница AC2 (не-data якорь) остаётся зелёной как и прежде.
+- Note: 2026-12-18 — живая верификация (AC4) не выполнялась: браузерные операции — owner-only. Тикет отмечен built; перевод в done — после живого прогона владельцем (устаревшая premиса данных → abort на месте дрейфа; штатный сценарий → completed).

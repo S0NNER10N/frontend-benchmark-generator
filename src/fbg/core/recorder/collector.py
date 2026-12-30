@@ -9,6 +9,7 @@ from typing import Final
 
 from fbg.models.scenario import (
     Coords,
+    SaveEvent,
     Step,
     StepType,
     Target,
@@ -28,18 +29,21 @@ from .facts import (
     _FACT_DOCUMENT_BOUNDARY,
     _FACT_DOUBLE_CLICK,
     _FACT_DRAG,
+    _FACT_EDITOR_STATE,
     _FACT_FIELD_END,
     _FACT_FIELD_FOCUS,
     _FACT_FIELD_INPUT,
     _FACT_HOVER,
     _FACT_KEY,
     _FACT_READY,
+    _FACT_SAVE_RESPONSE,
     _FACT_SCROLL,
     _FACT_SELECT,
     _FACT_SPA,
     _FACT_WHEEL,
     _drag_coords_of,
     _epoch_of,
+    _fact_int_field,
     _fact_str,
     _fact_time_of,
     _utf8_clean,
@@ -67,6 +71,152 @@ _HOVER_STOP_MS: Final[int] = 700
 #: Окно жеста двойного клика (мс) — общее для сворачивания пары быстрых
 #: вложенных кликов и составляющих dblclick (порог браузера для detail=2).
 _FAST_CLICK_WINDOW_MS: Final[int] = 500
+
+#: Реестр триггеров сохранения (слой сохранений v8): клик с такой целью —
+#: попытка сохранить состояние таблицы; исход запроса выводится первым
+#: xhr/fetch-ответом после клика (успех 2xx/3xx, иначе неуспех; на конце
+#: потока без ответа — неизвестно). Реестр расширяем: другие триггеры
+#: добавляются сюда без смены схемы (решение владельца 2026-12-23). Кнопка
+#: «Сохранить» портала не несёт ни aria-label, ни <label> — подпись приходит
+#: TEXT-целью, поэтому в реестре оба вида (прогон #4, 2026-12-24: клик не
+#: попадал в реестр и слой сохранений оставался инертным).
+_SAVE_TRIGGER_TARGETS: Final[frozenset[tuple[TargetKind, str]]] = frozenset(
+    {(TargetKind.LABEL, "Сохранить"), (TargetKind.TEXT, "Сохранить")},
+)
+#: HTTP-методы мутирующих запросов сохранения: чтения (GET/HEAD/OPTIONS) не
+#: сопоставляются с триггером сохранения.
+_SAVE_HTTP_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+#: Допуск расхождения часов/округления между меткой клика и сетевого запроса, мс.
+_SAVE_CLOCK_SKEW_MS: Final[int] = 50
+#: Окно сопоставления клика сохранения с началом сетевого запроса (или ответом,
+#: когда request_t не передан), мс: просроченный немой клик не перехватывает
+#: более поздний запрос.
+_SAVE_RESPONSE_WINDOW_MS: Final[int] = 30_000
+
+
+def _match_save_response(
+    pending_saves: list[tuple[int, int | None, tuple[Target, ...]]],
+    request_t: int | None,
+    response_t: int | None,
+) -> int | None:
+    """Индекс подходящего ожидания клика-триггера для сетевого ответа (v8).
+
+    Отбрасывает ответы запросов, начавшихся до клика, и просроченные ожидания
+    старше ``_SAVE_RESPONSE_WINDOW_MS``. При известном ``request_t`` выбирает
+    позднейшее допустимое ожидание (чтобы немой ранний клик не перехватывал
+    ответ следующего нажатия); без ``request_t`` — старейшее допустимое (FIFO).
+    """
+
+    eligible: list[int] = []
+    for pos, (_anchor, trigger_t, _targets) in enumerate(pending_saves):
+        if trigger_t is not None:
+            if request_t is not None:
+                if request_t + _SAVE_CLOCK_SKEW_MS < trigger_t:
+                    continue
+                if request_t - trigger_t > _SAVE_RESPONSE_WINDOW_MS:
+                    continue
+            if response_t is not None:
+                if response_t + _SAVE_CLOCK_SKEW_MS < trigger_t:
+                    continue
+                if (
+                    request_t is None
+                    and response_t - trigger_t > _SAVE_RESPONSE_WINDOW_MS
+                ):
+                    continue
+        eligible.append(pos)
+    if not eligible:
+        return None
+    return eligible[-1] if request_t is not None else eligible[0]
+
+#: Булево choice_value — контрол-чекбокс отдаёт собственное checked-состояние
+#: (choiceValue инъекции: String(before !== 'true')). Это состояние самого
+#: контрола, а не значение колонки последнего открытого редактора: булев клик
+#: без css-пути ячейки (чекбокс в поповере) не должен писаться в историю
+#: набора чипов — цепочка запрашивала у мульти-ячейки состояние 'true' и
+#: реплей срывал итерацию (прогон #4, 2026-12-24, шаг 46).
+_BOOLEAN_CHOICE_VALUES: Final[frozenset[str]] = frozenset({"true", "false"})
+
+
+def _option_removed(
+    previous: str | tuple[str, ...], option: str
+) -> str | tuple[str, ...]:
+    """Состояние ячейки после снятия выбранной опции поповера (toggle-off):
+    из набора чипов опция вычитается, одиночное значение обнуляется. Если
+    опции в известном состоянии нет — состояние не меняется."""
+
+    if isinstance(previous, tuple):
+        remaining = tuple(item for item in previous if item != option)
+    elif previous == option:
+        remaining = ()
+    else:
+        return previous
+    if not remaining:
+        return ""
+    if len(remaining) == 1:
+        return remaining[0]
+    return remaining
+
+
+def _css_chain_of(targets: tuple[Target, ...]) -> str | None:
+    """Извлекает структурный CSS-путь (с « > ») из списка целей шага."""
+
+    return next(
+        (
+            target.value
+            for target in reversed(targets)
+            if target.kind is TargetKind.CSS and " > " in target.value
+        ),
+        None,
+    )
+
+
+def _same_css_element(left: tuple[Target, ...], right: tuple[Target, ...]) -> bool:
+    """Указывают ли две цели на один и тот же DOM-узел по структурному
+    CSS-пути (даже если динамические классы элемента, например
+    ``.cell_freeze_left``, изменились между mouseover/click и dblclick)."""
+
+    left_chain = _css_chain_of(left)
+    return left_chain is not None and left_chain == _css_chain_of(right)
+
+
+def _hover_matches_field(
+    hover_targets: tuple[Target, ...],
+    field_targets: tuple[Target, ...],
+    *,
+    field_css_path: str | None = None,
+    editor_css_path: str | None = None,
+) -> bool:
+    """Наведение на само поле ввода или элемент внутри той же редактируемой
+    ячейки (например, label.wrapper вокруг textarea): при активном вводе
+    такое наведение не является самостоятельным шагом."""
+
+    if field_targets:
+        if hover_targets == field_targets:
+            return True
+        # mouseover-факт не несёт placeholder (в отличие от field_focus/
+        # field_input): совпадающие цели поля без placeholder — то же поле.
+        comparable_field = tuple(
+            target
+            for target in field_targets
+            if target.kind is not TargetKind.PLACEHOLDER
+        )
+        if comparable_field and hover_targets == comparable_field:
+            return True
+    hover_chain = _css_chain_of(hover_targets)
+    if hover_chain is None:
+        return False
+    if editor_css_path is not None and (
+        hover_chain == editor_css_path
+        or hover_chain.startswith(f"{editor_css_path} ")
+    ):
+        return True
+    if field_css_path is not None and (
+        hover_chain == field_css_path
+        or field_css_path.startswith(f"{hover_chain} ")
+        or hover_chain.startswith(f"{field_css_path} ")
+    ):
+        return True
+    return False
 
 
 def _is_fast_nested_click(pending: _PendingStep, fact: Mapping[str, object]) -> bool:
@@ -139,12 +289,13 @@ def _classify(
     значения в один шаг type; закрывается field_end, управляющей клавишей,
     границей документов или концом потока. Серии hover и нативной прокрутки
     сворачиваются к последнему факту, wheel-серия хранит каждое событие; своё событие
-    закрытия — чужое действие с исходом none: клик/select/drag несут метку t и
-    материализуют серию лишь при выраженной остановке — дельта от метки t
-    последнего её факта до чужого действия ≥ _HOVER_STOP_MS, иначе транзит
-    отбрасывается молча; keypress метки не несёт и закрывает серию как
-    прежде всегда (follow-up D-2(iii)); факт без метки t с любой стороны
-    (старые сегменты, страница не дала) — прежнее поведение. Граница документов (full, без поглощения — серии не действия)
+    закрытия — чужое действие с исходом none: клик/select/drag/field_input/
+    keypress с меткой t материализуют серию лишь при выраженной остановке —
+    дельта от метки t последнего её факта до чужого действия ≥ _HOVER_STOP_MS,
+    иначе транзит отбрасывается молча (follow-up D-2(iii)); факт без метки t с
+    любой стороны (старые сегменты, страница не дала) — прежнее поведение.
+    Наведение на само активное поле ввода или элемент его редактируемой ячейки
+    при вводе/закрытии периода отбрасывается независимо от паузы. Граница документов (full, без поглощения — серии не действия)
     и конец потока (none) материализуют серию всегда, без порога; SPA и
     диагностические факты, факты другой серии и field_focus серии не рвут —
     в живом Chrome focusin всегда предшествует клику по фокусируемому
@@ -197,7 +348,25 @@ def _classify(
     absorb_pending = False
     editor_ids: dict[tuple[str, str], str] = {}
     editor_targets: dict[str, tuple[Target, ...]] = {}
-    editor_values: dict[str, str] = {}
+    #: Последнее известное состояние ячейки-редактора: одиночная строка (v6) либо
+    #: набор чипов (модель наборов 2.26) — «до» следующего действия на этом
+    #: редакторе. Набор читается из факта editor_values (мульти-ячейка), строка —
+    #: из editor_value (одиночная ячейка).
+    editor_values: dict[str, str | tuple[str, ...]] = {}
+    #: Конечное состояние чиповой ячейки (модель наборов 2.26): последний срез
+    #: после мутации (факт editor_state) по идентификатору редактора — набор
+    #: чипов, одиночный чип или пустота. Это after последнего действия истории
+    #: — состояние, в котором ячейка остаётся после всех записанных кликов;
+    #: без него цепочка не сопоставляет текущее (конечное) состояние при повторе.
+    editor_final_states: dict[str, str | tuple[str, ...]] = {}
+    #: Ожидания кликов-триггеров сохранения (слой сохранений v8): якорь факта,
+    #: метка клика и цели. Исход выводит первый xhr/fetch-ответ после клика и
+    #: переносит ожидание в resolved_saves; на конце потока без ответа —
+    #: неизвестный исход.
+    pending_saves: list[tuple[int, int | None, tuple[Target, ...]]] = []
+    resolved_saves: list[
+        tuple[int, int | None, int | None, str, tuple[Target, ...]]
+    ] = []
     active_editor: str | None = None
     #: Позиция последнего клик-факта (аманд 2.20 итерации 1): составляющая,
     #: соседняя с dblclick, читается из неё, а не из pending.anchor — свёрнутый
@@ -256,20 +425,56 @@ def _classify(
         )
         pending = None
 
+    def hover_matches_active_field(
+        field_targets: tuple[Target, ...],
+        *,
+        editor_id: str | None,
+        fact: Mapping[str, object] | None = None,
+    ) -> bool:
+        """Проверяет, что открытая серия hover указывает на само поле или его
+        редактируемую ячейку."""
+
+        if hover_targets is None:
+            return False
+        cell_path = _fact_str(fact, "editor_css_path") if fact is not None else None
+        if cell_path is None and editor_id is not None:
+            cell_targets = editor_targets.get(editor_id, ())
+            if cell_targets and cell_targets[0].kind is TargetKind.CSS:
+                cell_path = cell_targets[0].value
+        field_path = (
+            _fact_str(fact, "css_path") if fact is not None else None
+        ) or _css_chain_of(field_targets)
+        return _hover_matches_field(
+            hover_targets,
+            field_targets,
+            field_css_path=field_path,
+            editor_css_path=cell_path,
+        )
+
     def close_period(transition: Transition) -> None:
         """Закрывает период фокуса: клик до ввода — раньше шага type.
 
         Поле без единого кандидата цели или без значения шага type не даёт.
         """
 
-        nonlocal period
+        nonlocal period, hover_targets, hover_stopped_t
         if period is None:
             return
         close_pending()
+        if period.value is not None and hover_matches_active_field(
+            period.targets,
+            editor_id=period.editor,
+        ):
+            hover_targets = None
+            hover_stopped_t = None
         if period.editor is not None and period.value is not None:
             before = period.before_value
             if before is None:
-                before = editor_values.get(period.editor, period.value)
+                # Период type — текстовое поле, чипов не знает; набор в
+                # editor_values сюда не попадает, но тип словарь общий — берём
+                # только строковое состояние (иначе type-шаг получил бы набор).
+                remembered = editor_values.get(period.editor, period.value)
+                before = remembered if isinstance(remembered, str) else period.value
             editor_values[period.editor] = period.value
             if period.before_value is not None:
                 period.before_value = before
@@ -283,7 +488,7 @@ def _classify(
                         value=_utf8_clean(period.value),
                         before_value=(
                             _utf8_clean(period.before_value)
-                            if period.before_value is not None
+                            if isinstance(period.before_value, str)
                             else None
                         ),
                         editor=period.editor,
@@ -300,13 +505,12 @@ def _classify(
         и закрывает её.
 
         closing_t — метка t чужого действия, закрывающего серию (клик/select/
-        drag); с ней серия материализуется лишь при выраженной остановке —
-        дельта до метки последнего факта серии ≥ _HOVER_STOP_MS (D-2(iii)),
-        иначе транзит отбрасывается молча. Keypress метки не несёт и закрывает
-        серию без closing_t как прежде всегда. Без меток с обеих сторон
-        (закрытие границей документов или концом потока — closing_t не
-        передаётся; факт без t с любой стороны: старые сегменты, страница
-        не дала) — прежнее поведение: материализация.
+        drag/field_input/keypress); с ней серия материализуется лишь при
+        выраженной остановке — дельта до метки последнего факта серии ≥
+        _HOVER_STOP_MS (D-2(iii)), иначе транзит отбрасывается молча. Без меток
+        с обеих сторон (закрытие границей документов или концом потока —
+        closing_t не передаётся; факт без t с любой стороны: старые сегменты,
+        страница не дала) — прежнее поведение: материализация.
         """
 
         nonlocal hover_targets, hover_stopped_t
@@ -354,18 +558,87 @@ def _classify(
         scroll_coords = None
         scroll_targets = ()
 
+    def register_save_trigger(
+        anchor: int, trigger_t: int | None, targets: tuple[Target, ...]
+    ) -> None:
+        """Регистрирует ожидание ответа на клик-триггер сохранения.
+
+        При сворачивании быстрого двойного клика на один якорь обновляет уже
+        открытое ожидание того же шага вместо создания дубля (иначе один ответ
+        оставит второе ожидание со статусом unknown поверх resolved-исхода).
+        """
+
+        for pos, (existing_anchor, _existing_t, _existing_targets) in enumerate(
+            pending_saves
+        ):
+            if existing_anchor == anchor:
+                pending_saves[pos] = (anchor, trigger_t, targets)
+                return
+        pending_saves.append((anchor, trigger_t, targets))
+
+    def rebind_save_anchor(old_anchor: int, new_anchor: int) -> None:
+        """Переносит привязку событий сохранения при поглощении клика в dblclick."""
+
+        if old_anchor == new_anchor:
+            return
+        rebound_pending: list[tuple[int, int | None, tuple[Target, ...]]] = []
+        seen_new = False
+        for anchor, trigger_t, targets in pending_saves:
+            mapped = new_anchor if anchor == old_anchor else anchor
+            if mapped == new_anchor:
+                if seen_new:
+                    continue
+                seen_new = True
+            rebound_pending.append((mapped, trigger_t, targets))
+        pending_saves[:] = rebound_pending
+        for pos, (anchor, trigger_t, response_t, outcome, targets) in enumerate(
+            resolved_saves
+        ):
+            if anchor == old_anchor:
+                resolved_saves[pos] = (
+                    new_anchor,
+                    trigger_t,
+                    response_t,
+                    outcome,
+                    targets,
+                )
+
     def discard_constituent_clicks(
         targets: tuple[Target, ...],
-    ) -> tuple[int | None, Transition]:
-        """Сворачивает составляющие и возвращает начало жеста и его исход."""
+        dblclick_anchor: int,
+    ) -> tuple[int | None, Transition, str | None]:
+        """Сворачивает составляющие и возвращает начало жеста, исход и
+        исходное булево состояние, если dblclick поглотил клик чекбокса."""
 
         nonlocal pending
         started_t: int | None = None
         transition = Transition.NONE
+        absorbed_boolean_before: str | None = None
         remove_previous = False
+        absorbed_anchors: list[int] = []
+        dblclick_t = _fact_time_of(fact)
         if pending is not None:
-            if pending.step_type is StepType.CLICK and pending.targets == targets:
+            same_pending_node = (
+                pending.targets == targets
+                or (
+                    _same_css_element(pending.targets, targets)
+                    and (
+                        dblclick_t is None
+                        or pending.ended_t is None
+                        or 0 <= dblclick_t - pending.ended_t <= _FAST_CLICK_WINDOW_MS
+                    )
+                )
+            )
+            if pending.step_type is StepType.CLICK and same_pending_node:
                 started_t = pending.started_t
+                absorbed_anchors.append(pending.anchor)
+                if (
+                    pending.editor is not None
+                    and isinstance(pending.before_value, str)
+                    and pending.before_value in _BOOLEAN_CHOICE_VALUES
+                    and pending.value in _BOOLEAN_CHOICE_VALUES
+                ):
+                    absorbed_boolean_before = pending.before_value
                 if finished and last_click_index is not None:
                     previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
                     # Составляющая, соседняя с dblclick, — ПОСЛЕДНИЙ клик-факт
@@ -375,9 +648,13 @@ def _classify(
                     constituent = facts[last_click_index]
                     detail = constituent.get("detail")
                     constituent_t = _fact_time_of(constituent)
+                    same_previous_node = (
+                        previous_step.targets == targets
+                        or _same_css_element(previous_step.targets, targets)
+                    )
                     if (
                         previous_step.type is StepType.CLICK
-                        and previous_step.targets == targets
+                        and same_previous_node
                         and previous_step.transition is not Transition.FULL
                     ):
                         remove_previous = (
@@ -390,6 +667,14 @@ def _classify(
                             and 0 <= constituent_t - previous_t <= _FAST_CLICK_WINDOW_MS
                         )
                         if remove_previous:
+                            absorbed_anchors.append(previous_anchor)
+                            if (
+                                previous_step.editor is not None
+                                and isinstance(previous_step.before_value, str)
+                                and previous_step.before_value in _BOOLEAN_CHOICE_VALUES
+                                and previous_step.value in _BOOLEAN_CHOICE_VALUES
+                            ):
+                                absorbed_boolean_before = previous_step.before_value
                             if previous_started_t is not None and (
                                 started_t is None or previous_started_t < started_t
                             ):
@@ -399,24 +684,37 @@ def _classify(
             else:
                 close_pending()
         elif finished:
-            _previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
-            current_t = _fact_time_of(fact)
+            previous_anchor, previous_step, previous_started_t, previous_t = finished[-1]
+            same_previous_node = (
+                previous_step.targets == targets
+                or _same_css_element(previous_step.targets, targets)
+            )
             if (
                 previous_step.type is StepType.CLICK
-                and previous_step.targets == targets
+                and same_previous_node
                 and previous_step.transition is Transition.SPA
                 and (
-                    current_t is None
+                    dblclick_t is None
                     or previous_t is None
-                    or 0 <= current_t - previous_t <= _FAST_CLICK_WINDOW_MS
+                    or 0 <= dblclick_t - previous_t <= _FAST_CLICK_WINDOW_MS
                 )
             ):
                 remove_previous = True
+                absorbed_anchors.append(previous_anchor)
+                if (
+                    previous_step.editor is not None
+                    and isinstance(previous_step.before_value, str)
+                    and previous_step.before_value in _BOOLEAN_CHOICE_VALUES
+                    and previous_step.value in _BOOLEAN_CHOICE_VALUES
+                ):
+                    absorbed_boolean_before = previous_step.before_value
                 started_t = previous_started_t
                 transition = Transition.SPA
         if remove_previous:
             finished.pop()
-        return started_t, transition
+        for absorbed in absorbed_anchors:
+            rebind_save_anchor(absorbed, dblclick_anchor)
+        return started_t, transition, absorbed_boolean_before
 
     def absorb_open_steps_full() -> bool:
         """Закрывает открытые шаги, период фокуса и серии полным переходом;
@@ -488,6 +786,52 @@ def _classify(
             # событий печатает cli по потреблённому потоку.
             seen_fact = True
             continue
+        if fact_type == _FACT_EDITOR_STATE:
+            # Модель наборов (2.26): срез состояния чиповой ячейки после мутации.
+            # Шага не даёт и открытые серии/шаги не закрывает — это состояние-
+            # наблюдение. Срез обновляет и текущее известное состояние ячейки
+            # (editor_values — чтобы последующие клики по опциям поповера
+            # видели растущий набор чипов, а не одиночную строку), и конечное
+            # after истории (editor_final_states). Идентификатор редактора тот же,
+            # что у кликов: assign_editor по editor_css_path ячейки.
+            seen_fact = True
+            editor_state_values = fact.get("editor_values")
+            if isinstance(editor_state_values, str):
+                state_editor = assign_editor((), fact)
+                if state_editor is not None:
+                    editor_final_states[state_editor] = editor_state_values
+                    editor_values[state_editor] = editor_state_values
+            elif (
+                isinstance(editor_state_values, list)
+                and all(isinstance(item, str) for item in editor_state_values)
+            ):
+                state_editor = assign_editor((), fact)
+                if state_editor is not None:
+                    chip_tuple = tuple(editor_state_values)
+                    editor_final_states[state_editor] = chip_tuple
+                    editor_values[state_editor] = chip_tuple
+            continue
+        if fact_type == _FACT_SAVE_RESPONSE:
+            # Слой сохранений v8: сопоставление мутирующего xhr/fetch-ответа с
+            # открытым ожиданием клика-триггера с учётом HTTP-метода и окна
+            # времени. Транспортный факт не меняет seen_fact (чтобы сетевой
+            # шум до doc_start не синтезировал ложный navigate).
+            status = fact.get("status")
+            if "method" in fact:
+                method = fact.get("method")
+                if not isinstance(method, str) or method.upper() not in _SAVE_HTTP_METHODS:
+                    continue
+            if pending_saves and type(status) is int:
+                response_t = _fact_time_of(fact)
+                request_t = _fact_int_field(fact, "request_t")
+                match_pos = _match_save_response(pending_saves, request_t, response_t)
+                if match_pos is not None:
+                    anchor, trigger_t, targets = pending_saves.pop(match_pos)
+                    outcome = "success" if 200 <= status < 400 else "failure"
+                    resolved_saves.append(
+                        (anchor, trigger_t, response_t, outcome, targets)
+                    )
+            continue
         if fact_type == _FACT_SPA:
             if pending is None:
                 orphan_spa += 1  # SPA без действия-владельца — для журнала записи
@@ -517,7 +861,10 @@ def _classify(
                 hover_view = _interaction_targets(
                     {**fact, "text_matches": None, "text_parts": None}
                 )
-                if hover_targets is not None and hover_targets == hover_view:
+                if hover_targets is not None and (
+                    hover_targets == hover_view
+                    or _same_css_element(hover_targets, hover_view)
+                ):
                     hover_targets = None
                     hover_stopped_t = None
                 else:
@@ -525,19 +872,6 @@ def _classify(
                 # Серия прокрутки закрывается кликом всегда: scroll ложится
                 # перед кликом и чужой исход границы после клика не получает.
                 close_scroll_series(Transition.NONE)
-                # Сворачивание быстрого двойного клика с вложенными целями
-                # (2.20): пара жестовых кликов без dblclick-факта — один шаг.
-                # Открытый CLICK отбрасывается без материализации; переживший
-                # шаг несёт цели второго клика, якорь и начало жеста — первого,
-                # конец — второго. Исход между нажатиями уже закрыл бы pending,
-                # поэтому атрибуция AD-5 ниже не меняется.
-                click_anchor = index
-                click_started_t = _fact_time_of(fact)
-                if pending is not None and _is_fast_nested_click(pending, fact):
-                    click_anchor = pending.anchor
-                    click_started_t = pending.started_t
-                    pending = None
-                close_pending()  # исходов не наблюдалось — остаётся none
                 choice_value = _fact_str(fact, "choice_value")
                 choice_before = _fact_str(fact, "choice_before")
                 own_editor = (
@@ -545,33 +879,155 @@ def _classify(
                     if isinstance(fact.get("editor_css_path"), str)
                     else None
                 )
+                boolean_choice = choice_value in _BOOLEAN_CHOICE_VALUES
+                # Булев клик, не изменивший состояние чекбокса (before == after,
+                # например клик по обёртке label без переключения input), — не
+                # переход редактора: иначе в историю ложится ложная пара
+                # false→false и реплей повторно переключает чекбокс. Внутри
+                # редактируемой ячейки (.cell_editable) сам сырой клик по
+                # обёртке также не материализуется: при повторе клик в центр
+                # label переключает input до шага цепочки и сдвигает состояние
+                # чекбокса на всех итерациях.
+                boolean_noop = (
+                    boolean_choice
+                    and choice_before is not None
+                    and choice_before == choice_value
+                )
+                drop_boolean_noop = boolean_noop and own_editor is not None
+                # Сворачивание быстрого двойного клика с вложенными целями
+                # (2.20): пара жестовых кликов без dblclick-факта — один шаг.
+                # Открытый CLICK отбрасывается без материализации; переживший
+                # шаг несёт цели второго клика, якорь и начало жеста — первого,
+                # конец — второго. Исход между нажатиями уже закрыл бы pending,
+                # поэтому атрибуция AD-5 ниже не меняется. Отбрасываемый булев
+                # noop в ячейке не поглощает чужой открытый pending.
+                click_anchor = index
+                click_started_t = _fact_time_of(fact)
+                if (
+                    not drop_boolean_noop
+                    and pending is not None
+                    and _is_fast_nested_click(pending, fact)
+                ):
+                    click_anchor = pending.anchor
+                    click_started_t = pending.started_t
+                    pending = None
+                close_pending()  # исходов не наблюдалось — остаётся none
+                if not drop_boolean_noop and any(
+                    (target.kind, target.value) in _SAVE_TRIGGER_TARGETS
+                    for target in targets
+                ):
+                    register_save_trigger(
+                        click_anchor, _fact_time_of(fact), tuple(targets)
+                    )
                 if own_editor is not None:
                     active_editor = own_editor
                 elif choice_value is None and fact.get("choice_list") is not True:
                     active_editor = None
+                # Шаг привязывается к редактору отдельно от продолжения: свой
+                # css-путь ячейки главнее; именованная опция (или открытие
+                # choice_list) продолжает последнего открытого редактора; обычный
+                # клик и булев чекбокс без пути ячейки редактору не привязываются,
+                # при этом булев клик active_editor не гасит — поповер по-прежнему
+                # принадлежит последнему открытому редактору (прогон #4, 2026-12-24).
+                if own_editor is not None:
+                    step_editor = own_editor
+                elif boolean_choice or (
+                    choice_value is None and fact.get("choice_list") is not True
+                ):
+                    step_editor = None
+                else:
+                    step_editor = active_editor
                 editor_value = fact.get("editor_value")
-                if active_editor is not None and isinstance(editor_value, str):
-                    editor_values[active_editor] = editor_value
-                before_value: str | None = None
-                if choice_value is not None and active_editor is not None:
-                    before_value = (
-                        choice_before
-                        if choice_before is not None
-                        else editor_values.get(active_editor, choice_value)
-                    )
-                    editor_values[active_editor] = choice_value
-                pending = _PendingStep(
-                    step_type=StepType.CLICK,
-                    targets=targets,
-                    key=None,
-                    value=choice_value if active_editor is not None else None,
-                    before_value=before_value,
-                    editor=active_editor if choice_value is not None else None,
-                    anchor=click_anchor,
-                    started_t=click_started_t,
-                    ended_t=_fact_time_of(fact),
+                # Модель наборов (2.26): набор чипов мульти-ячейки (факт
+                # editor_values) важнее editor_value-склейки — он и есть
+                # состояние ячейки как множества. Одиночная ячейка набора не
+                # даёт (null), и состояния по-прежнему ведёт editor_value.
+                editor_values_fact = fact.get("editor_values")
+                chip_set = (
+                    tuple(editor_values_fact)
+                    if step_editor is not None
+                    and isinstance(editor_values_fact, list)
+                    and all(isinstance(item, str) for item in editor_values_fact)
+                    else None
                 )
-                last_click_index = index
+                if step_editor is not None:
+                    if chip_set is not None:
+                        editor_values[step_editor] = chip_set
+                    elif isinstance(editor_value, str):
+                        editor_values[step_editor] = editor_value
+                # Стирание — член цепочки значений (2.26/AC5): клик по крестику
+                # очистки внутри ячейки обнуляет редактор, хотя контролом выбора
+                # не является и choice_value не несёт. Без этой ветки пустое
+                # состояние в историю не попадает и повтор не умеет его вернуть.
+                clears_editor = (
+                    step_editor is not None
+                    and choice_value is None
+                    and fact.get("editor_clear") is True
+                )
+                step_value: str | None = choice_value
+                if step_value is None and clears_editor:
+                    step_value = ""
+                if boolean_noop:
+                    step_value = None
+                if not drop_boolean_noop:
+                    previous_state: str | tuple[str, ...] | None = None
+                    removed_state: str | tuple[str, ...] | None = None
+                    if (
+                        fact.get("choice_checked") is True
+                        and not boolean_choice
+                        and step_editor is not None
+                        and choice_value is not None
+                    ):
+                        known = editor_values.get(step_editor)
+                        previous_state = known if known is not None else choice_value
+                        removed_state = _option_removed(previous_state, choice_value)
+                        if isinstance(removed_state, str):
+                            step_value = removed_state
+                    changes_value = step_value is not None
+                    before_value: str | tuple[str, ...] | None = None
+                    if changes_value and step_editor is not None:
+                        if previous_state is not None:
+                            before_value = previous_state
+                        elif choice_before is not None:
+                            before_value = choice_before
+                        elif chip_set is not None:
+                            # Мульти-ячейка: «до» — набор чипов до мутации, а не
+                            # склейка их текста; повтор сопоставляет его с состоянием
+                            # ячейки как множеством (select_history_value).
+                            before_value = chip_set
+                        else:
+                            before_value = editor_values.get(step_editor, step_value)
+                        if removed_state is not None:
+                            editor_values[step_editor] = removed_state
+                        elif (
+                            not boolean_choice
+                            and step_value
+                            and isinstance(before_value, tuple)
+                        ):
+                            # Добавление опции в известную мульти-ячейку до прихода
+                            # очередного editor_state: удерживаем растущий набор, а
+                            # не затираем его одиночной строкой.
+                            editor_values[step_editor] = (
+                                before_value
+                                if step_value in before_value
+                                else (*before_value, step_value)
+                            )
+                        else:
+                            editor_values[step_editor] = (
+                                step_value if step_value is not None else ""
+                            )
+                    pending = _PendingStep(
+                        step_type=StepType.CLICK,
+                        targets=targets,
+                        key=None,
+                        value=step_value if step_editor is not None else None,
+                        before_value=before_value,
+                        editor=step_editor if changes_value else None,
+                        anchor=click_anchor,
+                        started_t=click_started_t,
+                        ended_t=_fact_time_of(fact),
+                    )
+                    last_click_index = index
             # клик без единого кандидата цели пропускается: шага из него не
             # собрать, открытые серии и шаги им не тронуты
         elif fact_type == _FACT_DOUBLE_CLICK:
@@ -580,32 +1036,53 @@ def _classify(
                 hover_view = _interaction_targets(
                     {**fact, "text_matches": None, "text_parts": None}
                 )
-                if hover_targets is not None and hover_targets == hover_view:
+                if hover_targets is not None and (
+                    hover_targets == hover_view
+                    or _same_css_element(hover_targets, hover_view)
+                ):
                     hover_targets = None
                     hover_stopped_t = None
                 else:
                     close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
                 close_scroll_series(Transition.NONE)
-                constituent_t, constituent_transition = discard_constituent_clicks(targets)
+                constituent_t, constituent_transition, absorbed_boolean_before = (
+                    discard_constituent_clicks(targets, index)
+                )
                 active_editor = (
                     assign_editor(targets, fact)
                     if isinstance(fact.get("editor_css_path"), str)
                     else None
                 )
-                editor_value = fact.get("editor_value")
-                if active_editor is not None and isinstance(editor_value, str):
-                    editor_values[active_editor] = editor_value
-                pending = _PendingStep(
-                    step_type=StepType.DOUBLE_CLICK,
-                    targets=targets,
-                    key=None,
-                    anchor=index,
-                    started_t=(
-                        constituent_t if constituent_t is not None else _fact_time_of(fact)
-                    ),
-                    ended_t=_fact_time_of(fact),
-                    transition=constituent_transition,
-                )
+                if absorbed_boolean_before is not None and active_editor is not None:
+                    # Двойной клик по инлайновому чекбоксу ячейки дважды
+                    # переключает input (false→true→false) без итоговой смены
+                    # состояния: составляющий клик уже поглощён, сам
+                    # double_click не материализуется, память редактора
+                    # возвращается к исходному состоянию.
+                    editor_values[active_editor] = absorbed_boolean_before
+                else:
+                    editor_value = fact.get("editor_value")
+                    editor_values_fact = fact.get("editor_values")
+                    if active_editor is not None:
+                        if isinstance(editor_values_fact, list) and all(
+                            isinstance(item, str) for item in editor_values_fact
+                        ):
+                            editor_values[active_editor] = tuple(editor_values_fact)
+                        elif isinstance(editor_value, str):
+                            editor_values[active_editor] = editor_value
+                    pending = _PendingStep(
+                        step_type=StepType.DOUBLE_CLICK,
+                        targets=targets,
+                        key=None,
+                        anchor=index,
+                        started_t=(
+                            constituent_t
+                            if constituent_t is not None
+                            else _fact_time_of(fact)
+                        ),
+                        ended_t=_fact_time_of(fact),
+                        transition=constituent_transition,
+                    )
         elif fact_type == _FACT_DIALOG_RESULT:
             accepted = fact.get("accepted")
             raw_value = fact.get("value")
@@ -741,18 +1218,34 @@ def _classify(
         elif fact_type == _FACT_FIELD_INPUT:
             value = fact.get("value")
             if isinstance(value, str):
+                input_targets = (
+                    period.targets
+                    if period is not None
+                    else _targets_of(fact, _FIELD_TARGET_PRIORITY)
+                )
+                if hover_targets is not None:
+                    if hover_matches_active_field(
+                        input_targets,
+                        editor_id=period.editor if period is not None else None,
+                        fact=fact,
+                    ):
+                        hover_targets = None
+                        hover_stopped_t = None
+                    else:
+                        close_hover_series(
+                            Transition.NONE, closing_t=_fact_time_of(fact)
+                        )
                 if period is None:
                     # Неявный период: фокус старше потока (автофокус до старта
                     # записи, возобновление stop→start, продолжение после
                     # управляющей клавиши) — факты field_focus могли не дожить;
                     # снимок самодостаточен и открывает период своим дескриптором.
-                    targets = _targets_of(fact, _FIELD_TARGET_PRIORITY)
                     period = _FocusPeriod(
-                        targets=targets,
+                        targets=input_targets,
                         anchor=index,
                         started_t=_fact_time_of(fact),
                         ended_t=_fact_time_of(fact),
-                        editor=assign_editor(targets, fact),
+                        editor=assign_editor(input_targets, fact),
                     )
                     if isinstance(fact.get("editor_css_path"), str):
                         active_editor = period.editor
@@ -772,9 +1265,18 @@ def _classify(
             if isinstance(key_value, str) and key_value and key_value in _CONTROL_KEYS:
                 # Управляющая клавиша рвёт период фокуса и даёт отдельный
                 # keypress, ожидающий своего исхода; открытые серии — её
-                # событие закрытия (исходов между ними не было).
+                # событие закрытия (исходов между ними не было). Наведение на
+                # само закрываемое поле/ячейку отбрасывается; прочие серии
+                # проверяются общим порогом транзита по метке клавиши (без t —
+                # прежнее поведение).
+                if period is not None and hover_matches_active_field(
+                    period.targets,
+                    editor_id=period.editor,
+                ):
+                    hover_targets = None
+                    hover_stopped_t = None
                 close_period(Transition.NONE)
-                close_hover_series(Transition.NONE)
+                close_hover_series(Transition.NONE, closing_t=_fact_time_of(fact))
                 close_scroll_series(Transition.NONE)
                 close_pending()
                 active_editor = None
@@ -804,8 +1306,12 @@ def _classify(
         if fact.get("type") == _FACT_READY
         if (value := _fact_time_of(fact)) is not None
     ]
+    sorted_finished = sorted(finished, key=lambda item: item[0])
+    anchor_positions = {
+        anchor: position for position, (anchor, *_rest) in enumerate(sorted_finished)
+    }
     steps: list[Step] = []
-    for anchor, step, started_t, ended_t in sorted(finished, key=lambda item: item[0]):
+    for position, (anchor, step, started_t, ended_t) in enumerate(sorted_finished):
         if step.type is not StepType.NAVIGATE and step.transition is Transition.FULL:
             boundary_t = next(
                 (
@@ -822,10 +1328,52 @@ def _classify(
             (value for value in ready_times if ended_t is not None and value >= ended_t),
             None,
         )
+        # Если несколько быстрых шагов делят одну общую метку FACT_READY,
+        # шаг заканчивается не позже начала следующего шага (и не раньше
+        # собственного ended_t): иначе перекрывающиеся интервалы считаются
+        # многократно и суммарный scenario.duration_ms завышается в разы.
+        effective_end_t = ready_t
+        if effective_end_t is not None and ended_t is not None:
+            next_started_t = next(
+                (
+                    cand_started_t
+                    for _a, _s, cand_started_t, _e in sorted_finished[position + 1 :]
+                    if cand_started_t is not None
+                ),
+                None,
+            )
+            if next_started_t is not None and next_started_t < effective_end_t:
+                effective_end_t = max(ended_t, next_started_t)
         duration_ms = (
-            float(max(0, ready_t - started_t))
-            if started_t is not None and ready_t is not None
+            float(max(0, effective_end_t - started_t))
+            if started_t is not None and effective_end_t is not None
             else None
         )
         steps.append(replace(step, duration_ms=duration_ms))
-    return CollectionResult(tuple(steps), orphan_spa, tuple(editor_targets.items()))
+    #: События сохранения по якорю триггера: разрешённые ответом и оставшиеся
+    #: ожидания с неизвестным исходом; порядок — хронологический по якорю.
+    #: Якоря без материализованного шага не попадают в saves — шаг обязан быть
+    #: валидным индексом 0..len(steps)-1 (инвариант _parse_saves).
+    save_rows: dict[int, tuple[int | None, int | None, str, tuple[Target, ...]]] = {
+        anchor: (trigger_t, response_t, outcome, targets)
+        for anchor, trigger_t, response_t, outcome, targets in resolved_saves
+    }
+    for anchor, trigger_t, targets in pending_saves:
+        save_rows.setdefault(anchor, (trigger_t, None, "unknown", targets))
+    saves = tuple(
+        SaveEvent(
+            step=anchor_positions[anchor],
+            targets=targets,
+            timestamp=float(response_t if response_t is not None else (trigger_t or 0.0)),
+            outcome=outcome,
+        )
+        for anchor, (trigger_t, response_t, outcome, targets) in sorted(save_rows.items())
+        if anchor in anchor_positions
+    )
+    return CollectionResult(
+        tuple(steps),
+        orphan_spa,
+        tuple(editor_targets.items()),
+        tuple(editor_final_states.items()),
+        saves,
+    )

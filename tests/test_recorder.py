@@ -37,6 +37,7 @@ from fbg.models.scenario import (
     MASKED_VALUE,
     Coords,
     DragCoords,
+    SaveEvent,
     Step,
     StepType,
     Target,
@@ -55,6 +56,7 @@ from .recorder_facts import (
     _dialog_result_fact,
     _double_click_fact,
     _drag_fact,
+    _editor_state_fact,
     _field_end_fact,
     _field_focus_fact,
     _field_input_fact,
@@ -998,7 +1000,7 @@ def test_typed_then_deleted_to_empty_yields_clearing_type_step() -> None:
     assert step.type is StepType.TYPE
     assert step.value == ""
     scenario = build_scenario("/form", Viewport(width=1280, height=800), [step])
-    assert json.loads(serialize_scenario(scenario))["schema_version"] == 6
+    assert json.loads(serialize_scenario(scenario))["schema_version"] == 8
 
 
 def test_field_without_targets_yields_no_type_step_and_keeps_value_unstored() -> None:
@@ -2306,6 +2308,22 @@ def test_physical_double_click_folds_constituent_clicks() -> None:
     assert steps[0].duration_ms == 200.0
 
 
+def test_triple_click_keeps_extra_click_after_double_click() -> None:
+    descriptor = {"test_id": "switcher", "text": None}
+    steps = collect_steps(
+        [
+            _click_fact(**descriptor, detail=1, t=100),
+            _double_click_fact(**descriptor, t=150),
+            _click_fact(**descriptor, detail=3, t=200),
+            {"type": "ready", "t": 300},
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.DOUBLE_CLICK, StepType.CLICK]
+    assert steps[0].targets[0] == Target(TargetKind.TEST_ID, "switcher")
+    assert steps[1].targets[0] == Target(TargetKind.TEST_ID, "switcher")
+
+
 def test_spa_materialized_constituent_folds_with_transition_and_earliest_start() -> None:
     steps = collect_steps(
         [
@@ -2413,7 +2431,7 @@ def test_slow_nested_click_pair_stays_two_steps() -> None:
         Target(TargetKind.TEXT, text),
         Target(TargetKind.CSS, td_path + " > a"),
     )
-    assert [step.duration_ms for step in steps] == [800.0, 200.0]
+    assert [step.duration_ms for step in steps] == [600.0, 200.0]
 
 
 def test_nested_click_pair_without_timestamps_stays_two_steps() -> None:
@@ -2500,7 +2518,7 @@ def test_outcome_between_nested_clicks_closes_pending_before_fold() -> None:
 
     assert [step.type for step in steps] == [StepType.CLICK, StepType.CLICK]
     assert [step.transition for step in steps] == [Transition.SPA, Transition.NONE]
-    assert [step.duration_ms for step in steps] == [300.0, 181.0]
+    assert [step.duration_ms for step in steps] == [119.0, 181.0]
 
 
 def test_folded_click_keeps_first_click_anchor_in_chronology() -> None:
@@ -2550,7 +2568,7 @@ def test_double_click_after_folded_pair_keeps_unrelated_earlier_click() -> None:
         Target(TargetKind.TEXT, text),
         Target(TargetKind.CSS, link_path),
     )
-    assert steps[0].duration_ms == 900.0  # посторонний клик t=500 сохранён
+    assert steps[0].duration_ms == 500.0  # посторонний клик t=500 сохранён (до t=1000)
     assert steps[1].duration_ms == 400.0  # начало жеста — первый клик пары t=1000
 
 
@@ -2625,11 +2643,218 @@ def test_type_step_preserves_before_value_from_focus() -> None:
     assert step.before_value == "4"
     assert step.value == "6"
     scenario = build_scenario("/form", Viewport(width=1280, height=800), [step])
-    assert scenario.schema_version == 6
+    assert scenario.schema_version == 8
     assert [
         (change.before, change.after) for change in scenario.editors[0].history
     ] == [("4", "6")]
     assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_build_scenario_type_history_keeps_intermediate_input_states() -> None:
+    """Ввод текста v8: история непрерывна по введённым значениям — промежуточные
+    такты (очистка поля, набранное «FE») не теряются в опережении по before
+    следующего фокуса, а before следующего шага берётся из after предыдущего."""
+
+    targets = (Target(TargetKind.CSS, "textarea.name"),)
+    steps = tuple(
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.TYPE,
+            targets=targets,
+            value=value,
+            before_value=before,
+            editor="editor-name",
+        )
+        for before, value in (
+            ("AB CD EF", ""),
+            ("F", "FE"),
+            (" ", " FE DC"),
+            (" FE DC", " FE DC BA"),
+        )
+    )
+    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        ("AB CD EF", ""),
+        ("", "FE"),
+        ("FE", " FE DC"),
+        (" FE DC", " FE DC BA"),
+    ]
+
+
+def test_collector_editor_state_fact_becomes_final_state() -> None:
+    """Факт editor_state (срез набора чипов после мутации, 2.26) кладётся в
+    editor_final_states по идентификатору редактора и шага не создаёт."""
+
+    facts = [
+        _editor_state_fact(
+            editor_css_path="div.cell_editable:nth-child(15)",
+            editor_values=["Синий", "Белый"],
+        ),
+    ]
+    result = collect_result(facts)
+    assert result.steps == ()
+    assert len(result.editor_final_states) == 1
+    editor_id, chip_set = result.editor_final_states[0]
+    assert editor_id.startswith("editor-")
+    assert chip_set == ("Синий", "Белый")
+
+
+def test_collector_keeps_last_editor_state_per_cell() -> None:
+    """При нескольких срезах одной ячейки конечным остаётся ПОСЛЕДНИЙ срез
+    набора (состояние ячейки после всех кликов записи)."""
+
+    cell = "div.cell_editable:nth-child(15)"
+    facts = [
+        _editor_state_fact(editor_css_path=cell, editor_values=["Синий"]),
+        _editor_state_fact(editor_css_path=cell, editor_values=["Синий", "Белый"]),
+    ]
+    result = collect_result(facts)
+    assert len(result.editor_final_states) == 1
+    assert result.editor_final_states[0][1] == ("Синий", "Белый")
+
+
+def test_build_scenario_final_chip_set_becomes_last_after() -> None:
+    """Модель наборов (2.26): конечное after истории — захваченный финальный
+    срез набора чипов (editor_final_states), а не кликнутая опция: после
+    последнего клика ячейка меняет состояние без клика-свидетеля."""
+
+    targets = (Target(TargetKind.CSS, "div.cell_editable:nth-child(15)"),)
+    step1 = Step(
+        id=str(uuid.uuid4()),
+        type=StepType.CLICK,
+        targets=targets,
+        value="Синий",
+        before_value=("Зеленый",),
+        editor="editor-color",
+    )
+    step2 = Step(
+        id=str(uuid.uuid4()),
+        type=StepType.CLICK,
+        targets=targets,
+        value="Белый",
+        before_value=("Синий",),
+        editor="editor-color",
+    )
+    scenario = build_scenario(
+        "/form",
+        Viewport(width=1280, height=800),
+        [step1, step2],
+        editor_final_states={"editor-color": ("Синий", "Белый")},
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        # after шага 1 — before шага 2 (опережение): состояние ячейки между кликами.
+        (("Зеленый",), ("Синий",)),
+        # after последнего шага — финальный срез, а не кликнутая опция «Белый».
+        (("Синий",), ("Синий", "Белый")),
+    ]
+
+
+def test_build_scenario_without_final_state_keeps_clicked_option() -> None:
+    """Без финального среза (нет факта editor_state — одиночная ячейка) after
+    последнего действия остаётся кликнутой опцией: канон v6 сохраняется."""
+
+    targets = (Target(TargetKind.CSS, "div.cell_editable:nth-child(15)"),)
+    step1 = Step(
+        id=str(uuid.uuid4()),
+        type=StepType.CLICK,
+        targets=targets,
+        value="Синий",
+        before_value=("Зеленый",),
+        editor="editor-color",
+    )
+    step2 = Step(
+        id=str(uuid.uuid4()),
+        type=StepType.CLICK,
+        targets=targets,
+        value="Белый",
+        before_value=("Синий",),
+        editor="editor-color",
+    )
+    scenario = build_scenario(
+        "/form", Viewport(width=1280, height=800), [step1, step2]
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        (("Зеленый",), ("Синий",)),
+        (("Синий",), "Белый"),
+    ]
+
+
+def test_collector_editor_state_single_chip_and_empty_replace_multi_set() -> None:
+    """Уход чиповой ячейки из мульти-набора в одиночный чип и пустоту приходит
+    строкой и заменяет устаревший набор в editor_final_states."""
+
+    cell = "div.cell_editable:nth-child(15)"
+    multi = _editor_state_fact(
+        editor_css_path=cell, editor_values=["Белый", "Синий"]
+    )
+    single = collect_result(
+        [multi, _editor_state_fact(editor_css_path=cell, editor_values="Красный")]
+    )
+    empty = collect_result(
+        [
+            multi,
+            _editor_state_fact(editor_css_path=cell, editor_values="Красный"),
+            _editor_state_fact(editor_css_path=cell, editor_values=""),
+        ]
+    )
+    assert single.editor_final_states == ((single.editor_final_states[0][0], "Красный"),)
+    assert empty.editor_final_states == ((empty.editor_final_states[0][0], ""),)
+
+
+def test_build_scenario_final_single_chip_replaces_stale_multi_set() -> None:
+    """Финальный срез одиночного чипа перекрывает устаревший мульти-набор
+    истории: после последнего шага становится записанный «Красный», а не
+    застрявший набор A."""
+
+    cell = Target(TargetKind.CSS, "div.cell_editable:nth-child(15)")
+    cross = Target(TargetKind.CSS, "div.cell_editable:nth-child(15) i.mdi-close-circle")
+    option = Target(TargetKind.TEXT, "Красный")
+    steps = [
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(cross, cell),
+            value="",
+            before_value=("Белый", "Синий"),
+            editor="editor-color",
+        ),
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(cross, cell),
+            value="",
+            before_value="Синий",
+            editor="editor-color",
+        ),
+        Step(
+            id=str(uuid.uuid4()),
+            type=StepType.CLICK,
+            targets=(option, cell),
+            value="Красный",
+            before_value="",
+            editor="editor-color",
+        ),
+    ]
+    scenario = build_scenario(
+        "/form",
+        Viewport(width=1280, height=800),
+        steps,
+        editor_final_states={"editor-color": "Красный"},
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        (("Белый", "Синий"), "Синий"),
+        ("Синий", ""),
+        ("", "Красный"),
+    ]
 
 
 def test_editor_histories_are_grouped_per_element_and_append_values() -> None:
@@ -2741,8 +2966,14 @@ def test_choice_history_uses_exact_cell_and_preserves_before_after() -> None:
 
 
 def test_checkbox_and_native_select_record_actual_transitions() -> None:
+    """Переходы чекбокса и нативного селекта записываются фактическими before/
+    after; чекбокс несёт СВОЙ css-путь ячейки, поэтому его история живёт под
+    собственным редактором, а не под последним открытым (прогон #4, 2026-12-24:
+    булев клик без пути ячейки писали чужую историю — см. тест на заморозку)."""
+
     cell_path = "body > main > div:nth-child(2)"
-    steps = collect_steps(
+    checkbox_path = "body > main > div:nth-child(3)"
+    result = collect_result(
         [
             _double_click_fact(test_id="cell", editor_css_path=cell_path, t=50),
             _click_fact(
@@ -2750,6 +2981,7 @@ def test_checkbox_and_native_select_record_actual_transitions() -> None:
                 choice_value="true",
                 choice_before="false",
                 choice_kind="checkbox",
+                editor_css_path=checkbox_path,
                 t=100,
             ),
             _select_fact(
@@ -2760,12 +2992,19 @@ def test_checkbox_and_native_select_record_actual_transitions() -> None:
             ),
         ]
     )
-    scenario = build_scenario("/form", Viewport(width=1280, height=800), steps)
+    steps = result.steps
+    scenario = build_scenario(
+        "/form",
+        Viewport(width=1280, height=800),
+        steps,
+        editor_targets=dict(result.editor_targets),
+    )
 
     checkbox = next(step for step in steps if step.type is StepType.CLICK)
     native = next(step for step in steps if step.type is StepType.SELECT_OPTION)
     assert (checkbox.before_value, checkbox.value) == ("false", "true")
     assert (native.before_value, native.value) == ("", "msk")
+    assert scenario.editors[0].targets == (Target(TargetKind.CSS, checkbox_path),)
     assert [
         (change.before, change.after) for change in scenario.editors[0].history
     ] == [("false", "true")]
@@ -2781,3 +3020,1067 @@ def test_choice_without_active_editor_stays_an_ordinary_click() -> None:
     assert build_scenario(
         "/form", Viewport(width=1280, height=800), [step]
     ).editors == ()
+
+
+def test_clear_affordance_joins_the_value_chain() -> None:
+    """2.26/AC5: клик по крестику очистки внутри редактируемой ячейки — член
+    цепочки значений. Контролом выбора он не является и choice_value не несёт,
+    но обнуляет редактор: без этой ветки пустое состояние в историю не попадает
+    и повтор не умеет его вернуть."""
+
+    (step,) = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="i.mdi-close-circle",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Зеленый",
+                editor_clear=True,
+            )
+        ]
+    )
+
+    assert step.value == "" and step.editor is not None
+    assert step.before_value == "Зеленый"
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), [step])
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("Зеленый", "")]
+
+
+def test_clear_affordance_outside_editor_stays_an_ordinary_click() -> None:
+    """Стирание вне редактируемой ячейки (вьюэтовский clearable чужого поля)
+    членом цепочки не становится: шаг остаётся обычным кликом."""
+
+    (step,) = collect_steps(
+        [_click_fact(text=None, css="i.v-icon--clickable", editor_clear=True)]
+    )
+
+    assert step.value is None and step.editor is None
+
+
+def test_checked_option_click_toggles_chip_off_in_value_chain() -> None:
+    """2.26: клик по уже выбранной опции поповера снимает выбор (toggle-off).
+    Состояние ячейки после клика — пустое, а «до» берётся из памяти редактора,
+    которую ведёт предыдущий жест; без этого история получала самопереход
+    «Красный → Красный» и теряла пустое состояние."""
+
+    steps = collect_steps(
+        [
+            _double_click_fact(
+                text="Красный",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Красный",
+            ),
+            _click_fact(
+                text="Красный",
+                choice_value="Красный",
+                choice_checked=True,
+                choice_list=True,
+                t=100,
+            ),
+            _click_fact(
+                text="Зеленый",
+                choice_value="Зеленый",
+                choice_checked=False,
+                choice_list=True,
+                t=200,
+            ),
+        ]
+    )
+    clicks = [step for step in steps if step.type is StepType.CLICK]
+
+    assert [step.value for step in clicks] == ["", "Зеленый"]
+    assert [step.before_value for step in clicks] == ["Красный", ""]
+    assert all(step.editor is not None for step in clicks)
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+    restored = parse_scenario(serialize_scenario(scenario))
+    assert [
+        (change.before, change.after) for change in restored.editors[0].history
+    ] == [("Красный", ""), ("", "Зеленый")]
+
+
+def test_checked_option_click_removes_option_from_chip_set() -> None:
+    """2.26: снятие выбранной опции мульти-ячейки убирает её из набора:
+    «до» — набор с чипом, «после» — оставшийся одиночный чип."""
+
+    steps = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="#multi-cell",
+                editor_css_path="body > div.multi",
+                editor_values=["Красный", "Белый"],
+            ),
+            _click_fact(
+                text="Красный",
+                choice_value="Красный",
+                choice_checked=True,
+                choice_list=True,
+                t=100,
+            ),
+        ]
+    )
+    click = [step for step in steps if step.type is StepType.CLICK][-1]
+
+    assert click.value == "Белый"
+    assert click.before_value == ("Красный", "Белый")
+    assert click.editor is not None
+
+
+def test_unchecked_option_click_uses_remembered_before() -> None:
+    """2.26: обычный выбор другой опции (choice_checked=False) берёт «до» из
+    памяти редактора, а не из choice_before — память знает текущее состояние
+    после предыдущих действий с ячейкой."""
+
+    steps = collect_steps(
+        [
+            _double_click_fact(
+                text="Красный",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Красный",
+            ),
+            _click_fact(
+                text="Зеленый",
+                choice_value="Зеленый",
+                choice_checked=False,
+                choice_before="Красный",
+                choice_list=True,
+            ),
+        ]
+    )
+    click = [step for step in steps if step.type is StepType.CLICK][-1]
+
+    assert click.value == "Зеленый"
+    assert click.before_value == "Красный"
+
+
+def test_empty_value_survives_the_record_round_trip() -> None:
+    """2.26/AC5: записанный сценарий обязан перечитываться тем же контрактом.
+
+    Пины выше гоняют collect_steps и build_scenario по отдельности и потому
+    не ловили асимметрию записи и разбора: сборщик выдавал пустое value на
+    click-шаге, а _parse_value его отвергал, — сценарий записывался и не
+    запускался. Проверка держит обе стороны в одном тесте."""
+
+    steps = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="i.mdi-close-circle",
+                editor_css_path="body > div.cell_editable",
+                editor_value="Зеленый",
+                editor_clear=True,
+            ),
+            _click_fact(
+                text="Красный",
+                choice_value="Красный",
+                editor_css_path="body > div.cell_editable",
+                editor_value="",
+            ),
+        ]
+    )
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+
+    restored = parse_scenario(serialize_scenario(scenario))
+
+    assert [
+        (change.before, change.after) for change in restored.editors[0].history
+    ] == [("Зеленый", ""), ("", "Красный")]
+    assert [step.value for step in restored.steps] == ["", "Красный"]
+
+
+def test_actions_between_value_choices_are_kept_as_ordered_steps() -> None:
+    """2.26/AC2: действия между выборками значений (в том числе «Сохранить»)
+    сохраняются шагами сценария в исходном порядке и не привязываются к
+    редактору; история редактора при этом остаётся цепочкой значений, а не
+    журналом действий. Не нажатое действие просто отсутствует в шагах —
+    запись фиксирует фактически случившееся."""
+
+    steps = collect_steps(
+        [
+            _click_fact(
+                text="шоколадное",
+                choice_value="шоколадное",
+                choice_before="ванильное",
+                editor_css_path="body > div.cell_editable",
+                editor_value="ванильное",
+                t=100,
+            ),
+            _click_fact(text="Сохранить", css="button.save", t=200),
+            _click_fact(
+                text="ванильное",
+                choice_value="ванильное",
+                editor_css_path="body > div.cell_editable",
+                editor_value="шоколадное",
+                t=300,
+            ),
+        ]
+    )
+
+    assert [step.type for step in steps] == [StepType.CLICK] * 3
+    assert [step.value for step in steps] == ["шоколадное", None, "ванильное"]
+    assert [step.editor is not None for step in steps] == [True, False, True]
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("ванильное", "шоколадное"), ("шоколадное", "ванильное")]
+
+
+def _save_click_fact(**overrides: object) -> dict[str, object]:
+    """Клик-триггер сохранения v8: кнопка с подписью «Сохранить» (реестр
+    триггеров collector'а)."""
+
+    return _click_fact(label="Сохранить", text="Сохранить", **overrides)
+
+
+def _save_response_fact(status: int, t: int) -> dict[str, object]:
+    """Факт ответа xhr/fetch после клика-триггера (platform.session)."""
+
+    return {"type": "save_response", "status": status, "t": t}
+
+
+def test_collector_save_trigger_resolves_outcome_from_response() -> None:
+    """Слой сохранений v8: исход события — по статусу первого xhr/fetch-ответа
+    после клика-триггера (успех 200–399, иначе отказ); timestamp — ответ."""
+
+    result = collect_result(
+        [
+            _click_fact(t=100, test_id="edit"),
+            _save_click_fact(t=200),
+            _save_response_fact(200, 260),
+            _save_click_fact(t=300),
+            _save_response_fact(500, 360),
+        ]
+    )
+
+    assert [(save.step, save.outcome) for save in result.saves] == [
+        (1, "success"),
+        (2, "failure"),
+    ]
+    assert result.saves[0].timestamp == 260.0
+    assert any(
+        target.kind is TargetKind.LABEL and target.value == "Сохранить"
+        for target in result.saves[0].targets
+    )
+
+
+def test_collector_save_without_response_stays_unknown() -> None:
+    """Клик-триггер без ответа к концу потока — исход unknown: история после
+    него не считается оформленной."""
+
+    result = collect_result([_click_fact(t=100), _save_click_fact(t=200)])
+
+    assert [(save.step, save.outcome) for save in result.saves] == [(1, "unknown")]
+
+
+def test_collector_save_response_without_trigger_is_ignored() -> None:
+    """Ответ xhr/fetch без ожидания (чтение портала) ни к чему не относим:
+    событий сохранения нет."""
+
+    result = collect_result([_click_fact(t=100), _save_response_fact(200, 150)])
+
+    assert result.saves == ()
+
+
+def test_collector_save_trigger_matches_text_only_button() -> None:
+    """Прогон #4: кнопка «Сохранить» портала не несёт ни aria-label, ни <label>
+    — подпись приходит TEXT-целью. Реестр триггеров должен ловить и такой клик,
+    иначе слой сохранений инертен на живой записи (153 save_response и ноль
+    событий сохранения)."""
+
+    result = collect_result(
+        [
+            _click_fact(t=100),
+            _click_fact(text="Сохранить", css="button.save", t=200),
+            _save_response_fact(200, 260),
+        ]
+    )
+
+    assert [(save.step, save.outcome) for save in result.saves] == [(1, "success")]
+    assert any(
+        target.kind is TargetKind.TEXT and target.value == "Сохранить"
+        for target in result.saves[0].targets
+    )
+
+
+def test_collector_boolean_choice_outside_cell_does_not_pollute_active_editor() -> None:
+    """Прогон #4: чекбокс без css-пути ячейки (поповер) отдаёт булево
+    checked-состояние — это состояние контрола, а не значение колонки последнего
+    открытого редактора. Такой клик остаётся обычным кликом и не пишет
+    'true'/'false' в историю набора чипов (иначе цепочка запрашивала у
+    мульти-ячейки состояние 'true' и реплей срывал итерацию); опция с именем —
+    остаётся у последнего открытого редактора."""
+
+    result = collect_result(
+        [
+            _click_fact(
+                t=100,
+                editor_css_path="body > div.cell_color",
+                editor_values=["Красный", "Синий"],
+                editor_value="Красный Синий",
+            ),
+            _click_fact(
+                t=200,
+                text=None,
+                css="input.checkbox",
+                choice_value="false",
+                choice_before="true",
+            ),
+            _click_fact(t=300, text="Синий", choice_value="Синий"),
+        ]
+    )
+
+    assert result.steps[1].editor is None
+    assert result.steps[1].value is None
+    assert result.steps[2].editor is not None
+    assert result.steps[2].value == "Синий"
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), result.steps)
+    assert [
+        (change.before, change.after)
+        for editor in scenario.editors
+        for change in editor.history
+    ] == [(("Красный", "Синий"), "Синий")]
+
+
+def test_build_scenario_gates_history_inside_failed_save_interval() -> None:
+    """Слой сохранений v8: правка внутри интервала, закрытого кликом-триггером
+    с неуспехом (до ближайшего успешного сохранения), в историю не входит —
+    новая история при неуспехе не начинается; записи до срыва получают
+    метку успешного сохранения."""
+
+    steps = (
+        Step(
+            id="s0",
+            type=StepType.TYPE,
+            value="30",
+            before_value="20",
+            editor="editor-age",
+        ),
+        Step(
+            id="s1",
+            type=StepType.TYPE,
+            value="8",
+            before_value="30",
+            editor="editor-age",
+        ),
+        Step(id="s2", type=StepType.CLICK, targets=(Target(TargetKind.LABEL, "Сохранить"),)),
+        Step(
+            id="s3",
+            type=StepType.TYPE,
+            value="85",
+            before_value="8",
+            editor="editor-age",
+        ),
+        Step(id="s4", type=StepType.CLICK, targets=(Target(TargetKind.LABEL, "Сохранить"),)),
+    )
+    saves = (
+        SaveEvent(
+            step=2,
+            targets=(Target(TargetKind.LABEL, "Сохранить"),),
+            timestamp=1.0,
+            outcome="failure",
+        ),
+        SaveEvent(
+            step=4,
+            targets=(Target(TargetKind.LABEL, "Сохранить"),),
+            timestamp=2.0,
+            outcome="success",
+        ),
+    )
+
+    scenario = build_scenario(
+        "/index.html", Viewport(width=1280, height=800), steps, saves=saves
+    )
+
+    # ``saved`` — индекс события в saves (успех — saves[1]), а не индекс шага.
+    assert [
+        (change.before, change.after, change.saved)
+        for change in scenario.editors[0].history
+    ] == [("20", "30", 1), ("30", "8", 1)]
+    assert scenario.saves == saves
+
+
+def test_build_scenario_without_saves_keeps_whole_history() -> None:
+    """Совместимость v1–v7: без событий сохранения история строится целиком,
+    метка ``saved`` не проставляется."""
+
+    steps = (
+        Step(
+            id="s0",
+            type=StepType.TYPE,
+            value="30",
+            before_value="20",
+            editor="editor-age",
+        ),
+        Step(
+            id="s1",
+            type=StepType.TYPE,
+            value="8",
+            before_value="30",
+            editor="editor-age",
+        ),
+        Step(id="s2", type=StepType.CLICK, targets=(Target(TargetKind.LABEL, "Сохранить"),)),
+        Step(
+            id="s3",
+            type=StepType.TYPE,
+            value="85",
+            before_value="8",
+            editor="editor-age",
+        ),
+        Step(id="s4", type=StepType.CLICK, targets=(Target(TargetKind.LABEL, "Сохранить"),)),
+    )
+
+    scenario = build_scenario("/index.html", Viewport(width=1280, height=800), steps)
+
+    assert [
+        (change.before, change.after, change.saved)
+        for change in scenario.editors[0].history
+    ] == [("20", "30", None), ("30", "8", None), ("8", "85", None)]
+    assert scenario.saves == ()
+
+
+def test_collector_folded_fast_save_click_keeps_valid_step_index_and_roundtrips() -> None:
+    """Быстрый двойной вложенный клик по «Сохранить» сворачивается в один шаг:
+    событие сохранения ссылается на индекс этого шага (< len(steps)), не
+    перезаписывается статусом unknown и переживает serialize → parse."""
+
+    result = collect_result(
+        [
+            _click_fact(
+                t=100,
+                label="Сохранить",
+                text="Сохранить",
+                css="button.save",
+                css_path="body > div > button.save",
+            ),
+            _click_fact(
+                t=180,
+                label="Сохранить",
+                text="Сохранить",
+                css="span.save-label",
+                css_path="body > div > button.save > span.save-label",
+            ),
+            _save_response_fact(200, 240),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert [(save.step, save.outcome) for save in result.saves] == [(0, "success")]
+    scenario = build_scenario(
+        "/index.html",
+        Viewport(width=1280, height=800),
+        result.steps,
+        saves=result.saves,
+    )
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_collector_double_clicked_save_rebinds_anchor_to_double_click_step() -> None:
+    """Двойной клик по «Сохранить» поглощает составляющий клик в шаг
+    double_click: событие сохранения переносится на якорь double_click, а не
+    указывает за границы массива шагов."""
+
+    result = collect_result(
+        [
+            _click_fact(t=100, label="Сохранить", text="Сохранить", css="button.save"),
+            _double_click_fact(
+                t=160, label="Сохранить", text="Сохранить", css="button.save"
+            ),
+            _save_response_fact(200, 240),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert result.steps[0].type is StepType.DOUBLE_CLICK
+    assert [(save.step, save.outcome) for save in result.saves] == [(0, "success")]
+    scenario = build_scenario(
+        "/index.html",
+        Viewport(width=1280, height=800),
+        result.steps,
+        saves=result.saves,
+    )
+    assert parse_scenario(serialize_scenario(scenario)) == scenario
+
+
+def test_collector_save_response_filters_method_and_timing() -> None:
+    """Сопоставление save_response учитывает HTTP-метод, время инициации
+    запроса и окно ожидания: GET/OPTIONS и pre-click in-flight POST не
+    перехватывают клик, просроченный немой клик не крадёт чужой POST, а
+    конкурентные ответы ложатся на свои клики по request_t."""
+
+    result = collect_result(
+        [
+            _save_click_fact(t=1_000),
+            # Чтение и preflight после клика игнорируются.
+            {"type": "save_response", "status": 200, "method": "GET", "t": 1_020, "request_t": 1_010},
+            {"type": "save_response", "status": 204, "method": "OPTIONS", "t": 1_025, "request_t": 1_015},
+            # In-flight POST, начавшийся до клика, не должен закрыть ожидание.
+            {"type": "save_response", "status": 500, "method": "POST", "t": 1_030, "request_t": 800},
+            # Реальный ответ на первый клик.
+            {"type": "save_response", "status": 200, "method": "POST", "t": 1_200, "request_t": 1_040},
+            # Немой клик (кнопка не послала запрос) + через 40 с посторонний POST.
+            _save_click_fact(t=2_000),
+            {"type": "save_response", "status": 200, "method": "POST", "t": 42_500, "request_t": 42_000},
+            # Два клика подряд: первый немой (50_000), второй шлёт POST (52_020).
+            _save_click_fact(t=50_000),
+            _save_click_fact(t=52_000),
+            {"type": "save_response", "status": 201, "method": "PUT", "t": 52_150, "request_t": 52_020},
+        ]
+    )
+
+    assert [(save.step, save.outcome) for save in result.saves] == [
+        (0, "success"),
+        (1, "unknown"),
+        (2, "unknown"),
+        (3, "success"),
+    ]
+
+
+def test_collector_save_response_before_initial_doc_start_does_not_create_navigate() -> None:
+    """Фоновый save_response до стартового doc_start в stream_from_open=True не
+    считается фактом документа и не порождает ложный шаг navigate."""
+
+    result = collect_result(
+        [
+            {"type": "save_response", "status": 200, "method": "POST", "t": 50},
+            {"type": "doc_start", "epoch": 1, "path": "/table", "t": 100},
+            _click_fact(t=200),
+        ],
+        stream_from_open=True,
+    )
+
+    assert [step.type for step in result.steps] == [StepType.CLICK]
+
+
+def test_collector_editor_state_and_dblclick_preserve_growing_chip_set() -> None:
+    """Пункт 1: факты editor_state обновляют текущую память редактора, а не
+    только финальный срез; быстрые клики опций и dblclick по мульти-ячейке
+    сохраняют растущий набор чипов в before_value и истории сценария."""
+
+    cell = "body > div > div:nth-child(15)"
+    result = collect_result(
+        [
+            _double_click_fact(
+                text=None,
+                css="div.cell_editable",
+                editor_css_path=cell,
+                editor_value="",
+                t=50,
+            ),
+            _click_fact(text="Красный", choice_value="Красный", t=100),
+            _click_fact(text="Зеленый", choice_value="Зеленый", t=200),
+            _editor_state_fact(
+                editor_css_path=cell,
+                editor_values=["Красный", "Зеленый"],
+                t=220,
+            ),
+            _click_fact(text="Синий", choice_value="Синий", t=300),
+            # Следующий клик приходит до очередного editor_state — растущий
+            # кортеж всё равно удерживается, а не затирается строкой "Синий".
+            _click_fact(text="Белый", choice_value="Белый", t=400),
+            _editor_state_fact(
+                editor_css_path=cell,
+                editor_values=["Красный", "Зеленый", "Синий", "Белый"],
+                t=450,
+            ),
+        ]
+    )
+
+    clicks = [step for step in result.steps if step.type is StepType.CLICK]
+    assert [step.before_value for step in clicks] == [
+        "",
+        "Красный",
+        ("Красный", "Зеленый"),
+        ("Красный", "Зеленый", "Синий"),
+    ]
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+        editor_final_states=dict(result.editor_final_states),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [
+        ("", "Красный"),
+        ("Красный", ("Красный", "Зеленый")),
+        (("Красный", "Зеленый"), ("Красный", "Зеленый", "Синий")),
+        (
+            ("Красный", "Зеленый", "Синий"),
+            ("Красный", "Зеленый", "Синий", "Белый"),
+        ),
+    ]
+
+    # dblclick по уже заполненной мульти-ячейке берёт editor_values-кортеж,
+    # а не склеенную строку editor_value.
+    reopen = collect_result(
+        [
+            _double_click_fact(
+                text="Красный Зеленый",
+                css="div.cell_editable",
+                editor_css_path=cell,
+                editor_value="Красный Зеленый",
+                editor_values=["Красный", "Зеленый"],
+                t=100,
+            ),
+            _click_fact(text="Синий", choice_value="Синий", t=200),
+        ]
+    )
+    assert reopen.steps[1].before_value == ("Красный", "Зеленый")
+
+
+def test_collector_boolean_noop_click_does_not_create_editor_transition() -> None:
+    """Пункт 2: булев клик без смены состояния (before == after, например
+    клик по обёртке label без переключения input) не создаёт ложную запись
+    false→false в истории. Внутри редактируемой ячейки (.cell_editable) сам
+    сырой клик по обёртке также не материализуется (иначе повтор кликает в
+    центр label и переключает input до шага цепочки), не поглощая при этом
+    предшествующий обычный клик; вне ячейки сырой клик остаётся без редактора."""
+
+    cell = "body > div > div:nth-child(16)"
+    result = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="label.wrapper",
+                editor_css_path=cell,
+                choice_value="false",
+                choice_before="false",
+                t=100,
+            ),
+            _click_fact(
+                text=None,
+                css="input.checkbox",
+                editor_css_path=cell,
+                choice_value="true",
+                choice_before="false",
+                t=200,
+            ),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert result.steps[0].editor is not None
+    assert result.steps[0].before_value == "false"
+    assert result.steps[0].value == "true"
+
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("false", "true")]
+
+    # Отбрасываемый булев noop внутри ячейки не поглощает предшествующий
+    # быстрый родительский клик через _is_fast_nested_click.
+    kept_parent = collect_result(
+        [
+            _click_fact(
+                text="Флаг",
+                css="div.cell_editable",
+                css_path=cell,
+                t=100,
+            ),
+            _click_fact(
+                text="Флаг",
+                css="label.wrapper",
+                css_path=f"{cell} > label.wrapper",
+                editor_css_path=cell,
+                choice_value="false",
+                choice_before="false",
+                t=150,
+            ),
+        ]
+    )
+    assert len(kept_parent.steps) == 1
+    assert kept_parent.steps[0].targets[-1] == Target(TargetKind.CSS, cell)
+
+    # Вне редактируемой ячейки булев noop не привязывается к редактору, но
+    # остаётся обычным кликом.
+    outside = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="label.standalone",
+                choice_value="false",
+                choice_before="false",
+                t=100,
+            ),
+        ]
+    )
+    assert len(outside.steps) == 1
+    assert outside.steps[0].editor is None
+    assert outside.steps[0].value is None
+    assert outside.steps[0].before_value is None
+
+
+def test_collector_hover_on_active_field_or_same_cell_is_dropped_during_typing() -> None:
+    """Наведение на само поле ввода или обёртку внутри той же редактируемой
+    ячейки (например, label.wrapper вокруг textarea) при вводе и закрытии
+    периода (Enter, field_end, конец потока) не порождает лишний шаг hover,
+    даже если пауза ≥ _HOVER_STOP_MS; наведение на другую ячейку сохраняется."""
+
+    cell = "body > div > div:nth-child(12)"
+    other_cell = "body > div > div:nth-child(13)"
+    textarea_path = f"{cell} > label.wrapper > textarea.input"
+    wrapper_path = f"{cell} > label.wrapper"
+
+    # 1) Наведение на обёртку внутри той же ячейки до ввода и перед Enter.
+    steps = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=200,
+            ),
+            _field_input_fact(
+                "Привет",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200 + _HOVER_STOP_MS + 100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=200 + _HOVER_STOP_MS + 200,
+            ),
+            _key_fact("Enter", t=200 + 2 * _HOVER_STOP_MS + 300),
+        ]
+    )
+    assert [step.type for step in steps] == [StepType.TYPE, StepType.KEYPRESS]
+    assert steps[0].value == "Привет"
+    assert steps[1].key == "Enter"
+
+    # 2) Наведение на обёртку той же ячейки перед field_end или концом потока
+    # также не утекает в отдельный hover-шаг.
+    blurred = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _field_input_fact(
+                "Текст",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=wrapper_path,
+                t=300,
+            ),
+            _field_end_fact(t=300 + _HOVER_STOP_MS + 100),
+        ]
+    )
+    assert [step.type for step in blurred] == [StepType.TYPE]
+
+    # 3) Поле с placeholder без css_path: hover-факт placeholder не несёт, но
+    # совпадающие цели поля всё равно распознаются как наведение на то же поле.
+    placeholder_only = collect_steps(
+        [
+            _hover_fact(text=None, css="input.search", t=100),
+            _field_input_fact(
+                "запрос",
+                placeholder="Поиск",
+                css="input.search",
+                t=100 + _HOVER_STOP_MS + 100,
+            ),
+            _field_end_fact(t=100 + _HOVER_STOP_MS + 200),
+        ]
+    )
+    assert [step.type for step in placeholder_only] == [StepType.TYPE]
+
+    # 4) Наведение на другую ячейку таблицы при паузе ≥ порога сохраняется.
+    other_hover = collect_steps(
+        [
+            _field_focus_fact(
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                value="",
+                t=100,
+            ),
+            _hover_fact(
+                text=None,
+                css="label.wrapper",
+                css_path=f"{other_cell} > label.wrapper",
+                t=200,
+            ),
+            _field_input_fact(
+                "Привет",
+                css="textarea.input",
+                css_path=textarea_path,
+                editor_css_path=cell,
+                t=200 + _HOVER_STOP_MS,
+            ),
+            _field_end_fact(t=200 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in other_hover] == [StepType.HOVER, StepType.TYPE]
+
+
+def test_collector_field_input_and_key_apply_hover_stop_threshold() -> None:
+    """Чужое наведение перед field_input и управляющей клавишей с меткой t
+    проверяется общим порогом _HOVER_STOP_MS; клавиша без t сохраняет прежнюю
+    материализацию."""
+
+    transit_input = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=1000),
+            _field_input_fact(
+                "а",
+                test_id="search",
+                t=1000 + _HOVER_STOP_MS - 1,
+            ),
+            _field_end_fact(t=1000 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in transit_input] == [StepType.TYPE]
+
+    paused_input = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=1000),
+            _field_input_fact(
+                "а",
+                test_id="search",
+                t=1000 + _HOVER_STOP_MS,
+            ),
+            _field_end_fact(t=1000 + _HOVER_STOP_MS + 50),
+        ]
+    )
+    assert [step.type for step in paused_input] == [StepType.HOVER, StepType.TYPE]
+
+    transit_key = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter", t=2000 + _HOVER_STOP_MS - 1),
+        ]
+    )
+    assert [step.type for step in transit_key] == [StepType.KEYPRESS]
+
+    paused_key = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter", t=2000 + _HOVER_STOP_MS),
+        ]
+    )
+    assert [step.type for step in paused_key] == [StepType.HOVER, StepType.KEYPRESS]
+
+    legacy_key_without_t = collect_steps(
+        [
+            _hover_fact(test_id="menu", text=None, t=2000),
+            _key_fact("Enter"),
+        ]
+    )
+    assert [step.type for step in legacy_key_without_t] == [
+        StepType.HOVER,
+        StepType.KEYPRESS,
+    ]
+
+
+def test_collector_same_css_path_drops_hover_and_absorbs_dblclick_despite_class_change() -> None:
+    """Динамический класс на том же узле DOM (например, .cell_freeze_left на
+    ячейке таблицы) не мешает отбрасывать предшествующий hover и поглощать
+    составляющий click в double_click; hover на родителя и медленный клик
+    (> _FAST_CLICK_WINDOW_MS) по-прежнему сохраняются."""
+
+    cell = "body > div > div:nth-child(12)"
+
+    # 1) hover без .cell_freeze_left перед dblclick того же узла с .cell_freeze_left.
+    hover_then_dbl = collect_steps(
+        [
+            _hover_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000 + _HOVER_STOP_MS + 200,
+            ),
+        ]
+    )
+    assert [step.type for step in hover_then_dbl] == [StepType.DOUBLE_CLICK]
+
+    # 2) Быстрый составляющий клик без .cell_freeze_left поглощается dblclick
+    # того же узла с .cell_freeze_left; медленный клик остаётся отдельным.
+    fast_pair = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1391,
+            ),
+        ]
+    )
+    assert [step.type for step in fast_pair] == [StepType.DOUBLE_CLICK]
+
+    slow_pair = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1000,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_pinned.cell_editable.text.cell_freeze_left",
+                css_path=cell,
+                editor_css_path=cell,
+                t=1700,
+            ),
+        ]
+    )
+    assert [step.type for step in slow_pair] == [StepType.CLICK, StepType.DOUBLE_CLICK]
+
+    # 3) Наведение на родительский контейнер перед кликом по потомку сохраняется.
+    parent_hover = collect_steps(
+        [
+            _hover_fact(
+                text=None,
+                css="div.menu",
+                css_path="body > nav > div.menu",
+                t=1000,
+            ),
+            _click_fact(
+                text="Пункт",
+                css="a.item",
+                css_path="body > nav > div.menu > a.item",
+                t=1000 + _HOVER_STOP_MS,
+            ),
+        ]
+    )
+    assert [step.type for step in parent_hover] == [StepType.HOVER, StepType.CLICK]
+
+
+def test_collector_double_click_on_inline_checkbox_drops_noop_pair_and_preserves_cell_dblclick() -> None:
+    """Двойной клик по инлайновому чекбоксу ячейки (.cell_editable) дважды
+    переключает input (false→true→false): составляющий клик и сам double_click
+    отбрасываются без следа в шагах и истории, а последующий одиночный клик
+    записывает честный переход. Двойной клик по самой текстовой ячейке
+    (не чекбоксу) сохраняется как прежде."""
+
+    checkbox_cell = "body > div > div:nth-child(16)"
+    checkbox_path = f"{checkbox_cell} > div > label > input"
+    result = collect_result(
+        [
+            _click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                choice_value="true",
+                choice_before="false",
+                t=100,
+            ),
+            _double_click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                editor_value="true",
+                t=220,
+            ),
+            _click_fact(
+                text=None,
+                css="input.checkbox.focus-element",
+                css_path=checkbox_path,
+                editor_css_path=checkbox_cell,
+                choice_value="true",
+                choice_before="false",
+                t=900,
+            ),
+        ]
+    )
+
+    assert len(result.steps) == 1
+    assert result.steps[0].type is StepType.CLICK
+    assert result.steps[0].before_value == "false"
+    assert result.steps[0].value == "true"
+    scenario = build_scenario(
+        "/table",
+        Viewport(width=1280, height=800),
+        result.steps,
+        editor_targets=dict(result.editor_targets),
+    )
+    assert [
+        (change.before, change.after) for change in scenario.editors[0].history
+    ] == [("false", "true")]
+
+    # Двойной клик по текстовой ячейке по-прежнему даёт DOUBLE_CLICK.
+    text_cell = "body > div > div:nth-child(12)"
+    text_dbl = collect_steps(
+        [
+            _click_fact(
+                text=None,
+                css="div.cell_editable",
+                css_path=text_cell,
+                editor_css_path=text_cell,
+                t=100,
+            ),
+            _double_click_fact(
+                text=None,
+                css="div.cell_editable",
+                css_path=text_cell,
+                editor_css_path=text_cell,
+                t=220,
+            ),
+        ]
+    )
+    assert [step.type for step in text_dbl] == [StepType.DOUBLE_CLICK]
+
+
+def test_collector_burst_sharing_one_ready_does_not_double_count_duration() -> None:
+    """Пункт 5b: серия быстрых действий с одной общей меткой ready не считает
+    перекрывающиеся интервалы многократно — сумма duration_ms шагов равна
+    общей длительности серии, а не кратно завышена."""
+
+    steps = collect_steps(
+        [
+            _click_fact(test_id="c1", text=None, t=1000),
+            _click_fact(test_id="c2", text=None, t=1400),
+            _click_fact(test_id="c3", text=None, t=1800),
+            _click_fact(test_id="c4", text=None, t=2200),
+            {"type": "ready", "t": 4000},
+        ]
+    )
+
+    assert [step.duration_ms for step in steps] == [400.0, 400.0, 400.0, 1800.0]
+    scenario = build_scenario("/table", Viewport(width=1280, height=800), steps)
+    assert scenario.duration_ms == 3000.0

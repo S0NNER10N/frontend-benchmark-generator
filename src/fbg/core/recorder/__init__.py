@@ -86,6 +86,7 @@ from .facts import FACT_DIAGNOSTIC_DIALOG as FACT_DIAGNOSTIC_DIALOG
 from .facts import FACT_DIAGNOSTIC_DOWNLOAD as FACT_DIAGNOSTIC_DOWNLOAD
 from .facts import FACT_DIAGNOSTIC_TAB as FACT_DIAGNOSTIC_TAB
 from .facts import FACT_READY as FACT_READY
+from .facts import FACT_SAVE_RESPONSE as FACT_SAVE_RESPONSE
 from .scenario import RecorderError as RecorderError
 from .scenario import build_scenario as build_scenario
 from .state import CollectionResult as CollectionResult

@@ -37,6 +37,7 @@ from fbg.platform.injection import (
     DEFAULT_CSS_PATH_MAX_DEPTH,
     InjectionMode,
 )
+from fbg.platform.session import SessionError
 
 # Фабрики форм фактов записи — общие с test_recorder (tests/recorder_facts).
 from .recorder_facts import (
@@ -154,6 +155,11 @@ class FakeRecordSession:
         self.ready_calls = 0
         self.timestamp_ms = 0
         self.closed = False
+        #: Строка-зонд записываемого документа (session.record_diagnostics).
+        self.diagnostics_value = "адрес https://portal.example/index.html"
+        #: Не None — чтение зонда падает SessionError с этим текстом.
+        self.diagnostics_error: str | None = None
+        self.diagnostics_calls = 0
 
     async def open(
         self,
@@ -189,6 +195,12 @@ class FakeRecordSession:
     async def current_path(self) -> str:
         return self.current_path_value
 
+    async def record_diagnostics(self) -> str:
+        self.diagnostics_calls += 1
+        if self.diagnostics_error is not None:
+            raise SessionError(self.diagnostics_error)
+        return self.diagnostics_value
+
     async def close(self) -> None:
         self.closed = True
 
@@ -196,6 +208,8 @@ class FakeRecordSession:
 def _install_fakes(
     monkeypatch: pytest.MonkeyPatch,
     facts_queue: list[tuple[dict[str, object], ...]],
+    *,
+    diagnostics_error: str | None = None,
 ) -> dict[str, Any]:
     captured: dict[str, Any] = {"sessions": []}
 
@@ -204,6 +218,7 @@ def _install_fakes(
     ) -> FakeRecordSession:
         session = FakeRecordSession(portal_url, ignore_https_errors=ignore_https_errors)
         session.facts_queue = facts_queue
+        session.diagnostics_error = diagnostics_error
         captured["sessions"].append(session)
         captured["session"] = session
         return session
@@ -788,6 +803,93 @@ def test_second_segment_numbering_and_empty_histogram_line(
     assert "Сегмент 2: " in out and "фактов 0: нет." in out
     # Шагов нет: save не вызывался, quit завершает с пустым итогом шагов.
     assert "Запись завершена: сегментов 2, шагов всего 0." in out
+
+
+def test_empty_segment_prints_document_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Сегмент, закрытый без единого факта, получает строку-зонд записываемого
+    документа: «фактов 0: нет» без причины — тупик живого прогона (журнал
+    2026-12-21: 339 с записи, ноль фактов, причина не установлена). Зонд
+    читается один раз и только на stop пустого сегмента."""
+
+    captured = _install_fakes(monkeypatch, [(), ()])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "quit"])
+    code = _run_record(monkeypatch, tmp_path, "recorded.json")
+    out = capsys.readouterr().out
+    session: FakeRecordSession = captured["session"]
+    assert code == 0
+    assert "фактов 0: нет." in out
+    assert (
+        "Диагностика записываемого документа: "
+        "адрес https://portal.example/index.html"
+    ) in out
+    assert session.diagnostics_calls == 1
+
+
+def test_nonempty_segment_does_not_probe_document(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Сегмент с фактами зонд не читает: строка диагностики — ответ на пустой
+    сегмент, лишнее чтение документа у здоровой сессии только шумит в журнале."""
+
+    captured = _install_fakes(monkeypatch, [(), NAVIGATION_FACTS])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "quit"])
+    code = _run_record(monkeypatch, tmp_path, "recorded.json")
+    out = capsys.readouterr().out
+    session: FakeRecordSession = captured["session"]
+    assert code == 0
+    assert "Диагностика записываемого документа" not in out
+    assert session.diagnostics_calls == 0
+
+
+def test_segment_with_only_save_responses_still_prints_document_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Тикет 2.25 + слой сохранений v8: фоновые сетевые save_response приходят
+    из Playwright, а не из инжектированного скрипта документа. Если в сегменте
+    нет ни одного факта из документа, зонд диагностики всё равно вызывается."""
+
+    background = (
+        {"type": "save_response", "status": 200, "method": "POST", "t": 100},
+    )
+    captured = _install_fakes(monkeypatch, [(), background])
+    _feed_stdin(monkeypatch, ["", "start", "stop", "quit"])
+    code = _run_record(monkeypatch, tmp_path, "recorded.json")
+    out = capsys.readouterr().out
+    session: FakeRecordSession = captured["session"]
+    assert code == 0
+    assert "save_response 1" in out
+    assert (
+        "Диагностика записываемого документа: "
+        "адрес https://portal.example/index.html"
+    ) in out
+    assert session.diagnostics_calls == 1
+
+
+def test_document_diagnostics_failure_keeps_record_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Отказ зонда не рвёт сессию записи: вместо снимка — строка «недоступна»,
+    цикл продолжает работать (следующий сегмент пишется, save сохраняет файл,
+    код 0). Диагностика не имеет права стоить сессии записи."""
+
+    captured = _install_fakes(
+        monkeypatch,
+        [(), (), (), NAVIGATION_FACTS],
+        diagnostics_error="execution context was destroyed",
+    )
+    _feed_stdin(monkeypatch, ["", "start", "stop", "start", "stop", "save", "quit"])
+    code = _run_record(monkeypatch, tmp_path, "recorded.json")
+    out = capsys.readouterr().out
+    session: FakeRecordSession = captured["session"]
+    assert code == 0
+    assert (
+        "Диагностика записываемого документа недоступна: "
+        "execution context was destroyed"
+    ) in out
+    assert "Сценарий сохранён:" in out
+    assert session.diagnostics_calls == 1
 
 
 # ------------------------------------ честность сообщений выхода (свип эпика 2.7)
